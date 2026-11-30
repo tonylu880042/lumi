@@ -1,9 +1,76 @@
 import Foundation
+import LumiDomain
 @testable import LumiInfrastructure
 import Testing
 
 @Suite("SFace frame embedding pipeline")
 struct SFaceFrameEmbeddingPipelineTests {
+    @Test("shadow capture reuses the selected Vision rectangle without a second inference")
+    func capturesNeutralGeometry() async throws {
+        let pair = try makePair()
+        let inferrer = RecordingEmbeddingInferrer(.success(try makeEmbedding()))
+        let pipeline = makePipeline(
+            vision: RecordingVisionDetector(.values([pair.0])),
+            yuNet: RecordingYuNetDetector(.values([pair.1])),
+            embedding: inferrer
+        )
+        let expected = try MemberID(rawValue: "participant")
+        let trace = RecognitionObservationCaptureContext(
+            startedAt: .now, groundTruthMemberID: expected
+        )
+
+        _ = try await RecognitionObservationTrace.$context.withValue(trace) {
+            try await pipeline.embedding(for: makeFrame())
+        }
+
+        #expect(trace.snapshot()?.bounds.x == 0.2)
+        #expect(trace.snapshot()?.qualityInput.detectionConfidence == 0.62)
+        #expect(trace.groundTruthMemberID == expected)
+        trace.recordTrackedSimilarity(0.73)
+        #expect(trace.snapshot()?.trackedSimilarity == 0.73)
+        #expect(await inferrer.callCount == 1)
+    }
+
+    @Test("successful embedding reports face, landmark, alignment, and model stage timings")
+    func reportsStageTimings() async throws {
+        let pair = try makePair()
+        let timings = PipelineStageTimingRecorder()
+        let pipeline = makePipeline(
+            vision: RecordingVisionDetector(.values([pair.0])),
+            yuNet: RecordingYuNetDetector(.values([pair.1])),
+            embedding: RecordingEmbeddingInferrer(.success(try makeEmbedding())),
+            timingSink: timings.record
+        )
+
+        _ = try await pipeline.embedding(for: makeFrame())
+
+        #expect(timings.stages == [
+            .faceDetection, .yuNetCandidates, .alignment, .embeddingGeneration,
+        ])
+        #expect(timings.durations.allSatisfy { $0 >= .zero })
+    }
+
+    @Test("lightweight presence check runs Vision only and skips YuNet and SFace")
+    func lightweightPresenceRunsVisionOnly() async throws {
+        let pair = try makePair()
+        let vision = RecordingVisionDetector(.values([pair.0]))
+        let yuNet = RecordingYuNetDetector(.values([pair.1]))
+        let embedding = RecordingEmbeddingInferrer(.success(try makeEmbedding()))
+        let timings = PipelineStageTimingRecorder()
+        let pipeline = makePipeline(
+            vision: vision,
+            yuNet: yuNet,
+            embedding: embedding,
+            timingSink: timings.record
+        )
+
+        #expect(try await pipeline.hasSingleFace(in: makeFrame()) == true)
+        #expect(await vision.callCount == 1)
+        #expect(await yuNet.callCount == 0)
+        #expect(await embedding.callCount == 0)
+        #expect(timings.stages == [.faceDetection])
+    }
+
     @Test("zero or multiple Vision faces skip YuNet and return nil")
     func visionTargetMustBeUnique() async throws {
         let frame = try makeFrame()
@@ -316,13 +383,16 @@ struct SFaceFrameEmbeddingPipelineTests {
         yuNet: any YuNetFaceCandidateDetecting,
         embedding: any SFaceEmbeddingInferring,
         diagnosticSink: @escaping IdentityDiagnosticSink =
-            IdentityDiagnostics.record
+            IdentityDiagnostics.record,
+        timingSink: @escaping RecognitionStageTimingSink =
+            RecognitionTimingDiagnostics.record
     ) -> SFaceFrameEmbeddingPipeline {
         SFaceFrameEmbeddingPipeline(
             visionDetector: vision,
             yuNetDetector: yuNet,
             sFaceInference: embedding,
-            diagnosticSink: diagnosticSink
+            diagnosticSink: diagnosticSink,
+            timingSink: timingSink
         )
     }
 
@@ -417,6 +487,31 @@ struct SFaceFrameEmbeddingPipelineTests {
             modelVersion: SFaceCoreMLInference.modelVersion,
             components: [1] + Array(repeating: Float.zero, count: 127)
         )
+    }
+}
+
+private final class PipelineStageTimingRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recordedStages: [RecognitionTimingStage] = []
+    private var recordedDurations: [Duration] = []
+
+    var stages: [RecognitionTimingStage] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedStages
+    }
+
+    var durations: [Duration] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedDurations
+    }
+
+    func record(_ stage: RecognitionTimingStage, _ duration: Duration) {
+        lock.lock()
+        defer { lock.unlock() }
+        recordedStages.append(stage)
+        recordedDurations.append(duration)
     }
 }
 

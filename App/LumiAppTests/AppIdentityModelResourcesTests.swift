@@ -94,11 +94,11 @@ struct AppIdentityModelResourcesTests {
         )
         #expect(
             manifest.models["SFace"]?.components["Manifest.json"]?.sha256
-                == "e5a3ad45ccaae3650d347aee7382043230e6bb202ae0ad07526c34233eb60bc9"
+                == "68aff1e0bfb9998c3e1c9a93a96787cad93d0182e99d2bc23c042ae43c5da60a"
         )
         #expect(
             manifest.models["SFace"]?.components["Data/com.apple.CoreML/model.mlmodel"]?.sha256
-                == "9bb092e4b97dd08211e092628f8150f27cd5baa816d2feb57d6c1629272d69ce"
+                == "e1efcb13f4da3b8704637ca4c95e86e1a51e3d33a0afe14a3a8ab29a639bbbe5"
         )
     }
 
@@ -111,33 +111,33 @@ struct AppIdentityModelResourcesTests {
         let expected: [(String, String, Int)] = [
             (
                 "SFace.mlpackage/Manifest.json",
-                "e5a3ad45ccaae3650d347aee7382043230e6bb202ae0ad07526c34233eb60bc9",
+                "68aff1e0bfb9998c3e1c9a93a96787cad93d0182e99d2bc23c042ae43c5da60a",
                 617
             ),
             (
                 "SFace.mlpackage/Data/com.apple.CoreML/model.mlmodel",
-                "9bb092e4b97dd08211e092628f8150f27cd5baa816d2feb57d6c1629272d69ce",
-                44_793
+                "e1efcb13f4da3b8704637ca4c95e86e1a51e3d33a0afe14a3a8ab29a639bbbe5",
+                48_548
             ),
             (
                 "SFace.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
-                "0d0f19ba62e35fcdc5fe4a6156971ec15b481373150b88295e641a4dd027d37c",
-                38_542_848
+                "97b7c06ffa35068a66418e3d8df60ef511d480775cc2eb6f80cf219e56c6267a",
+                19_296_256
             ),
             (
                 "YuNet.mlpackage/Manifest.json",
-                "303cdc31fb58e71a4194d08a37a3cfd94c5568561b3effa657a1a265eb430872",
+                "c88f340f4f38c81413578e1432833e28daa013aa82a589c16ce2d1a04eab4966",
                 617
             ),
             (
                 "YuNet.mlpackage/Data/com.apple.CoreML/model.mlmodel",
-                "4c1052cf336a9ac3416e9446616ed60c57c859d42d0f8066a0fefae854f7c39b",
-                79_398
+                "5ba3cef7d7c870a320a3ee8d857144ea77f5244901f95e9c5ccb03ead6a2bac1",
+                88_562
             ),
             (
                 "YuNet.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
-                "46ee672191a14e03b9794cffb3a381446cf3e886e94ff64dfc9553445924938b",
-                217_704
+                "d6296bc3ae3048bf3815ef7df8ee934fde48018276c0b2278f93ba359556103b",
+                112_020
             )
         ]
 

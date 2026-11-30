@@ -1,3 +1,6 @@
+#if canImport(Accelerate)
+import Accelerate
+#endif
 import Foundation
 
 enum YuNetPostprocessorError:
@@ -76,13 +79,58 @@ struct YuNetPostprocessor: Sendable {
         var candidates: [Candidate] = []
         var decodeOrder = 0
 
+        let squaredThresholdFloor: Float = configuration.scoreThreshold > 0
+            ? (configuration.scoreThreshold * configuration.scoreThreshold).nextDown
+            : 0
+
         for stride in [8, 16, 32] {
             let columns = 640 / stride
+            let cellCount = columns * columns
             let cls = outputs["cls_\(stride)"]!.values
             let obj = outputs["obj_\(stride)"]!.values
             let bbox = outputs["bbox_\(stride)"]!.values
             let kps = outputs["kps_\(stride)"]!.values
 
+#if canImport(Accelerate)
+            var low: Float = 0
+            var high: Float = 1
+            var clampedCls = [Float](repeating: 0, count: cellCount)
+            var clampedObj = [Float](repeating: 0, count: cellCount)
+            var products = [Float](repeating: 0, count: cellCount)
+            let length = vDSP_Length(cellCount)
+            vDSP_vclip(cls, 1, &low, &high, &clampedCls, 1, length)
+            vDSP_vclip(obj, 1, &low, &high, &clampedObj, 1, length)
+            vDSP_vmul(clampedCls, 1, clampedObj, 1, &products, 1, length)
+            var maxProduct: Float = 0
+            vDSP_maxv(products, 1, &maxProduct, length)
+            if maxProduct < squaredThresholdFloor {
+                decodeOrder += cellCount
+                continue
+            }
+            for cell in 0..<cellCount {
+                let product = products[cell]
+                if product >= squaredThresholdFloor {
+                    let score = sqrt(product)
+                    guard score.isFinite else { throw .numericOverflow }
+                    if score >= configuration.scoreThreshold {
+                        let row = cell / columns
+                        let column = cell - row * columns
+                        let bboxStart = cell * 4
+                        let landmarkStart = cell * 10
+                        candidates.append(Candidate(
+                            score: score,
+                            order: decodeOrder,
+                            stride: stride,
+                            row: row,
+                            column: column,
+                            bbox: Array(bbox[bboxStart..<(bboxStart + 4)]),
+                            landmarks: Array(kps[landmarkStart..<(landmarkStart + 10)])
+                        ))
+                    }
+                }
+                decodeOrder += 1
+            }
+#else
             for row in 0..<columns {
                 for column in 0..<columns {
                     let cell = row * columns + column
@@ -106,6 +154,7 @@ struct YuNetPostprocessor: Sendable {
                     decodeOrder += 1
                 }
             }
+#endif
         }
 
         guard !candidates.isEmpty else { return [] }
@@ -200,11 +249,23 @@ struct YuNetPostprocessor: Sendable {
                   let count = safeProduct(spec.shape), tensor.values.count == count else {
                 throw .malformedRawOutputs
             }
-            guard tensor.values.allSatisfy(\.isFinite) else {
+            guard Self.allFinite(tensor.values) else {
                 throw .nonFiniteRawValue
             }
         }
         return outputs
+    }
+
+    private static func allFinite(_ values: [Float]) -> Bool {
+        guard !values.isEmpty else { return true }
+#if canImport(Accelerate)
+        var sum: Float = 0
+        vDSP_sve(values, 1, &sum, vDSP_Length(values.count))
+        if sum.isFinite { return true }
+        return values.allSatisfy(\.isFinite)
+#else
+        return values.allSatisfy(\.isFinite)
+#endif
     }
 
     private func decode(

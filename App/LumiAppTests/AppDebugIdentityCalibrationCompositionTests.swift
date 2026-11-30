@@ -11,6 +11,55 @@ import Testing
 
 @Suite("DEBUG identity calibration App composition")
 struct AppDebugIdentityCalibrationCompositionTests {
+    @Test("validation trial requires explicit Debug-Live opt-in and bounded labels")
+    func validationTrialRequiresOptIn() throws {
+        let member = try MemberID(rawValue: "validation-a")
+        let environment = [
+            "LUMI_VALIDATION_ENABLED": "1",
+            "LUMI_VALIDATION_SESSION_ID": "session-001",
+            "LUMI_VALIDATION_TRIAL_ID": "run-001",
+            "LUMI_VALIDATION_SCENARIO": "FRONT_NORMAL",
+            "LUMI_VALIDATION_GROUND_TRUTH_TOKEN": "P01",
+            "LUMI_VALIDATION_IDENTITY_MAP": "P01=validation-a,P02=validation-b",
+            "LUMI_VALIDATION_EXPECTED_GALLERY_SAMPLES": "6",
+            "LUMI_VALIDATION_PLANNED_EVENTS": "10",
+        ]
+        #expect(AppPilotIdentityRecognitionComposition.validationTrial(
+            environment: environment
+        )?.groundTruth == .known(member))
+        #expect(AppPilotIdentityRecognitionComposition.validationTrial(
+            environment: environment
+        )?.groundTruthToken == "P01")
+        #expect(AppPilotIdentityRecognitionComposition.validationTrial(
+            environment: environment.merging(["LUMI_VALIDATION_ENABLED": "0"]) { _, new in new }
+        ) == nil)
+        #expect(AppPilotIdentityRecognitionComposition.validationTrial(
+            environment: environment.merging(["LUMI_VALIDATION_TRIAL_ID": "Amy Smith"]) { _, new in new }
+        ) == nil)
+        #expect(AppPilotIdentityRecognitionComposition.validationTrial(
+            environment: environment.merging(["LUMI_VALIDATION_IDENTITY_MAP": "P01=validation-a,P02=validation-a"]) { _, new in new }
+        ) == nil)
+        #expect(AppPilotIdentityRecognitionComposition.validationTrial(
+            environment: environment.merging(["LUMI_VALIDATION_SCENARIO": "UNKNOWN_PERSON"]) { _, new in new }
+        ) == nil)
+        #expect(AppPilotIdentityRecognitionComposition.validationTrial(
+            environment: environment.merging(["LUMI_VALIDATION_PLANNED_EVENTS": "0"]) { _, new in new }
+        ) == nil)
+        let trial = AppPilotIdentityRecognitionComposition.validationTrial(
+            environment: environment
+        )
+        #expect(AppPilotIdentityRecognitionComposition.makeLiveQueryCaptureController(
+            validationTrial: trial, environment: environment
+        ) == nil)
+        #expect(AppPilotIdentityRecognitionComposition.makeLiveQueryCaptureController(
+            validationTrial: trial,
+            environment: environment.merging([
+                "LUMI_LIVE_QUERY_CAPTURE_ENABLED": "1",
+                "LUMI_LIVE_QUERY_TARGET_VALID_QUERIES": "9",
+            ]) { _, new in new }
+        ) == nil)
+    }
+
     @Test("presence proxy lazily loads once and forwards both lifecycle waits")
     func presenceProxyLoadsOnceAndForwards() async throws {
         let monitor = RecordingVisitorPresenceMonitor()
@@ -416,6 +465,16 @@ struct AppDebugIdentityCalibrationCompositionTests {
 
         #expect(await recorder.loadCallCount == 1)
         #expect(await fake.callCount == 2)
+    }
+
+    @Test("pilot identity proxy preserves the camera stall signal")
+    func pilotIdentityProxyPreservesCameraStall() async {
+        let proxy = AppPilotIdentityRecognitionPortProxy {
+            throw IdentityRecognitionError.cameraStalled
+        }
+        await #expect(throws: IdentityRecognitionError.cameraStalled) {
+            _ = try await proxy.recognizeCurrentVisitor()
+        }
     }
 
     @Test("pilot identity proxy redacts lazy graph failures")

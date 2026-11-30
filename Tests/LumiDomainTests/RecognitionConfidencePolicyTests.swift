@@ -202,6 +202,39 @@ struct RecognitionConfidencePolicyTests {
             _ = try RecognitionMatchCandidate(memberID: memberID, similarity: 1.01)
         }
     }
+
+    @Test("earlyDecision resolves known after two matching confirmations and unknown when confirmation becomes impossible")
+    func earlyDecisionStopsWhenOutcomeIsDecided() throws {
+        let tony = try MemberID(rawValue: "tony")
+        let ruby = try MemberID(rawValue: "ruby")
+        let policy = RecognitionConfidencePolicy(configuration: .pilot44B)
+        let tonyHigh = try ranked(best: tony, score: 0.85, second: ruby, secondScore: 0.30)
+        let tonyPass = try ranked(best: tony, score: 0.76, second: ruby, secondScore: 0.40)
+        let rubyPass = try ranked(best: ruby, score: 0.80, second: tony, secondScore: 0.30)
+        let lowScore = try ranked(best: tony, score: 0.65, second: ruby, secondScore: 0.20)
+
+        // Single observation is never decisive for 2-of-3.
+        #expect(policy.earlyDecision(partialObservations: [tonyHigh]) == nil)
+        #expect(policy.earlyDecision(partialObservations: [.noUsableFace]) == nil)
+
+        // Two matching observations immediately confirm known.
+        #expect(policy.earlyDecision(partialObservations: [tonyHigh, tonyPass]) == .known(
+            memberID: tony,
+            confidence: try RecognitionConfidence(value: 0.76)
+        ))
+
+        // Two non-confirming observations make 2-of-3 impossible and resolve unknown early.
+        #expect(policy.earlyDecision(partialObservations: [.noUsableFace, .noUsableFace]) == .unknown(
+            reason: .noUsableFace
+        ))
+        #expect(policy.earlyDecision(partialObservations: [lowScore, lowScore]) == .unknown(
+            reason: .scoreBelowThreshold
+        ))
+
+        // One confirmation + one miss or conflicting confirmation still needs observation 3.
+        #expect(policy.earlyDecision(partialObservations: [tonyHigh, .noUsableFace]) == nil)
+        #expect(policy.earlyDecision(partialObservations: [tonyHigh, rubyPass]) == nil)
+    }
 }
 
 private func ranked(

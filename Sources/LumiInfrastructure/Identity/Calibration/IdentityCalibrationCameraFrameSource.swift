@@ -80,23 +80,56 @@ actor IdentityCalibrationCameraFrameSource: IdentityCalibrationFrameSource {
     }
 
     func nextFrame() async throws -> CameraFrame {
+        try await nextFrameWithWatchdog {
+            try await self.nextFrameWithoutTimeout(discardStale: true)
+        }
+    }
+
+    func nextLatestFrame() async throws -> CameraFrame {
+        try await nextFrameWithWatchdog {
+            try await self.nextFrameWithoutTimeout(discardStale: false)
+        }
+    }
+
+    private func nextFrameWithWatchdog(
+        _ capture: @escaping @Sendable () async throws -> CameraFrame
+    ) async throws -> CameraFrame {
+        try await withThrowingTaskGroup(of: CameraFrame.self) { group in
+            group.addTask { try await capture() }
+            group.addTask {
+                try await Task.sleep(for: .seconds(3))
+                throw IdentityCalibrationError.stalled
+            }
+            defer { group.cancelAll() }
+            guard let frame = try await group.next() else {
+                throw IdentityCalibrationError.failed
+            }
+            return frame
+        }
+    }
+
+    private func nextFrameWithoutTimeout(
+        discardStale: Bool
+    ) async throws -> CameraFrame {
         try Task.checkCancellation()
         guard running, let cursor else {
             throw IdentityCalibrationError.failed
         }
 
         return try await withTaskCancellationHandler(operation: {
-            // CameraCaptureAdapter guarantees a newest-one bounded stream.
-            // Drain that one element before waiting for the following frame,
-            // so a frame delivered before this button press cannot satisfy it.
-            guard await cursor.discardOne() else {
-                self.cursor = nil
-                if !self.running || Task.isCancelled {
-                    throw CancellationError()
+            if discardStale {
+                // CameraCaptureAdapter guarantees a newest-one bounded stream.
+                // Drain that one element before waiting for the following frame,
+                // so a frame delivered before this button press cannot satisfy it.
+                guard await cursor.discardOne() else {
+                    self.cursor = nil
+                    if !self.running || Task.isCancelled {
+                        throw CancellationError()
+                    }
+                    throw IdentityCalibrationError.failed
                 }
-                throw IdentityCalibrationError.failed
+                try Task.checkCancellation()
             }
-            try Task.checkCancellation()
 
             freshFrameSignal.continuation.yield(())
             guard let frame = await cursor.next() else {

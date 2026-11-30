@@ -7,6 +7,32 @@ import Testing
 
 @Suite("Pilot visitor presence monitor")
 struct PilotVisitorPresenceMonitorTests {
+    @Test("camera frame stall ends arrival monitoring and releases the camera")
+    func reportsCameraStall() async {
+        let source = StalledPresenceEvidenceSource()
+        let monitor = PilotVisitorPresenceMonitor(source: source)
+        await #expect(throws: VisitorPresenceMonitoringError.stalled) {
+            try await monitor.waitForVisitor()
+        }
+        #expect(await source.stopCount == 1)
+    }
+    @Test("arrival reports probe count and embedding work without changing presence result")
+    func measuresArrivalCost() async throws {
+        let source = PresenceEvidenceSource(results: [false, false, true])
+        let recorder = PresenceCostRecorder()
+        let monitor = PilotVisitorPresenceMonitor(
+            source: source,
+            departureAbsenceDuration: .seconds(10),
+            arrivalCostSink: recorder.record
+        )
+
+        try await monitor.waitForVisitor()
+
+        #expect(recorder.recorded?.probeCount == 3)
+        #expect(recorder.recorded?.totalProbeMilliseconds != nil)
+        #expect(await source.captureCount == 3)
+    }
+
     @Test("arrival ignores empty camera frames until one usable face is present")
     func waitsForUsableFace() async throws {
         let source = PresenceEvidenceSource(results: [
@@ -50,6 +76,24 @@ struct PilotVisitorPresenceMonitorTests {
 
         #expect(await source.captureCount == 4)
         #expect(await source.stopCount == 1)
+    }
+
+    @Test("developer capture rearms only after confirmed continuous absence")
+    func notifiesConfirmedDeparture() async throws {
+        let counter = DepartureCounter()
+        let source = PresenceEvidenceSource(results: [false, true, false, false])
+        let clock = SequencePresenceClock(values: [
+            .seconds(0), .seconds(1), .seconds(2), .seconds(5),
+        ])
+        let monitor = PilotVisitorPresenceMonitor(
+            source: source,
+            departureAbsenceDuration: .seconds(3),
+            clock: clock,
+            onConfirmedDeparture: { await counter.increment() }
+        )
+        #expect(await counter.count == 0)
+        try await monitor.waitForDeparture()
+        #expect(await counter.count == 1)
     }
 
     @Test("cancellation is preserved and always stops the camera")
@@ -110,6 +154,48 @@ struct PilotVisitorPresenceMonitorTests {
             .presenceArrivalFailedCameraStart,
         ])
     }
+
+    @Test("presence polling respects configured arrival and departure throttle intervals")
+    func throttlesPollingIntervals() async throws {
+        let arrivalSource = PresenceEvidenceSource(results: [false, false, true])
+        let arrivalMonitor = PilotVisitorPresenceMonitor(
+            source: arrivalSource,
+            departureAbsenceDuration: .seconds(3),
+            arrivalPollInterval: .milliseconds(30),
+            departurePollInterval: .milliseconds(40)
+        )
+        let arrivalStart = ContinuousClock.now
+        try await arrivalMonitor.waitForVisitor()
+        let arrivalElapsed = arrivalStart.duration(to: .now)
+        #expect(arrivalElapsed >= .milliseconds(50))
+        #expect(await arrivalSource.captureCount == 3)
+
+        let departureSource = PresenceEvidenceSource(results: [true, false, false])
+        let departureClock = SequencePresenceClock(values: [
+            .seconds(0),
+            .seconds(1),
+            .seconds(4),
+        ])
+        let departureMonitor = PilotVisitorPresenceMonitor(
+            source: departureSource,
+            departureAbsenceDuration: .seconds(3),
+            clock: departureClock,
+            arrivalPollInterval: .zero,
+            departurePollInterval: .milliseconds(30)
+        )
+        let departureStart = ContinuousClock.now
+        try await departureMonitor.waitForDeparture()
+        let departureElapsed = departureStart.duration(to: .now)
+        #expect(departureElapsed >= .milliseconds(50))
+        #expect(await departureSource.captureCount == 3)
+    }
+}
+
+private actor StalledPresenceEvidenceSource: PilotVisitorPresenceEvidenceSource {
+    private(set) var stopCount = 0
+    func startCamera() async throws {}
+    func stopCamera() async { stopCount += 1 }
+    func captureUsableFace() async throws -> Bool { throw IdentityCalibrationError.stalled }
 }
 
 private final class PresenceDiagnosticRecorder: @unchecked Sendable {
@@ -126,6 +212,23 @@ private final class PresenceDiagnosticRecorder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         storage.append(event)
+    }
+}
+
+private final class PresenceCostRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: PresenceCostRecord?
+
+    var recorded: PresenceCostRecord? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func record(_ record: PresenceCostRecord) {
+        lock.lock()
+        value = record
+        lock.unlock()
     }
 }
 
@@ -207,6 +310,11 @@ private actor StartFailingPresenceEvidenceSource:
 
 private enum PresenceTestError: Error {
     case injected
+}
+
+private actor DepartureCounter {
+    private(set) var count = 0
+    func increment() { count += 1 }
 }
 
 #endif

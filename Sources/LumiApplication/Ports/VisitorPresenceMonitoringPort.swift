@@ -10,6 +10,7 @@ public enum VisitorPresenceMonitoringError:
     CustomReflectable
 {
     case failed
+    case stalled
 
     public var description: String {
         "Visitor presence monitoring failed."

@@ -649,6 +649,15 @@ error description, or model input. Application and UI error contracts remain
 payload-free and unchanged; detailed framework diagnosis stays in
 Infrastructure.
 
+Diagnostic amendment (2026-10-07): the Debug-Live pilot adapter also emits one
+closed decision code after its unchanged three-observation confidence policy.
+Known and the seven existing unknown reasons map to payload-free local events;
+the public Application port still returns only known/unknown. These events carry
+no candidate, member identifier, confidence or similarity score. They distinguish
+matching rejection from later voice startup failures without changing thresholds,
+gallery data, model selection, or enrollment. Physical false-rejection diagnosis
+remains pending a fresh device reproduction.
+
 For the owner-approved Debug-Live presence loop, one frame-pipeline failure is
 treated as a temporarily unusable presence frame and the next fresh frame is
 requested on the same camera lease. The diagnostic stage remains visible, but

@@ -1,3 +1,6 @@
+#if canImport(Accelerate)
+import Accelerate
+#endif
 import Foundation
 
 /// Stable, payload-free failure for the SFace embedding record codec.
@@ -43,13 +46,21 @@ struct SFaceEmbeddingRecordCodec: Sendable {
             throw .failed
         }
 
-        var payload = Data(capacity: byteCount)
+        let payload: Data
+#if _endian(little)
+        payload = embedding.components.withUnsafeBytes { bytes in
+            Data(bytes)
+        }
+#else
+        var buffer = Data(capacity: byteCount)
         for component in embedding.components {
             var littleEndianBits = component.bitPattern.littleEndian
             withUnsafeBytes(of: &littleEndianBits) { bytes in
-                payload.append(contentsOf: bytes)
+                buffer.append(contentsOf: bytes)
             }
         }
+        payload = buffer
+#endif
 
         guard payload.count == byteCount else {
             throw .failed
@@ -66,37 +77,45 @@ struct SFaceEmbeddingRecordCodec: Sendable {
             throw .failed
         }
 
-        var components: [Float] = []
-        components.reserveCapacity(componentCount)
-        do {
-            try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
-                guard bytes.count == byteCount else {
-                    throw SFaceEmbeddingRecordCodecError.failed
+        let components = [Float](unsafeUninitializedCapacity: componentCount) { destination, initializedCount in
+            data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                guard bytes.count == byteCount,
+                      let sourceBase = bytes.baseAddress,
+                      let destinationBase = destination.baseAddress else {
+                    initializedCount = 0
+                    return
                 }
-
-                for offset in stride(from: 0, to: byteCount, by: 4) {
+#if _endian(little)
+                memcpy(destinationBase, sourceBase, byteCount)
+#else
+                for index in 0..<componentCount {
+                    let offset = index * 4
                     let bits = UInt32(bytes[offset])
                         | (UInt32(bytes[offset + 1]) << 8)
                         | (UInt32(bytes[offset + 2]) << 16)
                         | (UInt32(bytes[offset + 3]) << 24)
-                    let component = Float(bitPattern: bits)
-                    guard component.isFinite else {
-                        throw SFaceEmbeddingRecordCodecError.failed
-                    }
-                    components.append(component)
+                    destinationBase[index] = Float(bitPattern: bits)
                 }
+#endif
+                initializedCount = componentCount
             }
-        } catch {
-            throw .failed
         }
 
         guard components.count == componentCount else {
             throw .failed
         }
 
-        let squaredMagnitude = components.reduce(Float.zero) {
-            $0 + $1 * $1
+        let squaredMagnitude: Float
+#if canImport(Accelerate)
+        var dot: Float = 0
+        vDSP_dotpr(components, 1, components, 1, &dot, vDSP_Length(componentCount))
+        squaredMagnitude = dot
+#else
+        guard components.allSatisfy(\.isFinite) else {
+            throw .failed
         }
+        squaredMagnitude = components.reduce(Float.zero) { $0 + $1 * $1 }
+#endif
         guard squaredMagnitude.isFinite, squaredMagnitude > 0 else {
             throw .failed
         }
@@ -104,7 +123,8 @@ struct SFaceEmbeddingRecordCodec: Sendable {
         do {
             return try FaceEmbedding(
                 modelVersion: modelVersion,
-                components: components
+                validatedComponents: components,
+                squaredMagnitude: squaredMagnitude
             )
         } catch {
             throw .failed

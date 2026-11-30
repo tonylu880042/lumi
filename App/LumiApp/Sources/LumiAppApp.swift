@@ -256,15 +256,34 @@ struct AppCompositionFactory {
 
             let hardware = MockHardwareControlPort()
 #if DEBUG
+            let validationTrial = AppPilotIdentityRecognitionComposition
+                .validationTrial(environment: ProcessInfo.processInfo.environment)
+            let liveQueryCapture = AppPilotIdentityRecognitionComposition
+                .makeLiveQueryCaptureController(
+                    validationTrial: validationTrial,
+                    environment: ProcessInfo.processInfo.environment
+                )
+            let shadowEvaluator =
+                AppPilotIdentityRecognitionComposition.makeShadowEvaluator(
+                    validationTrial: validationTrial,
+                    liveQueryCapture: liveQueryCapture
+                )
             let identity = AppPilotIdentityRecognitionComposition.makePort {
                 let service = try await identityServiceLoader.load()
-                return PilotIdentityRecognitionAdapter(source: service)
+                return PilotIdentityRecognitionAdapter(
+                    source: service,
+                    shadowEvaluator: shadowEvaluator,
+                    liveQueryCapture: liveQueryCapture
+                )
             }
             let visitorPresence = AppVisitorPresenceMonitoringPortProxy {
                 let service = try await identityServiceLoader.load()
                 return PilotVisitorPresenceMonitor(
                     source: service,
-                    departureAbsenceDuration: .seconds(3)
+                    departureAbsenceDuration: .seconds(3),
+                    onConfirmedDeparture: liveQueryCapture.map { capture in
+                        { @Sendable in await capture.confirmDeparture() }
+                    }
                 )
             }
             let memberAddressResolver:

@@ -36,6 +36,8 @@ enum SQLiteFaceEmbeddingStoreError: Error, Equatable, Sendable {
 /// makes later migration explicit and testable.
 actor SQLiteFaceEmbeddingStore {
     private let connection: SQLiteEmbeddingConnection
+    private let galleryStoreID = UUID()
+    private var cachedGallerySnapshot: RecognitionGallerySnapshot?
 
     init(databaseURL: URL) throws(SQLiteFaceEmbeddingStoreError) {
         var handle: OpaquePointer?
@@ -135,7 +137,71 @@ actor SQLiteFaceEmbeddingStore {
     }
 
     func sFaceSamples() throws(SQLiteFaceEmbeddingStoreError) -> [StoredFaceEmbeddingSample] {
-        try decodeSFaceSamples(from: sFaceRecords(memberID: nil))
+        let queryStarted = ContinuousClock.now
+        let records = try sFaceRecords(memberID: nil)
+        RecognitionTimingDiagnostics.record(
+            .galleryQuery, queryStarted.duration(to: .now)
+        )
+        let decodeStarted = ContinuousClock.now
+        let samples = try decodeSFaceSamples(from: records)
+        RecognitionTimingDiagnostics.record(
+            .galleryDecoding, decodeStarted.duration(to: .now)
+        )
+        return samples
+    }
+
+    /// Reuses the decoded gallery across observations and visits while the
+    /// SQLite revision is unchanged. Local changes and external-connection
+    /// writes both invalidate the cached snapshot.
+    func sFaceGallerySnapshot(
+        reusing previous: RecognitionGallerySnapshot?
+    ) async throws -> RecognitionGalleryRead {
+        let revisionBefore = try galleryRevision()
+        if let previous, previous.revision == revisionBefore {
+            return RecognitionGalleryRead(snapshot: previous, wasLoaded: false)
+        }
+        if let cached = cachedGallerySnapshot, cached.revision == revisionBefore {
+            return RecognitionGalleryRead(snapshot: cached, wasLoaded: false)
+        }
+        let samples = try sFaceSamples()
+        let revisionAfter = try galleryRevision()
+        let snapshot = RecognitionGallerySnapshot(
+            samples: samples,
+            revision: revisionBefore == revisionAfter ? revisionBefore : nil
+        )
+        if snapshot.revision != nil {
+            cachedGallerySnapshot = snapshot
+        } else {
+            cachedGallerySnapshot = nil
+        }
+        return RecognitionGalleryRead(
+            snapshot: snapshot,
+            wasLoaded: true
+        )
+    }
+
+    func enrolledSFaceMemberCount() throws(SQLiteFaceEmbeddingStoreError) -> Int {
+        let statement = try prepare(
+            "SELECT COUNT(DISTINCT member_id) FROM face_embeddings WHERE model_version = ?;"
+        )
+        defer { sqlite3_finalize(statement) }
+        try bind(SFaceEmbeddingRecordCodec.modelVersion, at: 1, in: statement)
+        guard sqlite3_step(statement) == SQLITE_ROW else {
+            throw .operationFailed
+        }
+        return Int(sqlite3_column_int64(statement, 0))
+    }
+
+    private func galleryRevision() throws(SQLiteFaceEmbeddingStoreError)
+        -> RecognitionGalleryRevision {
+        let statement = try prepare("PRAGMA data_version;")
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else { throw .operationFailed }
+        return RecognitionGalleryRevision(
+            storeID: galleryStoreID,
+            localChanges: Int64(sqlite3_total_changes(connection.pointer)),
+            externalDataVersion: sqlite3_column_int64(statement, 0)
+        )
     }
 
     func sFaceSamples(
@@ -454,6 +520,8 @@ actor SQLiteFaceEmbeddingStore {
         );
         CREATE INDEX IF NOT EXISTS face_embeddings_member
             ON face_embeddings(member_id, created_at);
+        CREATE INDEX IF NOT EXISTS face_embeddings_model_member
+            ON face_embeddings(model_version, member_id, created_at);
         CREATE TABLE IF NOT EXISTS local_member_profiles (
             member_id TEXT PRIMARY KEY,
             spoken_label TEXT NOT NULL,

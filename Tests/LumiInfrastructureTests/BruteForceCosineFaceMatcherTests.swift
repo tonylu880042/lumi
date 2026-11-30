@@ -46,6 +46,58 @@ struct BruteForceCosineFaceMatcherTests {
         #expect(evidence.secondCandidate?.memberID == memberB)
     }
 
+    @Test("developer sample scores retain each member and enrollment sample index")
+    func sampleScoresPreserveMemberAssociation() throws {
+        let query = try FaceEmbedding(modelVersion: "sface-4.10.0", components: [1, 0])
+        let memberA = try MemberID(rawValue: "member-a")
+        let memberB = try MemberID(rawValue: "member-b")
+        let samples = [
+            try sample(memberA, [0.8, 0.6]),
+            try sample(memberB, [0.6, 0.8]),
+            try sample(memberA, [1, 0]),
+            try StoredFaceEmbeddingSample(
+                memberID: memberB,
+                embedding: FaceEmbedding(modelVersion: "other-model", components: [1, 0])
+            ),
+            try sample(memberB, [0, 1]),
+        ]
+
+        let evidence = try BruteForceCosineFaceMatcher().evidence(
+            for: query, against: samples, includeSampleSimilarities: true
+        )
+
+        #expect(evidence.bestCandidate?.memberID == memberA)
+        #expect(evidence.sampleSimilarities.map { ($0.memberID.rawValue, $0.sampleIndex) }
+            .map { "\($0.0):\($0.1)" }
+            == ["member-a:1", "member-b:1", "member-a:2", "member-b:2"])
+        #expect(abs(evidence.sampleSimilarities[0].similarity - 0.8) < 0.000_001)
+        #expect(abs(evidence.sampleSimilarities[2].similarity - 1.0) < 0.000_001)
+        let ordinary = try BruteForceCosineFaceMatcher().evidence(for: query, against: samples)
+        #expect(ordinary.sampleSimilarities.isEmpty)
+        #expect(ordinary.bestCandidate == evidence.bestCandidate)
+    }
+
+    @Test("exposes a query's own gallery score even when its identity is outside Top-2")
+    func exposesNonTopTwoGroundTruthScore() throws {
+        let query = try FaceEmbedding(modelVersion: "sface-4.10.0", components: [1, 0])
+        let truth = try MemberID(rawValue: "truth")
+        let first = try MemberID(rawValue: "first")
+        let second = try MemberID(rawValue: "second")
+        let evidence = try BruteForceCosineFaceMatcher().evidence(
+            for: query,
+            against: [
+                try sample(truth, [0.2, 0.98]),
+                try sample(truth, [0.3, 0.954]),
+                try sample(first, [1, 0]),
+                try sample(second, [0.8, 0.6]),
+            ],
+            trackingMemberID: truth
+        )
+        #expect(evidence.bestCandidate?.memberID == first)
+        #expect(evidence.secondCandidate?.memberID == second)
+        #expect(abs((evidence.trackedSimilarity ?? 0) - 0.3) < 0.001)
+    }
+
     @Test("ignores samples from another model version")
     func ignoresIncompatibleModelVersion() throws {
         let query = try FaceEmbedding(modelVersion: "sface-4.10.0", components: [1, 0])

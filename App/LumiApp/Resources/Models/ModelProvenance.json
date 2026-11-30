@@ -11,17 +11,18 @@
       "components": {
         "Manifest.json": {
           "bytes": 617,
-          "sha256": "e5a3ad45ccaae3650d347aee7382043230e6bb202ae0ad07526c34233eb60bc9"
+          "sha256": "68aff1e0bfb9998c3e1c9a93a96787cad93d0182e99d2bc23c042ae43c5da60a"
         },
         "Data/com.apple.CoreML/model.mlmodel": {
-          "bytes": 44793,
-          "sha256": "9bb092e4b97dd08211e092628f8150f27cd5baa816d2feb57d6c1629272d69ce"
+          "bytes": 48548,
+          "sha256": "e1efcb13f4da3b8704637ca4c95e86e1a51e3d33a0afe14a3a8ab29a639bbbe5"
         },
         "Data/com.apple.CoreML/weights/weight.bin": {
-          "bytes": 38542848,
-          "sha256": "0d0f19ba62e35fcdc5fe4a6156971ec15b481373150b88295e641a4dd027d37c"
+          "bytes": 19296256,
+          "sha256": "97b7c06ffa35068a66418e3d8df60ef511d480775cc2eb6f80cf219e56c6267a"
         }
-      }
+      },
+      "computePrecision": "float16"
     },
     "YuNet": {
       "package": "YuNet.mlpackage",
@@ -33,17 +34,18 @@
       "components": {
         "Manifest.json": {
           "bytes": 617,
-          "sha256": "303cdc31fb58e71a4194d08a37a3cfd94c5568561b3effa657a1a265eb430872"
+          "sha256": "c88f340f4f38c81413578e1432833e28daa013aa82a589c16ce2d1a04eab4966"
         },
         "Data/com.apple.CoreML/model.mlmodel": {
-          "bytes": 79398,
-          "sha256": "4c1052cf336a9ac3416e9446616ed60c57c859d42d0f8066a0fefae854f7c39b"
+          "bytes": 88562,
+          "sha256": "5ba3cef7d7c870a320a3ee8d857144ea77f5244901f95e9c5ccb03ead6a2bac1"
         },
         "Data/com.apple.CoreML/weights/weight.bin": {
-          "bytes": 217704,
-          "sha256": "46ee672191a14e03b9794cffb3a381446cf3e886e94ff64dfc9553445924938b"
+          "bytes": 112020,
+          "sha256": "d6296bc3ae3048bf3815ef7df8ee934fde48018276c0b2278f93ba359556103b"
         }
-      }
+      },
+      "computePrecision": "float16"
     }
   },
   "licenses": {

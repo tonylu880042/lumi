@@ -16,6 +16,7 @@ public enum IdentityCalibrationError:
     CustomReflectable
 {
     case failed
+    case stalled
 
     public var description: String {
         "Identity calibration failed."

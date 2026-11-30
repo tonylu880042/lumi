@@ -1,6 +1,9 @@
 // Xcode 26 still imports Core ML without complete concurrency annotations.
 // Keep the compatibility shim local: MLModel remains actor-isolated and no
 // Core ML object crosses the Sendable driver boundary.
+#if canImport(Accelerate)
+import Accelerate
+#endif
 @preconcurrency import CoreML
 import Foundation
 
@@ -92,33 +95,36 @@ struct SFaceCoreMLInference: Sendable {
             throw .failed
         }
 
-        var values = Array(
-            repeating: Float.zero,
-            count: SFaceCoreMLInferenceContract.inputCount
-        )
-        do {
-            try face.bytes.withUnsafeBytes { rawBuffer in
-                guard rawBuffer.baseAddress != nil,
-                      rawBuffer.count == expectedByteCount else {
-                    throw SFaceCoreMLInferenceError.failed
+        let totalCount = SFaceCoreMLInferenceContract.inputCount
+        let values = [Float](unsafeUninitializedCapacity: totalCount) { destination, initializedCount in
+            face.bytes.withUnsafeBytes { (rawBuffer: UnsafeRawBufferPointer) in
+                guard rawBuffer.count == expectedByteCount,
+                      let sourceBase = rawBuffer.bindMemory(to: UInt8.self).baseAddress,
+                      let destinationBase = destination.baseAddress else {
+                    initializedCount = 0
+                    return
                 }
-
-                for y in 0..<height {
-                    for x in 0..<width {
-                        let pixelOffset = y * bytesPerRow + x * 4
-                        let planeOffset = y * width + x
-                        // Camera/SFaceAlignedFace bytes are BGRA; SFace's
-                        // official OpenCV path sends RGB after swapRB=true.
-                        values[planeOffset] = Float(rawBuffer[pixelOffset + 2])
-                        values[planeSize + planeOffset] = Float(rawBuffer[pixelOffset + 1])
-                        values[planeSize * 2 + planeOffset] = Float(rawBuffer[pixelOffset])
-                    }
+#if canImport(Accelerate)
+                let length = vDSP_Length(planeSize)
+                // Camera/SFaceAlignedFace bytes are BGRA; SFace's official
+                // OpenCV path sends RGB after swapRB=true.
+                vDSP_vfltu8(sourceBase.advanced(by: 2), 4, destinationBase, 1, length)
+                vDSP_vfltu8(sourceBase.advanced(by: 1), 4, destinationBase.advanced(by: planeSize), 1, length)
+                vDSP_vfltu8(sourceBase, 4, destinationBase.advanced(by: planeSize * 2), 1, length)
+#else
+                for index in 0..<planeSize {
+                    let pixelOffset = index * 4
+                    destinationBase[index] = Float(sourceBase[pixelOffset + 2])
+                    destinationBase[planeSize + index] = Float(sourceBase[pixelOffset + 1])
+                    destinationBase[planeSize * 2 + index] = Float(sourceBase[pixelOffset])
                 }
+#endif
+                initializedCount = totalCount
             }
-        } catch {
+        }
+        guard values.count == totalCount else {
             throw .failed
         }
-
         return values
     }
 }
@@ -127,6 +133,7 @@ struct SFaceCoreMLInference: Sendable {
 /// this slice; callers pass an already-loaded model through `sending`.
 actor SFaceCoreMLModelDriver: SFaceCoreMLInferenceDriver {
     private let model: MLModel
+    private var reusableInputs: [(array: MLMultiArray, provider: MLDictionaryFeatureProvider)] = []
 
     init(
         model: sending MLModel
@@ -139,12 +146,9 @@ actor SFaceCoreMLModelDriver: SFaceCoreMLInferenceDriver {
 
     func predict(values: [Float]) async throws -> [Float] {
         do {
-            let input = try Self.makeInput(values: values)
-            let provider = try MLDictionaryFeatureProvider(dictionary: [
-                SFaceCoreMLInferenceContract.inputName:
-                    MLFeatureValue(multiArray: input)
-            ])
-            let output = try await model.prediction(from: provider)
+            let slot = try acquireInputSlot(values: values)
+            defer { reusableInputs.append(slot) }
+            let output = try await model.prediction(from: slot.provider)
             guard output.featureNames == SFaceCoreMLInferenceContract.outputNames,
                   let feature = output.featureValue(
                     for: SFaceCoreMLInferenceContract.outputName
@@ -164,27 +168,42 @@ actor SFaceCoreMLModelDriver: SFaceCoreMLInferenceDriver {
         }
     }
 
-    private static func makeInput(values: [Float]) throws -> MLMultiArray {
+    private func acquireInputSlot(
+        values: [Float]
+    ) throws -> (array: MLMultiArray, provider: MLDictionaryFeatureProvider) {
         guard values.count == SFaceCoreMLInferenceContract.inputCount else {
             throw SFaceCoreMLInferenceError.failed
         }
 
-        let shape = SFaceCoreMLInferenceContract.inputShape.map {
-            NSNumber(value: $0)
+        let slot: (array: MLMultiArray, provider: MLDictionaryFeatureProvider)
+        if let existing = reusableInputs.popLast() {
+            slot = existing
+        } else {
+            let shape = SFaceCoreMLInferenceContract.inputShape.map {
+                NSNumber(value: $0)
+            }
+            let array = try MLMultiArray(shape: shape, dataType: .float32)
+            let provider = try MLDictionaryFeatureProvider(dictionary: [
+                SFaceCoreMLInferenceContract.inputName:
+                    MLFeatureValue(multiArray: array)
+            ])
+            slot = (array, provider)
         }
-        let input = try MLMultiArray(shape: shape, dataType: .float32)
-        try input.withUnsafeMutableBufferPointer(ofType: Float.self) {
+
+        try slot.array.withUnsafeMutableBufferPointer(ofType: Float.self) {
             buffer,
             strides in
             guard strides == SFaceCoreMLInferenceContract.inputStrides,
-                  buffer.count == values.count else {
+                  buffer.count == values.count,
+                  let destination = buffer.baseAddress else {
                 throw SFaceCoreMLInferenceError.failed
             }
-            for index in values.indices {
-                buffer[index] = values[index]
+            values.withUnsafeBufferPointer { source in
+                guard let sourceBase = source.baseAddress else { return }
+                memcpy(destination, sourceBase, values.count * MemoryLayout<Float>.stride)
             }
         }
-        return input
+        return slot
     }
 
     /// Internal regression seam for logical Float32 output copying. Core ML
@@ -204,40 +223,36 @@ actor SFaceCoreMLModelDriver: SFaceCoreMLInferenceDriver {
             throw .failed
         }
 
-        var values: [Float] = []
+        let values: [Float]
         do {
-            try array.withUnsafeBufferPointer(ofType: Float.self) { buffer in
-                guard let maxOffset = checkedMaximumOffset(
+            values = try array.withUnsafeBufferPointer(ofType: Float.self) { buffer -> [Float] in
+                guard checkedMaximumOffset(
                     shape: shape,
                     strides: strides,
                     bufferCount: buffer.count
-                ) else {
+                ) != nil, let sourceBase = buffer.baseAddress else {
                     throw SFaceCoreMLInferenceError.failed
                 }
 
-                values.reserveCapacity(SFaceCoreMLInferenceContract.outputCount)
-                var batchOffset = 0
-                for batch in 0..<shape[0] {
-                    var valueOffset = batchOffset
-                    for value in 0..<shape[1] {
-                        guard valueOffset >= 0, valueOffset <= maxOffset else {
-                            throw SFaceCoreMLInferenceError.failed
-                        }
-                        values.append(buffer[valueOffset])
-                        if value + 1 < shape[1] {
-                            guard let next = checkedAdd(valueOffset, strides[1])
-                            else {
-                                throw SFaceCoreMLInferenceError.failed
+                let outputCount = SFaceCoreMLInferenceContract.outputCount
+                return [Float](unsafeUninitializedCapacity: outputCount) { destination, initializedCount in
+                    guard let destinationBase = destination.baseAddress else {
+                        initializedCount = 0
+                        return
+                    }
+                    if strides[1] == 1 && (shape[0] == 1 || strides[0] == shape[1]) {
+                        memcpy(destinationBase, sourceBase, outputCount * MemoryLayout<Float>.stride)
+                    } else {
+                        var dstOffset = 0
+                        for batch in 0..<shape[0] {
+                            let batchBase = batch * strides[0]
+                            for index in 0..<shape[1] {
+                                destinationBase[dstOffset] = sourceBase[batchBase + index * strides[1]]
+                                dstOffset += 1
                             }
-                            valueOffset = next
                         }
                     }
-                    if batch + 1 < shape[0] {
-                        guard let next = checkedAdd(batchOffset, strides[0]) else {
-                            throw SFaceCoreMLInferenceError.failed
-                        }
-                        batchOffset = next
-                    }
+                    initializedCount = outputCount
                 }
             }
         } catch let error as SFaceCoreMLInferenceError {

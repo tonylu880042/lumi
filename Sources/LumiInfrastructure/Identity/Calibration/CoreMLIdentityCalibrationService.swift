@@ -14,10 +14,15 @@ protocol IdentityCalibrationFrameSource: Sendable {
     func start() async throws
     func stop() async
     func nextFrame() async throws -> CameraFrame
+    func nextLatestFrame() async throws -> CameraFrame
     func previewFrames() async -> AsyncStream<CameraFrame>
 }
 
 extension IdentityCalibrationFrameSource {
+    func nextLatestFrame() async throws -> CameraFrame {
+        try await nextFrame()
+    }
+
     /// Compatibility default for existing DEBUG-only frame-source fakes. The
     /// stream is finished immediately and never starts a camera or worker.
     func previewFrames() async -> AsyncStream<CameraFrame> {
@@ -38,6 +43,13 @@ protocol IdentityCalibrationCameraAdapter: Sendable {
 /// Internal frame-to-embedding boundary. Core ML and Vision remain behind it.
 protocol IdentityCalibrationEmbeddingProducing: Sendable {
     func embedding(for frame: CameraFrame) async throws -> FaceEmbedding?
+    func hasSingleFace(in frame: CameraFrame) async throws -> Bool
+}
+
+extension IdentityCalibrationEmbeddingProducing {
+    func hasSingleFace(in frame: CameraFrame) async throws -> Bool {
+        try await embedding(for: frame) != nil
+    }
 }
 
 /// Internal typed store boundary used by the calibration service and fakes.
@@ -50,6 +62,12 @@ protocol IdentityCalibrationStore: Sendable {
 
     func sFaceSamples() async throws -> [StoredFaceEmbeddingSample]
 
+    func sFaceGallerySnapshot(
+        reusing previous: RecognitionGallerySnapshot?
+    ) async throws -> RecognitionGalleryRead
+
+    func enrolledSFaceMemberCount() async throws -> Int
+
     func sFaceSamples(for memberID: MemberID) async throws -> [StoredFaceEmbeddingSample]
 
     func deleteRecords(for memberID: MemberID) async throws
@@ -58,6 +76,22 @@ protocol IdentityCalibrationStore: Sendable {
 }
 
 extension IdentityCalibrationStore {
+    func sFaceGallerySnapshot(
+        reusing previous: RecognitionGallerySnapshot?
+    ) async throws -> RecognitionGalleryRead {
+        _ = previous
+        return RecognitionGalleryRead(
+            snapshot: RecognitionGallerySnapshot(
+                samples: try await sFaceSamples(), revision: nil
+            ),
+            wasLoaded: true
+        )
+    }
+
+    func enrolledSFaceMemberCount() async throws -> Int {
+        Set(try await sFaceSamples().map(\.memberID)).count
+    }
+
     /// Existing calibration test stores may omit the management projection;
     /// production SQLiteFaceEmbeddingStore overrides this with the real
     /// `local_member_profiles` query.
@@ -92,6 +126,9 @@ public actor CoreMLIdentityCalibrationService:
     VoiceMemberAddressRepository,
     MemberMemoryProfileDirectory
 {
+    /// Public diagnostic label tied to the actual embedding implementation.
+    public static let validationModelIdentifier = SFaceCoreMLInference.modelVersion
+
     private let frameSource: any IdentityCalibrationFrameSource
     private let photoFrameSource: any IdentityCalibrationPhotoFrameSource
     private let embeddingPipeline: any IdentityCalibrationEmbeddingProducing
@@ -114,7 +151,8 @@ public actor CoreMLIdentityCalibrationService:
         visitorEnrollmentStore: (any VisitorEnrollmentStore)? = nil,
         photoFrameSource: any IdentityCalibrationPhotoFrameSource =
             ImageIOIdentityCalibrationPhotoFrameDecoder(),
-        enrollmentEvaluationFrameLimit: Int = 30
+        enrollmentEvaluationFrameLimit: Int = 30,
+        cameraStopGracePeriod: Duration = .zero
     ) {
         self.frameSource = frameSource
         self.photoFrameSource = photoFrameSource
@@ -126,7 +164,8 @@ public actor CoreMLIdentityCalibrationService:
             enrollmentEvaluationFrameLimit
         )
         self.cameraLeaseCoordinator = IdentityCalibrationCameraLeaseCoordinator(
-            frameSource: frameSource
+            frameSource: frameSource,
+            stopGracePeriod: cameraStopGracePeriod
         )
     }
 
@@ -275,9 +314,9 @@ public actor CoreMLIdentityCalibrationService:
     public func enrolledMemberCount() async throws -> Int {
         do {
             try Task.checkCancellation()
-            let samples = try await store.sFaceSamples()
+            let count = try await store.enrolledSFaceMemberCount()
             try Task.checkCancellation()
-            return Set(samples.map(\.memberID)).count
+            return count
         } catch let cancellation as CancellationError {
             throw cancellation
         } catch {
@@ -448,17 +487,58 @@ public actor CoreMLIdentityCalibrationService:
     public func captureReturnVisit() async throws -> IdentityCalibrationReturnResult {
         do {
             try Task.checkCancellation()
-            guard let embedding = try await captureEmbedding() else {
+            let preferLatestFrame = RecognitionGallerySequenceTrace.context?.snapshot() != nil
+            guard let embedding = try await captureEmbedding(
+                preferLatestFrame: preferLatestFrame
+            ) else {
                 try Task.checkCancellation()
                 return .noUsableFace
             }
             try Task.checkCancellation()
 
-            let samples = try await store.sFaceSamples()
+            let galleryStarted = ContinuousClock.now
+            let samples: [StoredFaceEmbeddingSample]
+            if let sequence = RecognitionGallerySequenceTrace.context {
+                let read = try await store.sFaceGallerySnapshot(
+                    reusing: sequence.snapshot()
+                )
+                sequence.update(read.snapshot)
+                samples = read.snapshot.samples
+                if read.wasLoaded {
+                    RecognitionTimingDiagnostics.record(
+                        .galleryLoading,
+                        galleryStarted.duration(to: .now)
+                    )
+                }
+            } else {
+                samples = try await store.sFaceSamples()
+                RecognitionTimingDiagnostics.record(
+                    .galleryLoading,
+                    galleryStarted.duration(to: .now)
+                )
+            }
+            RecognitionTimingTrace.context?.recordGallerySamples(samples.count)
             try Task.checkCancellation()
+            let matchingStarted = ContinuousClock.now
             let evidence = try matcher.evidence(
                 for: embedding,
-                against: samples
+                against: samples,
+                trackingMemberID:
+                    RecognitionObservationTrace.context?.groundTruthMemberID,
+                includeSampleSimilarities:
+                    RecognitionObservationTrace.context?.groundTruthMemberID != nil
+            )
+            RecognitionObservationTrace.context?.recordTrackedSimilarity(
+                evidence.trackedSimilarity
+            )
+            if !evidence.sampleSimilarities.isEmpty {
+                RecognitionObservationTrace.context?.recordSampleSimilarities(
+                    evidence.sampleSimilarities
+                )
+            }
+            RecognitionTimingDiagnostics.record(
+                .candidateMatching,
+                matchingStarted.duration(to: .now)
             )
             try Task.checkCancellation()
 
@@ -467,6 +547,8 @@ public actor CoreMLIdentityCalibrationService:
                 top1: Self.makeCandidate(from: evidence.bestCandidate),
                 top2: Self.makeCandidate(from: evidence.secondCandidate)
             ))
+        } catch IdentityCalibrationError.stalled {
+            throw IdentityCalibrationError.stalled
         } catch let cancellation as CancellationError {
             throw cancellation
         } catch {
@@ -477,14 +559,17 @@ public actor CoreMLIdentityCalibrationService:
         }
     }
 
-    /// Presence needs only a fresh usable face. It deliberately avoids the
-    /// SQLite gallery query and 800-member cosine ranking used by recognition.
+    /// Presence needs only a fresh single face via lightweight Vision detection.
+    /// It avoids YuNet, alignment, SFace embedding, SQLite gallery reads, and
+    /// cosine ranking.
     public func captureUsableFace() async throws -> Bool {
         do {
             try Task.checkCancellation()
-            let embedding = try await capturePresenceEmbedding()
+            let hasFace = try await capturePresenceFace()
             try Task.checkCancellation()
-            return embedding != nil
+            return hasFace
+        } catch IdentityCalibrationError.stalled {
+            throw IdentityCalibrationError.stalled
         } catch let cancellation as CancellationError {
             throw cancellation
         } catch IdentityCalibrationCaptureError.busy {
@@ -608,20 +693,40 @@ public actor CoreMLIdentityCalibrationService:
         }
     }
 
-    private func captureEmbedding() async throws -> FaceEmbedding? {
+    private func captureEmbedding(
+        preferLatestFrame: Bool = false
+    ) async throws -> FaceEmbedding? {
         try await withCaptureSlot {
-            try await self.captureEmbeddingWithoutGate()
+            try await self.captureEmbeddingWithoutGate(
+                preferLatestFrame: preferLatestFrame
+            )
         }
     }
 
-    private func capturePresenceEmbedding() async throws -> FaceEmbedding? {
+    private func capturePresenceFace() async throws -> Bool {
         try await withPresenceCaptureSlot {
-            try await self.captureEmbeddingWithoutGate()
+            let frameStarted = ContinuousClock.now
+            let frame = try await self.frameSource.nextLatestFrame()
+            RecognitionTimingDiagnostics.record(
+                .frameAvailability,
+                frameStarted.duration(to: .now)
+            )
+            try Task.checkCancellation()
+            return try await self.embeddingPipeline.hasSingleFace(in: frame)
         }
     }
 
-    private func captureEmbeddingWithoutGate() async throws -> FaceEmbedding? {
-        let frame = try await self.frameSource.nextFrame()
+    private func captureEmbeddingWithoutGate(
+        preferLatestFrame: Bool = false
+    ) async throws -> FaceEmbedding? {
+        let frameStarted = ContinuousClock.now
+        let frame = preferLatestFrame
+            ? try await self.frameSource.nextLatestFrame()
+            : try await self.frameSource.nextFrame()
+        RecognitionTimingDiagnostics.record(
+            .frameAvailability,
+            frameStarted.duration(to: .now)
+        )
         try Task.checkCancellation()
         return try await self.embeddingPipeline.embedding(for: frame)
     }
@@ -748,19 +853,33 @@ private actor IdentityCalibrationCameraLeaseCoordinator {
     }
 
     private let frameSource: any IdentityCalibrationFrameSource
+    private let stopGracePeriod: Duration
     private var activeLeaseIDs: Set<UInt64> = []
     private var pendingAcquireCount = 0
     private var nextLeaseID: UInt64 = 0
     private var startTask: Task<Void, Error>?
+    private var cameraRunning = false
     private var nextStopGeneration: UInt64 = 0
     private var stopOperation: StopOperation?
+    private var graceStopGeneration: UInt64 = 0
+    private var graceStopTask: Task<Void, Never>?
 
-    init(frameSource: any IdentityCalibrationFrameSource) {
+    init(
+        frameSource: any IdentityCalibrationFrameSource,
+        stopGracePeriod: Duration = .zero
+    ) {
         self.frameSource = frameSource
+        self.stopGracePeriod = stopGracePeriod
     }
 
     func acquire() async throws -> Lease {
         try Task.checkCancellation()
+
+        if let graceStopTask {
+            graceStopGeneration &+= 1
+            graceStopTask.cancel()
+            self.graceStopTask = nil
+        }
 
         if let stopOperation {
             await stopOperation.task.value
@@ -771,7 +890,7 @@ private actor IdentityCalibrationCameraLeaseCoordinator {
         pendingAcquireCount += 1
 
         let taskToAwait: Task<Void, Error>?
-        if activeLeaseIDs.isEmpty {
+        if !cameraRunning && activeLeaseIDs.isEmpty {
             if let startTask {
                 taskToAwait = startTask
             } else {
@@ -791,6 +910,7 @@ private actor IdentityCalibrationCameraLeaseCoordinator {
                 try await taskToAwait.value
                 try Task.checkCancellation()
                 startTask = nil
+                cameraRunning = true
             }
 
             pendingAcquireCount -= 1
@@ -815,16 +935,47 @@ private actor IdentityCalibrationCameraLeaseCoordinator {
         guard activeLeaseIDs.isEmpty, pendingAcquireCount == 0, startTask == nil else {
             return
         }
+        if stopGracePeriod > .zero {
+            scheduleGracePeriodStop()
+            return
+        }
+        await stopCameraStream()
+    }
+
+    private func scheduleGracePeriodStop() {
+        graceStopTask?.cancel()
+        graceStopGeneration &+= 1
+        let generation = graceStopGeneration
+        let delay = stopGracePeriod
+        graceStopTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            await self?.finishGracePeriodStop(generation: generation)
+        }
+    }
+
+    private func finishGracePeriodStop(generation: UInt64) async {
+        guard graceStopGeneration == generation else { return }
+        graceStopTask = nil
+        guard activeLeaseIDs.isEmpty, pendingAcquireCount == 0, startTask == nil, cameraRunning else {
+            return
+        }
         await stopCameraStream()
     }
 
     private func stopCameraStream() async {
+        graceStopTask?.cancel()
+        graceStopTask = nil
         if let stopOperation {
             await stopOperation.task.value
             clearStopOperation(generation: stopOperation.generation)
             return
         }
 
+        cameraRunning = false
         let frameSource = frameSource
         nextStopGeneration &+= 1
         let generation = nextStopGeneration
@@ -975,12 +1126,14 @@ public enum CoreMLIdentityCalibrationFactory {
     public static func load(
         sFaceModelURL: URL,
         yuNetModelURL: URL,
-        databaseURL: URL
+        databaseURL: URL,
+        cameraStopGracePeriod: Duration = .zero
     ) async throws -> CoreMLIdentityCalibrationService {
         try await load(
             sFaceModelURL: sFaceModelURL,
             yuNetModelURL: yuNetModelURL,
             databaseURL: databaseURL,
+            cameraStopGracePeriod: cameraStopGracePeriod,
             diagnosticSink: IdentityDiagnostics.record
         )
     }
@@ -989,6 +1142,7 @@ public enum CoreMLIdentityCalibrationFactory {
         sFaceModelURL: URL,
         yuNetModelURL: URL,
         databaseURL: URL,
+        cameraStopGracePeriod: Duration = .zero,
         diagnosticSink: @escaping IdentityDiagnosticSink
     ) async throws -> CoreMLIdentityCalibrationService {
         do {
@@ -1005,13 +1159,20 @@ public enum CoreMLIdentityCalibrationFactory {
                 throw IdentityCalibrationError.failed
             }
 
-            let configuration = MLModelConfiguration()
+            let sFaceConfiguration = MLModelConfiguration()
+            let yuNetConfiguration = MLModelConfiguration()
+            async let loadedSFaceModel = MLModel.load(
+                contentsOf: sFaceModelURL,
+                configuration: sFaceConfiguration
+            )
+            async let loadedYuNetModel = MLModel.load(
+                contentsOf: yuNetModelURL,
+                configuration: yuNetConfiguration
+            )
+
             let sFaceModel: MLModel
             do {
-                sFaceModel = try await MLModel.load(
-                    contentsOf: sFaceModelURL,
-                    configuration: configuration
-                )
+                sFaceModel = try await loadedSFaceModel
             } catch let cancellation as CancellationError {
                 throw cancellation
             } catch {
@@ -1022,10 +1183,7 @@ public enum CoreMLIdentityCalibrationFactory {
             try Task.checkCancellation()
             let yuNetModel: MLModel
             do {
-                yuNetModel = try await MLModel.load(
-                    contentsOf: yuNetModelURL,
-                    configuration: configuration
-                )
+                yuNetModel = try await loadedYuNetModel
             } catch let cancellation as CancellationError {
                 throw cancellation
             } catch {
@@ -1090,7 +1248,8 @@ public enum CoreMLIdentityCalibrationFactory {
                 frameSource: frameSource,
                 embeddingPipeline: embeddingPipeline,
                 store: store,
-                visitorEnrollmentStore: store
+                visitorEnrollmentStore: store,
+                cameraStopGracePeriod: cameraStopGracePeriod
             )
             diagnosticSink(.identityFactoryLoadSucceeded)
             return service

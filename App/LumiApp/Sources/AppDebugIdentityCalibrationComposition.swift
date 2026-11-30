@@ -5,6 +5,8 @@ import LumiApplication
 import LumiDomain
 import LumiInfrastructure
 import LumiPresentation
+import OSLog
+import UIKit
 
 /// Lazy Application-port boundary for the DEBUG identity calibration tool.
 ///
@@ -156,6 +158,9 @@ actor AppPilotIdentityRecognitionPortProxy: IdentityRecognitionPort {
             let result = try await port.recognizeCurrentVisitor()
             try Task.checkCancellation()
             return result
+        } catch let error as IdentityRecognitionError {
+            guard !Task.isCancelled else { throw CancellationError() }
+            throw error
         } catch let cancellation as CancellationError {
             throw cancellation
         } catch {
@@ -304,7 +309,9 @@ actor AppCoreMLIdentityServiceLoader {
     private var loadingTask: Task<CoreMLIdentityCalibrationService, Error>?
 
     init(loader: @escaping Loader = {
-        try await AppIdentityCalibrationComposition.loadProductionService()
+        try await AppIdentityCalibrationComposition.loadProductionService(
+            cameraStopGracePeriod: .seconds(2)
+        )
     }) {
         self.loader = loader
     }
@@ -455,7 +462,9 @@ enum AppIdentityCalibrationComposition {
 
     /// Builds the single concrete DEBUG identity graph used by either the
     /// calibration tool or the 44B session pilot. Callers keep this lazy.
-    static func loadProductionService() async throws
+    static func loadProductionService(
+        cameraStopGracePeriod: Duration = .zero
+    ) async throws
         -> CoreMLIdentityCalibrationService
     {
         try Task.checkCancellation()
@@ -477,7 +486,8 @@ enum AppIdentityCalibrationComposition {
         return try await CoreMLIdentityCalibrationFactory.load(
             sFaceModelURL: resources.sFaceModelURL,
             yuNetModelURL: resources.yuNetModelURL,
-            databaseURL: derivedDatabaseURL
+            databaseURL: derivedDatabaseURL,
+            cameraStopGracePeriod: cameraStopGracePeriod
         )
     }
 
@@ -489,6 +499,156 @@ enum AppIdentityCalibrationComposition {
 
 /// DEBUG-only session composition for the owner-approved 44B pilot.
 enum AppPilotIdentityRecognitionComposition {
+    private static let validationLogger = Logger(
+        subsystem: "com.curves.lumi", category: "recognition-v2-validation"
+    )
+
+    static func makeShadowEvaluator() -> any RecognitionShadowEvaluationPort {
+        makeShadowEvaluator(
+            validationTrial: validationTrial(environment: ProcessInfo.processInfo.environment),
+            liveQueryCapture: nil
+        )
+    }
+
+    static func makeShadowEvaluator(
+        validationTrial requested: RecognitionValidationTrial?,
+        liveQueryCapture: LiveQueryCaptureController?
+    ) -> any RecognitionShadowEvaluationPort {
+        var telemetry: any RecognitionShadowTelemetryPort =
+            OSLogRecognitionShadowTelemetryAdapter()
+        let trial = requested
+        if let requested,
+           let support = FileManager.default.urls(
+               for: .applicationSupportDirectory, in: .userDomainMask
+           ).first,
+           let recorder = try? RecognitionValidationJSONLRecorder(
+               directoryURL: support.appendingPathComponent("RecognitionValidation")
+           ) {
+            telemetry = CombinedRecognitionShadowTelemetry(ports: [telemetry, recorder])
+            validationLogger.info(
+                "event=validation-armed session=\(requested.session.sessionID, privacy: .public) trial=\(requested.trialID, privacy: .public) scenario=\(requested.scenario.rawValue, privacy: .public) truth=\(requested.groundTruthToken, privacy: .public) planned=\(requested.session.plannedEvents, privacy: .public)"
+            )
+        }
+        if let liveQueryCapture {
+            telemetry = CombinedRecognitionShadowTelemetry(
+                ports: [telemetry, liveQueryCapture]
+            )
+        }
+        return EvaluateRecognitionShadowUseCase(
+            policy: LocalIdentityDecisionPolicy(
+                configuration: .phase3Shadow
+            ),
+            telemetry: telemetry,
+            validationTrial: trial
+        )
+    }
+
+    static func makeLiveQueryCaptureController(
+        validationTrial trial: RecognitionValidationTrial?,
+        environment: [String: String]
+    ) -> LiveQueryCaptureController? {
+        guard environment["LUMI_LIVE_QUERY_CAPTURE_ENABLED"] == "1" else {
+            return nil
+        }
+        guard let trial,
+              let rawTarget = environment["LUMI_LIVE_QUERY_TARGET_VALID_QUERIES"],
+              let target = Int(rawTarget),
+              target == trial.session.plannedEvents,
+              let support = FileManager.default.urls(
+                  for: .applicationSupportDirectory, in: .userDomainMask
+              ).first,
+              let controller = try? LiveQueryCaptureController(
+                  directoryURL: support.appendingPathComponent("RecognitionValidation"),
+                  trial: trial,
+                  targetValidQueries: target
+              ) else {
+            validationLogger.error("event=LIVE-QUERY-CAPTURE-NOT-ARMED")
+            return nil
+        }
+        validationLogger.info(
+            "event=LIVE-QUERY-CAPTURE-ARMED token=\(trial.groundTruthToken, privacy: .public) target=\(target)"
+        )
+        return controller
+    }
+
+    static func validationTrial(
+        environment: [String: String]
+    ) -> RecognitionValidationTrial? {
+        guard environment["LUMI_VALIDATION_ENABLED"] == "1",
+              let sessionID = environment["LUMI_VALIDATION_SESSION_ID"],
+              let trialID = environment["LUMI_VALIDATION_TRIAL_ID"],
+              let rawScenario = environment["LUMI_VALIDATION_SCENARIO"],
+              let scenario = RecognitionValidationCondition(rawValue: rawScenario),
+              let rawTruthToken = environment["LUMI_VALIDATION_GROUND_TRUTH_TOKEN"],
+              let rawMap = environment["LUMI_VALIDATION_IDENTITY_MAP"],
+              let rawGallerySize = environment["LUMI_VALIDATION_EXPECTED_GALLERY_SAMPLES"],
+              let expectedGallerySamples = Int(rawGallerySize),
+              let rawPlannedEvents = environment["LUMI_VALIDATION_PLANNED_EVENTS"],
+              let plannedEvents = Int(rawPlannedEvents),
+              let identityTokens = validationIdentityMap(rawMap)
+        else { return nil }
+        let truth: RecognitionValidationGroundTruth
+        if rawTruthToken == "UNKNOWN" || rawTruthToken.hasPrefix("U") {
+            truth = .unknown
+        } else if let token = try? RecognitionValidationIdentityToken(
+                      rawValue: rawTruthToken
+                  ), let memberID = identityTokens[token] {
+            truth = .known(memberID)
+        } else {
+            return nil
+        }
+        guard scenario != .unknownPerson || truth == .unknown else {
+            return nil
+        }
+        guard let session = try? RecognitionValidationSession(
+            sessionID: sessionID,
+            deviceModel: UIDevice.current.model + " " + validationMachineIdentifier(),
+            osVersion: UIDevice.current.systemVersion,
+            appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString")
+                as? String ?? "unavailable",
+            buildNumber: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion")
+                as? String ?? "unavailable",
+            modelIdentifier: CoreMLIdentityCalibrationService.validationModelIdentifier,
+            expectedGallerySamples: expectedGallerySamples,
+            notesCode: environment["LUMI_VALIDATION_NOTES_CODE"],
+            startedAt: Date(), plannedEvents: plannedEvents
+        ) else { return nil }
+        return try? RecognitionValidationTrial(
+            trialID: trialID, scenario: scenario, groundTruth: truth,
+            identityTokens: identityTokens, session: session,
+            groundTruthToken: rawTruthToken
+        )
+    }
+
+    private static func validationIdentityMap(
+        _ raw: String
+    ) -> [RecognitionValidationIdentityToken: MemberID]? {
+        let pairs = raw.split(separator: ",", omittingEmptySubsequences: false)
+        guard !pairs.isEmpty, pairs.count <= 100 else { return nil }
+        var result: [RecognitionValidationIdentityToken: MemberID] = [:]
+        for pair in pairs {
+            let parts = pair.split(separator: "=", omittingEmptySubsequences: false)
+            guard parts.count == 2,
+                  let token = try? RecognitionValidationIdentityToken(
+                      rawValue: String(parts[0])
+                  ),
+                  let memberID = try? MemberID(rawValue: String(parts[1])),
+                  result[token] == nil else { return nil }
+            result[token] = memberID
+        }
+        return result
+    }
+
+    private static func validationMachineIdentifier() -> String {
+        var system = utsname()
+        guard uname(&system) == 0 else { return "unavailable" }
+        return withUnsafeBytes(of: system.machine) { bytes in
+            let end = bytes.firstIndex(of: 0) ?? bytes.count
+            let raw = String(decoding: bytes.prefix(end), as: UTF8.self)
+            return raw.replacingOccurrences(of: ",", with: "-")
+        }
+    }
+
     /// Owner-approved DEBUG-Live bridge: a safe enrollment identifier may be
     /// spoken as a temporary address until the member system supplies a name.
     /// Invalid/free-form identifiers remain anonymous.
@@ -505,10 +665,14 @@ enum AppPilotIdentityRecognitionComposition {
     }
 
     static func makePort() -> any IdentityRecognitionPort {
-        makePort {
+        let shadowEvaluator = makeShadowEvaluator()
+        return makePort {
             let service = try await AppIdentityCalibrationComposition
                 .loadProductionService()
-            return PilotIdentityRecognitionAdapter(source: service)
+            return PilotIdentityRecognitionAdapter(
+                source: service,
+                shadowEvaluator: shadowEvaluator
+            )
         }
     }
 }

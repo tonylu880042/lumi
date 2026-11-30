@@ -1,4 +1,5 @@
 import OSLog
+import LumiDomain
 
 /// Closed, privacy-safe identity diagnostics.
 ///
@@ -6,6 +7,28 @@ import OSLog
 /// from attaching names, member identifiers, images, embeddings, framework
 /// errors, or other runtime payloads to a log line.
 enum IdentityDiagnosticEvent: String, CaseIterable, Equatable, Sendable {
+    case identityDecisionKnown = "identity decision known"
+    case identityDecisionNoUsableFace = "identity decision unknown reason=no-usable-face"
+    case identityDecisionNoCandidates = "identity decision unknown reason=no-candidates"
+    case identityDecisionLowScore = "identity decision unknown reason=low-score"
+    case identityDecisionAmbiguous = "identity decision unknown reason=ambiguous-candidates"
+    case identityDecisionInconsistent = "identity decision unknown reason=inconsistent-observations"
+    case identityDecisionInsufficient = "identity decision unknown reason=insufficient-observations"
+    case identityDecisionInvalidEvidence = "identity decision unknown reason=invalid-evidence"
+
+    static func recognitionDecision(_ decision: RecognitionDecision) -> Self {
+        switch decision {
+        case .known: .identityDecisionKnown
+        case .unknown(reason: .noUsableFace): .identityDecisionNoUsableFace
+        case .unknown(reason: .noCandidates): .identityDecisionNoCandidates
+        case .unknown(reason: .scoreBelowThreshold): .identityDecisionLowScore
+        case .unknown(reason: .ambiguousCandidates): .identityDecisionAmbiguous
+        case .unknown(reason: .inconsistentObservations): .identityDecisionInconsistent
+        case .unknown(reason: .insufficientObservations): .identityDecisionInsufficient
+        case .unknown(reason: .invalidEvidence): .identityDecisionInvalidEvidence
+        }
+    }
+
     case cameraStartRequested = "camera start requested"
     case cameraStartSucceeded = "camera start succeeded"
     case cameraStartCancelled = "camera start cancelled"
@@ -126,7 +149,15 @@ enum IdentityDiagnosticEvent: String, CaseIterable, Equatable, Sendable {
              .presenceDepartureFailedCameraStart,
              .presenceDepartureFailedFaceCapture:
             .error
-        case .cameraInterruptedBackground,
+        case .identityDecisionKnown,
+             .identityDecisionNoUsableFace,
+             .identityDecisionNoCandidates,
+             .identityDecisionLowScore,
+             .identityDecisionAmbiguous,
+             .identityDecisionInconsistent,
+             .identityDecisionInsufficient,
+             .identityDecisionInvalidEvidence,
+             .cameraInterruptedBackground,
              .cameraInterruptedDeviceInUse,
              .cameraInterruptedMultipleForegroundApps,
              .cameraInterruptedSystemPressure,

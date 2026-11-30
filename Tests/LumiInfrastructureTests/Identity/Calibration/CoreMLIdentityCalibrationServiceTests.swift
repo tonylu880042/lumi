@@ -6,6 +6,49 @@ import Testing
 
 @Suite("Core ML identity calibration service")
 struct CoreMLIdentityCalibrationServiceTests {
+    @Test("three recognition observations decode one unchanged gallery and infer three embeddings")
+    func sequenceGalleryReuse() async throws {
+        let databaseURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lumi-gallery-sequence-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: databaseURL) }
+        let store = try SQLiteFaceEmbeddingStore(databaseURL: databaseURL)
+        let amy = try MemberID(rawValue: "amy")
+        let embedding = try makeEmbedding(axis: 0)
+        try await store.save(memberID: amy, embedding: embedding, createdAt: .now)
+        let pipeline = RecordingCalibrationEmbeddingPipeline(.success(embedding))
+        let service = CoreMLIdentityCalibrationService(
+            frameSource: ImmediateCalibrationFrameSource(frame: try makeFrame(byte: 7)),
+            embeddingPipeline: pipeline,
+            store: store
+        )
+        try await service.startCamera()
+        defer { Task { await service.stopCamera() } }
+        let gallerySequence = RecognitionGallerySequenceContext()
+        let timingContext = RecognitionTimingContext()
+
+        for _ in 0..<3 {
+            let result = try await RecognitionGallerySequenceTrace.$context.withValue(
+                gallerySequence
+            ) {
+                try await RecognitionTimingTrace.$context.withValue(timingContext) {
+                    try await service.captureReturnVisit()
+                }
+            }
+            guard case let .measured(evidence) = result else {
+                Issue.record("expected measured result")
+                return
+            }
+            #expect(evidence.top1?.memberID == amy)
+        }
+        let timing = timingContext.timing(
+            decisionLatency: .zero, decisionWasKnown: false, at: .now
+        )
+        #expect(timing.galleryLoadCount == 1)
+        #expect(timing.galleryDecodeCount == 1)
+        #expect(timing.gallerySampleCount == 1)
+        #expect(await pipeline.callCount == 3)
+    }
+
     @Test("identity diagnostics are fixed payload-free categories")
     func identityDiagnosticsArePayloadFree() {
         let events = IdentityDiagnosticEvent.allCases
@@ -62,6 +105,75 @@ struct CoreMLIdentityCalibrationServiceTests {
 
         #expect(try await task.value == fresh)
         await source.stop()
+    }
+
+    @Test("nextLatestFrame returns the next frame immediately without discarding an extra frame")
+    func concreteFrameSourceNextLatestFrameDoesNotDiscardExtraFrame() async throws {
+        let adapter = BufferedCameraAdapter()
+        let source = IdentityCalibrationCameraFrameSource(adapter: adapter)
+        try await source.start()
+        let first = try makeFrame(byte: 11)
+        let second = try makeFrame(byte: 12)
+
+        let firstTask = Task { try await source.nextLatestFrame() }
+        await adapter.send(first)
+        #expect(try await firstTask.value == first)
+
+        let secondTask = Task { try await source.nextLatestFrame() }
+        await adapter.send(second)
+        #expect(try await secondTask.value == second)
+        await source.stop()
+    }
+
+    @Test("camera stop grace period keeps the camera warm for immediate re-acquire and stops after expiry")
+    func cameraStopGracePeriodKeepsCameraWarmAcrossQuickHandoff() async throws {
+        let source = RecordingCalibrationFrameSource()
+        let service = CoreMLIdentityCalibrationService(
+            frameSource: source,
+            embeddingPipeline: RecordingCalibrationEmbeddingPipeline(.success(try makeEmbedding(axis: 0))),
+            store: RecordingCalibrationStore(),
+            cameraStopGracePeriod: .milliseconds(80)
+        )
+
+        try await service.startCamera()
+        await service.stopCamera()
+        // Immediate re-acquire (arrival -> recognition handoff) must reuse running camera.
+        try await service.startCamera()
+        #expect(await source.startCallCount == 1)
+        #expect(await source.stopCallCount == 0)
+
+        await service.stopCamera()
+        try await Task.sleep(for: .milliseconds(160))
+        #expect(await source.stopCallCount == 1)
+    }
+
+    @Test("camera capture reports a stall when no fresh frame arrives")
+    func concreteFrameSourceReportsStall() async throws {
+        let adapter = BufferedCameraAdapter()
+        let source = IdentityCalibrationCameraFrameSource(adapter: adapter)
+        try await source.start()
+
+        await #expect(throws: IdentityCalibrationError.stalled) {
+            _ = try await source.nextFrame()
+        }
+        await source.stop()
+    }
+
+    @Test("a stalled frame is reported by presence and identity capture")
+    func frameStallPropagatesThroughCalibrationService() async throws {
+        let service = CoreMLIdentityCalibrationService(
+            frameSource: StalledCalibrationFrameSource(),
+            embeddingPipeline: RecordingCalibrationEmbeddingPipeline(.success(try makeEmbedding(axis: 0))),
+            store: RecordingCalibrationStore()
+        )
+        try await service.startCamera()
+        await #expect(throws: IdentityCalibrationError.stalled) {
+            _ = try await service.captureUsableFace()
+        }
+        await #expect(throws: IdentityCalibrationError.stalled) {
+            _ = try await service.captureReturnVisit()
+        }
+        await service.stopCamera()
     }
 
     @Test("stopping concrete camera source cancels its pending fresh frame")
@@ -1241,6 +1353,12 @@ private final class IdentityFactoryDiagnosticRecorder: @unchecked Sendable {
     }
 }
 
+private actor StalledCalibrationFrameSource: IdentityCalibrationFrameSource {
+    func start() async throws {}
+    func stop() async {}
+    func nextFrame() async throws -> CameraFrame { throw IdentityCalibrationError.stalled }
+}
+
 private actor RecordingCalibrationFrameSource: IdentityCalibrationFrameSource {
     private var running = false
     private var pending: CheckedContinuation<CameraFrame, Error>?
@@ -1249,6 +1367,7 @@ private actor RecordingCalibrationFrameSource: IdentityCalibrationFrameSource {
         bufferingPolicy: .bufferingNewest(16)
     )
     private(set) var startCallCount = 0
+    private(set) var stopCallCount = 0
     private(set) var nextFrameCallCount = 0
 
     func start() async throws {
@@ -1258,6 +1377,7 @@ private actor RecordingCalibrationFrameSource: IdentityCalibrationFrameSource {
 
     func stop() async {
         running = false
+        stopCallCount += 1
         pending?.resume(throwing: CancellationError())
         pending = nil
     }
@@ -1655,4 +1775,18 @@ private actor CommitOnCancellationCalibrationStore: IdentityCalibrationStore {
 
 private enum MarkerError: Error {
     case marker
+}
+
+private actor ImmediateCalibrationFrameSource: IdentityCalibrationFrameSource {
+    private let frame: CameraFrame
+    private var running = false
+
+    init(frame: CameraFrame) { self.frame = frame }
+
+    func start() async throws { running = true }
+    func stop() async { running = false }
+    func nextFrame() async throws -> CameraFrame {
+        guard running else { throw IdentityCalibrationError.failed }
+        return frame
+    }
 }

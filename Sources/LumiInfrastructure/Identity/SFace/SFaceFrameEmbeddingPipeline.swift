@@ -1,4 +1,5 @@
 import Foundation
+import LumiDomain
 
 /// Stable, payload-free failure for the frame-to-embedding composition.
 enum SFaceFrameEmbeddingPipelineError:
@@ -49,6 +50,7 @@ struct SFaceFrameEmbeddingPipeline: Sendable {
     private let yuNetDetector: any YuNetFaceCandidateDetecting
     private let sFaceInference: any SFaceEmbeddingInferring
     private let diagnosticSink: IdentityDiagnosticSink
+    private let timingSink: RecognitionStageTimingSink
     private let targetSelector = FaceTargetSelector()
     private let pairer = VisionYuNetCandidatePairer()
     private let cropper = SFaceAlignmentCropper()
@@ -58,12 +60,30 @@ struct SFaceFrameEmbeddingPipeline: Sendable {
         yuNetDetector: any YuNetFaceCandidateDetecting,
         sFaceInference: any SFaceEmbeddingInferring,
         diagnosticSink: @escaping IdentityDiagnosticSink =
-            IdentityDiagnostics.record
+            IdentityDiagnostics.record,
+        timingSink: @escaping RecognitionStageTimingSink =
+            RecognitionTimingDiagnostics.record
     ) {
         self.visionDetector = visionDetector
         self.yuNetDetector = yuNetDetector
         self.sFaceInference = sFaceInference
         self.diagnosticSink = diagnosticSink
+        self.timingSink = timingSink
+    }
+
+    /// Lightweight presence check: runs Vision face-rectangle detection only
+    /// and skips YuNet, alignment, and SFace embedding inference.
+    func hasSingleFace(in frame: CameraFrame) async throws -> Bool {
+        try Task.checkCancellation()
+
+        let visionFaces = try await runStage(
+            failure: .framePipelineFailedVision,
+            timingStage: .faceDetection
+        ) {
+            try await visionDetector.detect(frame: frame)
+        }
+        try Task.checkCancellation()
+        return targetSelector.select(from: visionFaces) != nil
     }
 
     /// Returns one normalized embedding only for a unique, pairable face.
@@ -76,7 +96,8 @@ struct SFaceFrameEmbeddingPipeline: Sendable {
         try Task.checkCancellation()
 
         let visionFaces = try await runStage(
-            failure: .framePipelineFailedVision
+            failure: .framePipelineFailedVision,
+            timingStage: .faceDetection
         ) {
             try await visionDetector.detect(frame: frame)
         }
@@ -86,9 +107,28 @@ struct SFaceFrameEmbeddingPipeline: Sendable {
             try Task.checkCancellation()
             return nil
         }
+        RecognitionTimingTrace.context?.markFaceDetected()
+        if let capture = RecognitionObservationTrace.context,
+           let bounds = try? NormalizedFaceBounds(
+               x: visionTarget.boundingBox.x,
+               y: visionTarget.boundingBox.y,
+               width: visionTarget.boundingBox.width,
+               height: visionTarget.boundingBox.height
+           ),
+           let input = try? FaceQualityInput(
+               bounds: bounds,
+               frameWidth: frame.width,
+               frameHeight: frame.height,
+               detectionConfidence: visionTarget.confidence,
+               yawRadians: visionTarget.pose?.yawRadians,
+               rollRadians: visionTarget.pose?.rollRadians
+           ) {
+            capture.record(input)
+        }
 
         let yuNetCandidates = try await runStage(
-            failure: .framePipelineFailedYuNet
+            failure: .framePipelineFailedYuNet,
+            timingStage: .yuNetCandidates
         ) {
             try await yuNetDetector.detect(frame: frame)
         }
@@ -104,17 +144,24 @@ struct SFaceFrameEmbeddingPipeline: Sendable {
 
         try Task.checkCancellation()
         let alignedFace = try await runStage(
-            failure: .framePipelineFailedAlignment
+            failure: .framePipelineFailedAlignment,
+            timingStage: .alignment
         ) {
             try cropper.crop(
                 frame: frame,
-                landmarks: landmarks
+                landmarks: landmarks,
+                includeGeometry:
+                    RecognitionObservationTrace.context?.groundTruthMemberID != nil
             )
         }
+        RecognitionObservationTrace.context?.recordAlignmentGeometry(
+            alignedFace.geometry
+        )
         try Task.checkCancellation()
 
         let embedding = try await runStage(
-            failure: .framePipelineFailedSFace
+            failure: .framePipelineFailedSFace,
+            timingStage: .embeddingGeneration
         ) {
             try await sFaceInference.embedding(
                 for: alignedFace
@@ -126,8 +173,11 @@ struct SFaceFrameEmbeddingPipeline: Sendable {
 
     private func runStage<Value: Sendable>(
         failure event: IdentityDiagnosticEvent,
+        timingStage: RecognitionTimingStage,
         _ operation: () async throws -> Value
     ) async throws -> Value {
+        let started = ContinuousClock.now
+        defer { timingSink(timingStage, started.duration(to: .now)) }
         do {
             return try await operation()
         } catch let cancellation as CancellationError {

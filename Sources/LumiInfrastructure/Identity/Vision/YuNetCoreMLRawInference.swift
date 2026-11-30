@@ -1,6 +1,9 @@
 // Xcode 26 still imports MLModel without complete concurrency annotations.
 // Keep that compatibility shim local: MLModel stays actor-isolated and no
 // Core ML object crosses the Sendable driver boundary.
+#if canImport(Accelerate)
+import Accelerate
+#endif
 @preconcurrency import CoreML
 import Foundation
 
@@ -59,9 +62,7 @@ struct YuNetCoreMLRawInference: Sendable {
         // This internal boundary is intentionally fail-closed: preprocessor
         // output values must remain finite bytes before entering Core ML.
         guard input.values.count == YuNetCoreMLRawInferenceContract.inputCount,
-              input.values.allSatisfy({
-                  $0.isFinite && (0...255).contains($0)
-              }) else {
+              input.isValidatedByteRange || Self.isValidByteRange(input.values) else {
             throw YuNetCoreMLRawInferenceError.failed
         }
 
@@ -107,12 +108,41 @@ struct YuNetCoreMLRawInference: Sendable {
             guard let tensor = tensorsByName[spec.name],
                   tensor.shape == spec.shape,
                   tensor.values.count == spec.count,
-                  tensor.values.allSatisfy(\.isFinite) else {
+                  Self.allFinite(tensor.values) else {
                 throw .failed
             }
             canonical.append(tensor)
         }
         return canonical
+    }
+
+    private static func isValidByteRange(_ values: [Float]) -> Bool {
+        guard !values.isEmpty else { return true }
+#if canImport(Accelerate)
+        var sum: Float = 0
+        var minimum: Float = 0
+        var maximum: Float = 0
+        let count = vDSP_Length(values.count)
+        vDSP_sve(values, 1, &sum, count)
+        guard sum.isFinite else { return false }
+        vDSP_minv(values, 1, &minimum, count)
+        vDSP_maxv(values, 1, &maximum, count)
+        return minimum >= 0 && maximum <= 255
+#else
+        return values.allSatisfy { $0.isFinite && (0...255).contains($0) }
+#endif
+    }
+
+    private static func allFinite(_ values: [Float]) -> Bool {
+        guard !values.isEmpty else { return true }
+#if canImport(Accelerate)
+        var sum: Float = 0
+        vDSP_sve(values, 1, &sum, vDSP_Length(values.count))
+        if sum.isFinite { return true }
+        return values.allSatisfy(\.isFinite)
+#else
+        return values.allSatisfy(\.isFinite)
+#endif
     }
 }
 
@@ -121,6 +151,7 @@ struct YuNetCoreMLRawInference: Sendable {
 /// initializer.
 actor YuNetCoreMLModelDriver: YuNetCoreMLRawInferenceDriver {
     private let model: MLModel
+    private var reusableInputs: [(array: MLMultiArray, provider: MLDictionaryFeatureProvider)] = []
 
     init(
         model: sending MLModel
@@ -134,12 +165,9 @@ actor YuNetCoreMLModelDriver: YuNetCoreMLRawInferenceDriver {
 
     func predict(values: [Float]) async throws -> [YuNetRawTensor] {
         do {
-            let input = try Self.makeInput(values: values)
-            let provider = try MLDictionaryFeatureProvider(dictionary: [
-                YuNetCoreMLRawInferenceContract.inputName:
-                    MLFeatureValue(multiArray: input)
-            ])
-            let output = try await model.prediction(from: provider)
+            let slot = try acquireInputSlot(values: values)
+            defer { reusableInputs.append(slot) }
+            let output = try await model.prediction(from: slot.provider)
             guard output.featureNames == YuNetCoreMLRawInferenceContract.outputNames else {
                 throw YuNetCoreMLRawInferenceError.failed
             }
@@ -152,27 +180,41 @@ actor YuNetCoreMLModelDriver: YuNetCoreMLRawInferenceDriver {
         }
     }
 
-    private static func makeInput(values: [Float]) throws -> MLMultiArray {
+    private func acquireInputSlot(
+        values: [Float]
+    ) throws -> (array: MLMultiArray, provider: MLDictionaryFeatureProvider) {
         guard values.count == YuNetCoreMLRawInferenceContract.inputCount else {
             throw YuNetCoreMLRawInferenceError.failed
         }
 
-        // Use the iOS 17 imported [NSNumber] initializer explicitly. The
-        // [Int] shaped-array convenience is newer than this package's target.
-        let shape = YuNetCoreMLRawInferenceContract.inputShape.map { NSNumber(value: $0) }
-        let input = try MLMultiArray(shape: shape, dataType: .float32)
-        try input.withUnsafeMutableBufferPointer(ofType: Float.self) {
+        let slot: (array: MLMultiArray, provider: MLDictionaryFeatureProvider)
+        if let existing = reusableInputs.popLast() {
+            slot = existing
+        } else {
+            // Use the iOS 17 imported [NSNumber] initializer explicitly. The
+            // [Int] shaped-array convenience is newer than this package's target.
+            let shape = YuNetCoreMLRawInferenceContract.inputShape.map { NSNumber(value: $0) }
+            let array = try MLMultiArray(shape: shape, dataType: .float32)
+            let provider = try MLDictionaryFeatureProvider(dictionary: [
+                YuNetCoreMLRawInferenceContract.inputName: MLFeatureValue(multiArray: array)
+            ])
+            slot = (array, provider)
+        }
+
+        try slot.array.withUnsafeMutableBufferPointer(ofType: Float.self) {
             buffer,
             strides in
             guard strides == YuNetCoreMLRawInferenceContract.inputStrides,
-                  buffer.count == values.count else {
+                  buffer.count == values.count,
+                  let destination = buffer.baseAddress else {
                 throw YuNetCoreMLRawInferenceError.failed
             }
-            for index in values.indices {
-                buffer[index] = values[index]
+            values.withUnsafeBufferPointer { source in
+                guard let sourceBase = source.baseAddress else { return }
+                memcpy(destination, sourceBase, values.count * MemoryLayout<Float>.stride)
             }
         }
-        return input
+        return slot
     }
 
     private static func copyOutputs(from provider: any MLFeatureProvider)
@@ -206,48 +248,62 @@ actor YuNetCoreMLModelDriver: YuNetCoreMLRawInferenceDriver {
             throw YuNetCoreMLRawInferenceError.failed
         }
 
-        var values = [Float]()
-        try array.withUnsafeBufferPointer(ofType: Float.self) { buffer in
-            guard let maxOffset = checkedMaximumOffset(
+        let values = try array.withUnsafeBufferPointer(ofType: Float.self) { buffer -> [Float] in
+            guard checkedMaximumOffset(
                 shape: spec.shape,
                 strides: strides,
                 bufferCount: buffer.count
-            ) else {
+            ) != nil, let sourceBase = buffer.baseAddress else {
                 throw YuNetCoreMLRawInferenceError.failed
             }
 
-            values.reserveCapacity(spec.count)
-            var batchOffset = 0
-            for batch in 0..<spec.shape[0] {
-                var cellOffset = batchOffset
-                for cell in 0..<spec.shape[1] {
-                    var channelOffset = cellOffset
-                    for channel in 0..<spec.shape[2] {
-                        guard channelOffset >= 0, channelOffset <= maxOffset else {
-                            throw YuNetCoreMLRawInferenceError.failed
+            let batches = spec.shape[0]
+            let cells = spec.shape[1]
+            let channels = spec.shape[2]
+            let stride0 = strides[0]
+            let stride1 = strides[1]
+            let stride2 = strides[2]
+            let floatSize = MemoryLayout<Float>.stride
+
+            return [Float](unsafeUninitializedCapacity: spec.count) { destination, initializedCount in
+                guard let destinationBase = destination.baseAddress else {
+                    initializedCount = 0
+                    return
+                }
+                if stride2 == 1 && stride1 == channels && (batches == 1 || stride0 == cells * channels) {
+                    memcpy(destinationBase, sourceBase, spec.count * floatSize)
+                } else if stride2 == 1 {
+                    let rowBytes = channels * floatSize
+                    var dstOffset = 0
+                    for batch in 0..<batches {
+                        let batchBase = batch * stride0
+                        for cell in 0..<cells {
+                            memcpy(
+                                destinationBase.advanced(by: dstOffset),
+                                sourceBase.advanced(by: batchBase + cell * stride1),
+                                rowBytes
+                            )
+                            dstOffset += channels
                         }
-                        values.append(buffer[channelOffset])
-                        if channel + 1 < spec.shape[2] {
-                            guard let next = checkedAdd(channelOffset, strides[2]) else {
-                                throw YuNetCoreMLRawInferenceError.failed
+                    }
+                } else {
+                    var dstOffset = 0
+                    for batch in 0..<batches {
+                        let batchBase = batch * stride0
+                        for cell in 0..<cells {
+                            let cellBase = batchBase + cell * stride1
+                            for channel in 0..<channels {
+                                destinationBase[dstOffset] = sourceBase[cellBase + channel * stride2]
+                                dstOffset += 1
                             }
-                            channelOffset = next
                         }
                     }
-                    if cell + 1 < spec.shape[1] {
-                        guard let next = checkedAdd(cellOffset, strides[1]) else {
-                            throw YuNetCoreMLRawInferenceError.failed
-                        }
-                        cellOffset = next
-                    }
                 }
-                if batch + 1 < spec.shape[0] {
-                    guard let next = checkedAdd(batchOffset, strides[0]) else {
-                        throw YuNetCoreMLRawInferenceError.failed
-                    }
-                    batchOffset = next
-                }
+                initializedCount = spec.count
             }
+        }
+        guard values.count == spec.count else {
+            throw YuNetCoreMLRawInferenceError.failed
         }
         return YuNetRawTensor(name: spec.name, shape: spec.shape, values: values)
     }

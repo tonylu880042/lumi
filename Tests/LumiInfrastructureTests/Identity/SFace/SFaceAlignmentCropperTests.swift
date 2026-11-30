@@ -19,13 +19,24 @@ struct SFaceAlignmentCropperTests {
 
         let output = try SFaceAlignmentCropper().crop(
             frame: frame,
-            landmarks: landmarks
+            landmarks: landmarks,
+            includeGeometry: true
         )
 
         #expect(output.width == 112)
         #expect(output.height == 112)
         #expect(output.bytesPerRow == 112 * 4)
         #expect(output.bytes.count == 112 * 112 * 4)
+        let sourceEnvelope = try #require(output.geometry?.sourceEnvelope)
+        let clippedEnvelope = try #require(output.geometry?.clippedEnvelope)
+        #expect(abs(sourceEnvelope.minX) < 0.1)
+        #expect(abs(sourceEnvelope.minY) < 0.1)
+        #expect(sourceEnvelope.maxX > 110)
+        #expect(sourceEnvelope.maxY > 110)
+        #expect(clippedEnvelope.minX >= 0)
+        #expect(clippedEnvelope.minY >= 0)
+        #expect(clippedEnvelope.maxX <= Double(frame.width))
+        #expect(clippedEnvelope.maxY <= Double(frame.height))
 
         for (x, y) in [(0, 0), (17, 29), (56, 71), (111, 111)] {
             let expected = sourcePixel(x: x, y: y)

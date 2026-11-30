@@ -160,6 +160,8 @@ import Vision
 private actor NativeVisionFaceObservationProvider:
     VisionFaceObservationProvider
 {
+    private static let deviceRGBColorSpace = CGColorSpaceCreateDeviceRGB()
+
     func detect(
         frame: CameraFrame
     ) async throws -> [VisionFaceObservationValues] {
@@ -179,7 +181,7 @@ private actor NativeVisionFaceObservationProvider:
                   bitsPerComponent: 8,
                   bitsPerPixel: 32,
                   bytesPerRow: frame.bytesPerRow,
-                  space: CGColorSpaceCreateDeviceRGB(),
+                  space: Self.deviceRGBColorSpace,
                   bitmapInfo: CGBitmapInfo(rawValue:
                       CGImageAlphaInfo.premultipliedFirst.rawValue
                           | CGBitmapInfo.byteOrder32Little.rawValue

@@ -76,8 +76,15 @@ struct DebugIdentityCalibrationModelTests {
         await port.waitForPreviewRequest()
         await port.sendPreview(preview)
         await port.waitForPreviewRequest()
+        try #require(model.previewFrame != nil)
         await port.finishPreview()
         await port.waitForPreviewExit()
+        // Source termination precedes the MainActor observer's cleanup.
+        // Wait for the observable model result rather than racing the source.
+        for _ in 0..<4_096 {
+            if model.previewFrame == nil { break }
+            await Task.yield()
+        }
 
         #expect(model.state == .ready)
         #expect(model.previewFrame == nil)

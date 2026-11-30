@@ -134,24 +134,90 @@ public struct RecognitionConfidencePolicy: Sendable {
             return .unknown(reason: .insufficientObservations)
         }
 
+        let summary = tally(observations)
+        let confirmed = summary.acceptedScores
+            .filter { $0.value.count >= configuration.requiredConfirmations }
+            .sorted { $0.key.rawValue < $1.key.rawValue }
+
+        if confirmed.count == 1,
+           let member = confirmed.first,
+           let lowestScore = member.value.min(),
+           let confidence = try? RecognitionConfidence(value: lowestScore)
+        {
+            return .known(memberID: member.key, confidence: confidence)
+        }
+
+        return unknownDecision(from: summary)
+    }
+
+    /// Evaluates a partial prefix of observations and returns a final decision
+    /// as soon as remaining observations can no longer alter the 2-of-3 outcome
+    /// (e.g. a member already has enough confirmations and no competitor can catch
+    /// up, or no member can still reach `requiredConfirmations`).
+    public func earlyDecision(
+        partialObservations: [RecognitionObservation]
+    ) -> RecognitionDecision? {
+        if partialObservations.count == configuration.observationCount {
+            return decide(observations: partialObservations)
+        }
+        guard !partialObservations.isEmpty else {
+            return nil
+        }
+        guard partialObservations.count < configuration.observationCount else {
+            return .unknown(reason: .insufficientObservations)
+        }
+
+        let remaining = configuration.observationCount - partialObservations.count
+        let summary = tally(partialObservations)
+
+        let confirmed = summary.acceptedScores
+            .filter { $0.value.count >= configuration.requiredConfirmations }
+            .sorted { $0.key.rawValue < $1.key.rawValue }
+
+        if confirmed.count == 1, let member = confirmed.first {
+            let competitorCanConfirm = remaining >= configuration.requiredConfirmations
+                || summary.acceptedScores.contains {
+                    $0.key != member.key
+                        && $0.value.count + remaining >= configuration.requiredConfirmations
+                }
+            if !competitorCanConfirm,
+               let lowestScore = member.value.min(),
+               let confidence = try? RecognitionConfidence(value: lowestScore)
+            {
+                return .known(memberID: member.key, confidence: confidence)
+            }
+        }
+
+        let maxExistingVotes = summary.acceptedScores.values.map(\.count).max() ?? 0
+        if maxExistingVotes + remaining < configuration.requiredConfirmations {
+            return unknownDecision(from: summary)
+        }
+
+        return nil
+    }
+
+    private struct ObservationTally {
         var acceptedScores: [MemberID: [Double]] = [:]
         var sawRankedFace = false
         var sawNoCandidates = false
         var sawLowScore = false
         var sawAmbiguousCandidate = false
+    }
 
+    private func tally(_ observations: [RecognitionObservation]) -> ObservationTally {
+        var summary = ObservationTally()
         for observation in observations {
             if case .noCandidates = observation {
-                sawNoCandidates = true
+                summary.sawNoCandidates = true
                 continue
             }
             guard case let .ranked(best, second) = observation else {
                 continue
             }
-            sawRankedFace = true
+            summary.sawRankedFace = true
 
             guard best.similarity >= configuration.acceptThreshold else {
-                sawLowScore = true
+                summary.sawLowScore = true
                 continue
             }
             // The ambiguity gate protects against a competing member, not
@@ -169,39 +235,30 @@ public struct RecognitionConfidencePolicy: Sendable {
                 )
                 let roundingTolerance = 4 * Double.ulpOfOne * scale
                 guard margin + roundingTolerance >= configuration.minimumMargin else {
-                    sawAmbiguousCandidate = true
+                    summary.sawAmbiguousCandidate = true
                     continue
                 }
             }
 
-            acceptedScores[best.memberID, default: []].append(best.similarity)
+            summary.acceptedScores[best.memberID, default: []].append(best.similarity)
         }
+        return summary
+    }
 
-        let confirmed = acceptedScores
-            .filter { $0.value.count >= configuration.requiredConfirmations }
-            .sorted { $0.key.rawValue < $1.key.rawValue }
-
-        if confirmed.count == 1,
-           let member = confirmed.first,
-           let lowestScore = member.value.min(),
-           let confidence = try? RecognitionConfidence(value: lowestScore)
-        {
-            return .known(memberID: member.key, confidence: confidence)
-        }
-
-        if !acceptedScores.isEmpty {
+    private func unknownDecision(from summary: ObservationTally) -> RecognitionDecision {
+        if !summary.acceptedScores.isEmpty {
             return .unknown(reason: .inconsistentObservations)
         }
-        if sawAmbiguousCandidate {
+        if summary.sawAmbiguousCandidate {
             return .unknown(reason: .ambiguousCandidates)
         }
-        if sawLowScore {
+        if summary.sawLowScore {
             return .unknown(reason: .scoreBelowThreshold)
         }
-        if sawRankedFace {
+        if summary.sawRankedFace {
             return .unknown(reason: .invalidEvidence)
         }
-        if sawNoCandidates {
+        if summary.sawNoCandidates {
             return .unknown(reason: .noCandidates)
         }
         return .unknown(reason: .noUsableFace)

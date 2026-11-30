@@ -300,6 +300,7 @@ private struct AVFoundationUnavailableCameraCaptureDriver:
 #if os(iOS)
 import AVFoundation
 import CoreMedia
+import OSLog
 
 /// Serial AVFoundation owner.
 ///
@@ -348,6 +349,9 @@ private final class AVFoundationNativeCameraCaptureRun:
     AVFoundationCameraCaptureDriverRun,
     @unchecked Sendable
 {
+    private static let inversionLogger = Logger(
+        subsystem: "com.curves.lumi", category: "recognition-inversion-geometry"
+    )
     private let sessionQueue: DispatchQueue
     private let session: AVCaptureSession
     private let output: AVCaptureVideoDataOutput
@@ -411,6 +415,9 @@ private final class AVFoundationNativeCameraCaptureRun:
         ]
 
         session.beginConfiguration()
+        if session.canSetSessionPreset(.hd1280x720) {
+            session.sessionPreset = .hd1280x720
+        }
         guard session.canAddInput(input) else {
             session.commitConfiguration()
             throw AVFoundationCameraCaptureDriverError.cannotAddInput
@@ -470,7 +477,6 @@ private final class AVFoundationNativeCameraCaptureRun:
             session.commitConfiguration()
             throw AVFoundationCameraCaptureDriverError.cannotGuaranteeNonMirrored
         }
-
         let sampleDelegate = AVFoundationNativeSampleDelegate(
             frameHandler: frameHandler
         )
@@ -487,6 +493,12 @@ private final class AVFoundationNativeCameraCaptureRun:
         self.interruptionEndedObserver = nil
         self.runtimeErrorObserver = nil
         super.init()
+
+        if ProcessInfo.processInfo.environment["LUMI_LIVE_QUERY_CAPTURE_ENABLED"] == "1" {
+            Self.inversionLogger.info(
+                "event=CAMERA-PREPROCESSING-FINGERPRINT position=front format=BGRA32 rotationAngle=\(initialAngle) mirrored=false visionOrientation=up"
+            )
+        }
 
         installSessionObservers()
 
@@ -545,6 +557,11 @@ private final class AVFoundationNativeCameraCaptureRun:
                     connection.videoRotationAngle = CGFloat($0)
                 }
             )
+            if ProcessInfo.processInfo.environment["LUMI_LIVE_QUERY_CAPTURE_ENABLED"] == "1" {
+                Self.inversionLogger.info(
+                    "event=CAMERA-ROTATION-UPDATED rotationAngle=\(angle) mirrored=\(self.connection.isVideoMirrored)"
+                )
+            }
         } catch {
             // ponytail: runtime termination cannot yet propagate through
             // CameraCaptureRun; physical rotation validation and a terminal

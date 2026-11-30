@@ -44,10 +44,32 @@ public enum PilotIdentityRecognitionError:
 public actor PilotIdentityRecognitionAdapter: IdentityRecognitionPort {
     private let source: any PilotRecognitionEvidenceSource
     private let policy = RecognitionConfidencePolicy(configuration: .pilot44B)
+    private let diagnosticSink: IdentityDiagnosticSink
+    private let shadowEvaluator: (any RecognitionShadowEvaluationPort)?
+    private let liveQueryCapture: LiveQueryCaptureController?
     private var recognitionInProgress = false
 
-    public init(source: any PilotRecognitionEvidenceSource) {
+    public init(
+        source: any PilotRecognitionEvidenceSource,
+        shadowEvaluator: (any RecognitionShadowEvaluationPort)? = nil,
+        liveQueryCapture: LiveQueryCaptureController? = nil
+    ) {
         self.source = source
+        self.diagnosticSink = IdentityDiagnostics.record
+        self.shadowEvaluator = shadowEvaluator
+        self.liveQueryCapture = liveQueryCapture
+    }
+
+    init(
+        source: any PilotRecognitionEvidenceSource,
+        diagnosticSink: @escaping IdentityDiagnosticSink,
+        shadowEvaluator: (any RecognitionShadowEvaluationPort)? = nil,
+        liveQueryCapture: LiveQueryCaptureController? = nil
+    ) {
+        self.source = source
+        self.diagnosticSink = diagnosticSink
+        self.shadowEvaluator = shadowEvaluator
+        self.liveQueryCapture = liveQueryCapture
     }
 
     public func recognizeCurrentVisitor() async throws -> RecognitionResult {
@@ -56,6 +78,14 @@ public actor PilotIdentityRecognitionAdapter: IdentityRecognitionPort {
         }
         recognitionInProgress = true
         defer { recognitionInProgress = false }
+        let recognitionStarted = ContinuousClock.now
+        let timingContext = RecognitionTimingContext()
+        let captureGeneration: Int?
+        if let liveQueryCapture {
+            captureGeneration = await liveQueryCapture.encounterGeneration
+        } else {
+            captureGeneration = nil
+        }
 
         do {
             try Task.checkCancellation()
@@ -63,18 +93,144 @@ public actor PilotIdentityRecognitionAdapter: IdentityRecognitionPort {
             try Task.checkCancellation()
 
             var observations: [RecognitionObservation] = []
+            var capturedFaces: [CapturedRecognitionFace?] = []
             observations.reserveCapacity(
                 RecognitionConfidencePolicyConfiguration.pilot44B.observationCount
             )
+            capturedFaces.reserveCapacity(
+                RecognitionConfidencePolicyConfiguration.pilot44B.observationCount
+            )
+            let collectionStarted = ContinuousClock.now
+            let gallerySequence = RecognitionGallerySequenceContext()
+            var earlyDecided: RecognitionDecision?
             for _ in 0..<RecognitionConfidencePolicyConfiguration.pilot44B.observationCount {
-                let result = try await source.captureReturnVisit()
+                let captureContext = RecognitionObservationCaptureContext(
+                    startedAt: recognitionStarted,
+                    groundTruthMemberID: liveQueryCapture?.groundTruthMemberID
+                )
+                let result = try await RecognitionGallerySequenceTrace.$context.withValue(
+                    gallerySequence
+                ) {
+                    try await RecognitionTimingTrace.$context.withValue(
+                        timingContext
+                    ) {
+                        try await RecognitionObservationTrace.$context.withValue(
+                            captureContext
+                        ) {
+                            try await source.captureReturnVisit()
+                        }
+                    }
+                }
                 try Task.checkCancellation()
                 observations.append(try Self.map(result))
+                capturedFaces.append(captureContext.snapshot())
+                if let decided = policy.earlyDecision(partialObservations: observations) {
+                    earlyDecided = decided
+                    break
+                }
+            }
+            RecognitionTimingTrace.$context.withValue(timingContext) {
+                RecognitionTimingDiagnostics.record(
+                    .observationCollection,
+                    collectionStarted.duration(to: .now)
+                )
             }
 
             await source.stopCamera()
             try Task.checkCancellation()
-            return Self.map(policy.decide(observations: observations))
+            let productionDecisionStarted = ContinuousClock.now
+            let decision = earlyDecided ?? policy.decide(observations: observations)
+            let decisionAt = ContinuousClock.now
+            RecognitionTimingTrace.$context.withValue(timingContext) {
+                RecognitionTimingDiagnostics.record(
+                    .productionDecision,
+                    productionDecisionStarted.duration(to: decisionAt)
+                )
+            }
+            diagnosticSink(.recognitionDecision(decision))
+            let production = Self.map(decision)
+            let decisionWasKnown: Bool
+            switch decision {
+            case .known: decisionWasKnown = true
+            case .unknown: decisionWasKnown = false
+            }
+
+            if let shadowEvaluator {
+                let timing = timingContext.timing(
+                    decisionLatency: recognitionStarted.duration(to: decisionAt),
+                    decisionWasKnown: decisionWasKnown,
+                    at: decisionAt
+                )
+                // Quality and continuity are computed after the V1 result.
+                // This task cannot block, replace or throw into production.
+                Task.detached(priority: .utility) {
+                    let qualityStarted = ContinuousClock.now
+                    let qualityPolicy = FaceQualityPolicy(
+                        configuration: .unvalidatedInitial
+                    )
+                    let observationEvidence = zip(observations, capturedFaces).map {
+                        observation, face in
+                        RecognitionObservationEvidence(
+                            observation: observation,
+                            bounds: face?.bounds,
+                            faceQuality: face.map {
+                                qualityPolicy.evaluate($0.qualityInput)
+                            },
+                            captureOffsetMilliseconds:
+                                face?.captureOffsetMilliseconds
+                        )
+                    }
+                    let qualityMilliseconds = RecognitionTimingContext.milliseconds(
+                        qualityStarted.duration(to: .now)
+                    )
+                    let continuityStarted = ContinuousClock.now
+                    let continuity = FaceContinuityPolicy(
+                        configuration: .unvalidatedInitial
+                    ).evaluate(observationEvidence)
+                    let continuityMilliseconds = RecognitionTimingContext.milliseconds(
+                        continuityStarted.duration(to: .now)
+                    )
+                    guard let evidence = try? RecognitionEvidence(
+                        observations: observations,
+                        observationEvidence: observationEvidence,
+                        continuityEvidence: continuity
+                    ) else { return }
+                    await shadowEvaluator.evaluate(
+                        evidence: evidence,
+                        production: production,
+                        timing: timing.addingShadowMeasurements(
+                            qualityMilliseconds: qualityMilliseconds,
+                            continuityMilliseconds: continuityMilliseconds
+                        )
+                    )
+                    if let liveQueryCapture = self.liveQueryCapture, let captureGeneration,
+                       let eventID = timing.traceID,
+                       let first = observations.indices.first(where: { index in
+                           if case .ranked = observations[index] {
+                               return capturedFaces[index]?.trackedSimilarity != nil
+                           }
+                           return false
+                       }),
+                       let similarity = capturedFaces[first]?.trackedSimilarity {
+                        await liveQueryCapture.capture(
+                            eventID: eventID,
+                            encounterGeneration: captureGeneration,
+                            observationIndex: first,
+                            trackedSimilarity: similarity,
+                            sampleSimilarities:
+                                capturedFaces[first]?.sampleSimilarities ?? [],
+                            qualityInput: capturedFaces[first]?.qualityInput,
+                            alignmentGeometry:
+                                capturedFaces[first]?.alignmentGeometry
+                        )
+                    }
+                }
+            }
+            return production
+        } catch IdentityCalibrationError.stalled {
+            await source.stopCamera()
+            guard !Task.isCancelled else { throw CancellationError() }
+            throw IdentityRecognitionError.cameraStalled
         } catch let cancellation as CancellationError {
             await source.stopCamera()
             throw cancellation

@@ -36,6 +36,21 @@ struct YuNetVImagePreprocessorOutput: Equatable, Sendable {
 
     let values: [Float]
     let transform: YuNetLetterboxTransform
+    let isValidatedByteRange: Bool
+
+    init(
+        values: [Float],
+        transform: YuNetLetterboxTransform,
+        isValidatedByteRange: Bool = false
+    ) {
+        self.values = values
+        self.transform = transform
+        self.isValidatedByteRange = isValidatedByteRange
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.values == rhs.values && lhs.transform == rhs.transform
+    }
 }
 
 /// Aspect-fits an owned camera frame onto a black 640×640 canvas with vImage.
@@ -101,7 +116,8 @@ struct YuNetVImagePreprocessor: Sendable {
             let values = try Self.nchwValues(from: canvas)
             return YuNetVImagePreprocessorOutput(
                 values: values,
-                transform: transform
+                transform: transform,
+                isValidatedByteRange: true
             )
         } catch {
             throw .failed
@@ -117,15 +133,25 @@ struct YuNetVImagePreprocessor: Sendable {
             throw .failed
         }
 
-        var values = Array(repeating: Float.zero, count: planeSize * 3)
-        for row in 0..<targetDimension {
-            for column in 0..<targetDimension {
-                let pixelOffset = (row * targetDimension + column) * 4
-                let planeOffset = row * targetDimension + column
-                values[planeOffset] = Float(canvas[pixelOffset])
-                values[planeSize + planeOffset] = Float(canvas[pixelOffset + 1])
-                values[planeSize * 2 + planeOffset] = Float(canvas[pixelOffset + 2])
+        let totalCount = planeSize * 3
+        let values = [Float](unsafeUninitializedCapacity: totalCount) { destination, initializedCount in
+            canvas.withUnsafeBufferPointer { source in
+                guard let sourceBase = source.baseAddress,
+                      let destinationBase = destination.baseAddress else {
+                    initializedCount = 0
+                    return
+                }
+                let length = vDSP_Length(planeSize)
+                // Strided UInt8 -> Float conversion is bit-exact for 0...255 and avoids
+                // per-pixel Swift loops while preserving BGR planar NCHW layout.
+                vDSP_vfltu8(sourceBase, 4, destinationBase, 1, length)
+                vDSP_vfltu8(sourceBase.advanced(by: 1), 4, destinationBase.advanced(by: planeSize), 1, length)
+                vDSP_vfltu8(sourceBase.advanced(by: 2), 4, destinationBase.advanced(by: planeSize * 2), 1, length)
+                initializedCount = totalCount
             }
+        }
+        guard values.count == totalCount else {
+            throw .failed
         }
         return values
     }

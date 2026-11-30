@@ -34,13 +34,29 @@ struct SFaceAlignedFace: Equatable, Sendable {
     let width: Int
     let height: Int
     let bytesPerRow: Int
+    let geometry: SFaceAlignmentGeometry?
 
-    fileprivate init(bytes: Data) {
+    fileprivate init(bytes: Data, geometry: SFaceAlignmentGeometry?) {
         self.bytes = bytes
         self.width = Self.outputWidth
         self.height = Self.outputHeight
         self.bytesPerRow = Self.outputBytesPerRow
+        self.geometry = geometry
     }
+}
+
+/// Axis-aligned envelope of the affine 112×112 output's four source corners.
+/// It is diagnostic geometry, not a rectangular crop operation.
+struct SFacePixelEnvelope: Equatable, Sendable {
+    let minX: Double
+    let minY: Double
+    let maxX: Double
+    let maxY: Double
+}
+
+struct SFaceAlignmentGeometry: Equatable, Sendable {
+    let sourceEnvelope: SFacePixelEnvelope
+    let clippedEnvelope: SFacePixelEnvelope
 }
 
 /// Pure five-point SFace alignment and 112×112 crop.
@@ -68,7 +84,8 @@ struct SFaceAlignmentCropper: Sendable {
 
     func crop(
         frame: CameraFrame,
-        landmarks: SFaceAlignmentLandmarks
+        landmarks: SFaceAlignmentLandmarks,
+        includeGeometry: Bool = false
     ) throws(SFaceAlignmentCropperError) -> SFaceAlignedFace {
         do {
             let sourcePoints = try Self.sourcePoints(
@@ -78,10 +95,53 @@ struct SFaceAlignmentCropper: Sendable {
             )
             let transform = try Self.similarityTransform(sourcePoints)
             let bytes = try Self.render(frame: frame, transform: transform)
-            return SFaceAlignedFace(bytes: bytes)
+            return SFaceAlignedFace(
+                bytes: bytes,
+                geometry: includeGeometry
+                    ? Self.geometry(transform: transform, frame: frame) : nil
+            )
         } catch {
             throw .failed
         }
+    }
+
+    private static func geometry(
+        transform: AffineTransform,
+        frame: CameraFrame
+    ) -> SFaceAlignmentGeometry? {
+        let determinant = transform.a * transform.d - transform.b * transform.c
+        guard determinant.isFinite, abs(determinant) > 1e-12 else { return nil }
+        let inverseA = transform.d / determinant
+        let inverseB = -transform.b / determinant
+        let inverseC = -transform.c / determinant
+        let inverseD = transform.a / determinant
+        let width = Double(SFaceAlignedFace.outputWidth - 1)
+        let height = Double(SFaceAlignedFace.outputHeight - 1)
+        let corners = [(0.0, 0.0), (width, 0.0),
+                       (width, height), (0.0, height)].map { x, y in
+            let dx = x - transform.tx
+            let dy = y - transform.ty
+            return (inverseA * dx + inverseB * dy,
+                    inverseC * dx + inverseD * dy)
+        }
+        guard corners.allSatisfy({ $0.0.isFinite && $0.1.isFinite }),
+              let minX = corners.map(\.0).min(),
+              let minY = corners.map(\.1).min(),
+              let maxX = corners.map(\.0).max(),
+              let maxY = corners.map(\.1).max() else { return nil }
+        let source = SFacePixelEnvelope(
+            minX: minX, minY: minY, maxX: maxX, maxY: maxY
+        )
+        let clipped = SFacePixelEnvelope(
+            minX: min(Double(frame.width), max(0, minX)),
+            minY: min(Double(frame.height), max(0, minY)),
+            maxX: min(Double(frame.width), max(0, maxX)),
+            maxY: min(Double(frame.height), max(0, maxY))
+        )
+        return SFaceAlignmentGeometry(
+            sourceEnvelope: source,
+            clippedEnvelope: clipped
+        )
     }
 
     private struct AffineTransform: Sendable {
@@ -203,133 +263,111 @@ struct SFaceAlignmentCropper: Sendable {
             throw .failed
         }
 
-        var output = Array(
-            repeating: UInt8.zero,
-            count: SFaceAlignedFace.outputHeight
-                * SFaceAlignedFace.outputBytesPerRow
+        let outputCount = SFaceAlignedFace.outputHeight * SFaceAlignedFace.outputBytesPerRow
+        var output = Data(count: outputCount)
+        let frameWidth = frame.width
+        let frameHeight = frame.height
+        let frameWidthDouble = Double(frameWidth)
+        let frameHeightDouble = Double(frameHeight)
+        let bytesPerRow = frame.bytesPerRow
+        let (requiredSourceBytes, sourceOverflow) = bytesPerRow.multipliedReportingOverflow(
+            by: frameHeight
         )
+        guard !sourceOverflow, requiredSourceBytes <= frame.bytes.count else {
+            throw .failed
+        }
 
         do {
             try frame.bytes.withUnsafeBytes { sourceRawBuffer in
-                guard sourceRawBuffer.baseAddress != nil else {
+                guard let sourceBase = sourceRawBuffer.bindMemory(to: UInt8.self).baseAddress else {
                     throw SFaceAlignmentCropperError.failed
                 }
+                try output.withUnsafeMutableBytes { outputRawBuffer in
+                    guard let destinationBase = outputRawBuffer.bindMemory(to: UInt8.self).baseAddress else {
+                        throw SFaceAlignmentCropperError.failed
+                    }
 
-                for destinationY in 0..<SFaceAlignedFace.outputHeight {
-                    for destinationX in 0..<SFaceAlignedFace.outputWidth {
-                        let deltaX = Double(destinationX) - transform.tx
+                    let outWidth = SFaceAlignedFace.outputWidth
+                    let outHeight = SFaceAlignedFace.outputHeight
+                    let outStride = SFaceAlignedFace.outputBytesPerRow
+                    let maxInteriorX = frameWidth - 1
+                    let maxInteriorY = frameHeight - 1
+
+                    for destinationY in 0..<outHeight {
                         let deltaY = Double(destinationY) - transform.ty
-                        let sourceX = inverse.a * deltaX + inverse.b * deltaY
-                        let sourceY = inverse.c * deltaX + inverse.d * deltaY
-                        guard sourceX.isFinite, sourceY.isFinite else {
-                            throw SFaceAlignmentCropperError.failed
-                        }
+                        let rowBaseX = inverse.b * deltaY - inverse.a * transform.tx
+                        let rowBaseY = inverse.d * deltaY - inverse.c * transform.tx
+                        let outputRowOffset = destinationY * outStride
 
-                        let outputOffset = destinationY
-                            * SFaceAlignedFace.outputBytesPerRow + destinationX * 4
-                        Self.writeBilinearPixel(
-                            sourceX: sourceX,
-                            sourceY: sourceY,
-                            frame: frame,
-                            sourceRawBuffer: sourceRawBuffer,
-                            output: &output,
-                            outputOffset: outputOffset
-                        )
+                        for destinationX in 0..<outWidth {
+                            let dx = Double(destinationX)
+                            let sourceX = rowBaseX + inverse.a * dx
+                            let sourceY = rowBaseY + inverse.c * dx
+                            guard sourceX.isFinite, sourceY.isFinite else {
+                                throw SFaceAlignmentCropperError.failed
+                            }
+                            guard sourceX >= -1, sourceX < frameWidthDouble,
+                                  sourceY >= -1, sourceY < frameHeightDouble else {
+                                continue
+                            }
+
+                            let floorX = sourceX.rounded(.down)
+                            let floorY = sourceY.rounded(.down)
+                            let x0 = Int(floorX)
+                            let y0 = Int(floorY)
+                            let xWeight = sourceX - floorX
+                            let yWeight = sourceY - floorY
+                            let oneMinusX = 1.0 - xWeight
+                            let oneMinusY = 1.0 - yWeight
+                            let w00 = oneMinusX * oneMinusY
+                            let w10 = xWeight * oneMinusY
+                            let w01 = oneMinusX * yWeight
+                            let w11 = xWeight * yWeight
+                            let outputOffset = outputRowOffset + destinationX * 4
+
+                            if x0 >= 0 && x0 < maxInteriorX && y0 >= 0 && y0 < maxInteriorY {
+                                let row0 = y0 * bytesPerRow + x0 * 4
+                                let row1 = row0 + bytesPerRow
+                                let p00 = sourceBase.advanced(by: row0)
+                                let p10 = sourceBase.advanced(by: row0 + 4)
+                                let p01 = sourceBase.advanced(by: row1)
+                                let p11 = sourceBase.advanced(by: row1 + 4)
+
+                                let b = Double(p00[0]) * w00 + Double(p10[0]) * w10 + Double(p01[0]) * w01 + Double(p11[0]) * w11
+                                let g = Double(p00[1]) * w00 + Double(p10[1]) * w10 + Double(p01[1]) * w01 + Double(p11[1]) * w11
+                                let r = Double(p00[2]) * w00 + Double(p10[2]) * w10 + Double(p01[2]) * w01 + Double(p11[2]) * w11
+                                let a = Double(p00[3]) * w00 + Double(p10[3]) * w10 + Double(p01[3]) * w01 + Double(p11[3]) * w11
+
+                                destinationBase[outputOffset] = UInt8(max(0, min(255, b.rounded())))
+                                destinationBase[outputOffset + 1] = UInt8(max(0, min(255, g.rounded())))
+                                destinationBase[outputOffset + 2] = UInt8(max(0, min(255, r.rounded())))
+                                destinationBase[outputOffset + 3] = UInt8(max(0, min(255, a.rounded())))
+                            } else {
+                                let x0Valid = x0 >= 0 && x0 < frameWidth
+                                let x1Valid = (x0 + 1) >= 0 && (x0 + 1) < frameWidth
+                                let y0Valid = y0 >= 0 && y0 < frameHeight
+                                let y1Valid = (y0 + 1) >= 0 && (y0 + 1) < frameHeight
+                                let row0Offset = y0 * bytesPerRow
+                                let row1Offset = (y0 + 1) * bytesPerRow
+                                let col0Offset = x0 * 4
+                                let col1Offset = (x0 + 1) * 4
+
+                                for channel in 0..<4 {
+                                    let v00 = (x0Valid && y0Valid) ? Double(sourceBase[row0Offset + col0Offset + channel]) : 0
+                                    let v10 = (x1Valid && y0Valid) ? Double(sourceBase[row0Offset + col1Offset + channel]) : 0
+                                    let v01 = (x0Valid && y1Valid) ? Double(sourceBase[row1Offset + col0Offset + channel]) : 0
+                                    let v11 = (x1Valid && y1Valid) ? Double(sourceBase[row1Offset + col1Offset + channel]) : 0
+                                    let value = v00 * w00 + v10 * w10 + v01 * w01 + v11 * w11
+                                    destinationBase[outputOffset + channel] = UInt8(max(0, min(255, value.rounded())))
+                                }
+                            }
+                        }
                     }
                 }
             }
         } catch {
             throw .failed
         }
-        return Data(output)
-    }
-
-    private static func writeBilinearPixel(
-        sourceX: Double,
-        sourceY: Double,
-        frame: CameraFrame,
-        sourceRawBuffer: UnsafeRawBufferPointer,
-        output: inout [UInt8],
-        outputOffset: Int
-    ) {
-        // Coordinates wholly outside the one-pixel interpolation halo cannot
-        // contribute anything but the zero constant border. Returning before
-        // converting to Int also keeps extreme finite affine results fail
-        // closed instead of trapping on an unrepresentable conversion.
-        guard sourceX >= -1, sourceX < Double(frame.width),
-              sourceY >= -1, sourceY < Double(frame.height) else {
-            return
-        }
-        let floorX = sourceX.rounded(.down)
-        let floorY = sourceY.rounded(.down)
-        let x0 = Int(floorX)
-        let y0 = Int(floorY)
-        let xWeight = sourceX - floorX
-        let yWeight = sourceY - floorY
-
-        for channel in 0..<4 {
-            let topLeft = sourceByte(
-                x: x0,
-                y: y0,
-                channel: channel,
-                frame: frame,
-                sourceRawBuffer: sourceRawBuffer
-            )
-            let topRight = sourceByte(
-                x: x0 + 1,
-                y: y0,
-                channel: channel,
-                frame: frame,
-                sourceRawBuffer: sourceRawBuffer
-            )
-            let bottomLeft = sourceByte(
-                x: x0,
-                y: y0 + 1,
-                channel: channel,
-                frame: frame,
-                sourceRawBuffer: sourceRawBuffer
-            )
-            let bottomRight = sourceByte(
-                x: x0 + 1,
-                y: y0 + 1,
-                channel: channel,
-                frame: frame,
-                sourceRawBuffer: sourceRawBuffer
-            )
-            let top = Double(topLeft) * (1 - xWeight)
-                + Double(topRight) * xWeight
-            let bottom = Double(bottomLeft) * (1 - xWeight)
-                + Double(bottomRight) * xWeight
-            let value = top * (1 - yWeight) + bottom * yWeight
-            output[outputOffset + channel] = UInt8(
-                max(0, min(255, value.rounded()))
-            )
-        }
-    }
-
-    private static func sourceByte(
-        x: Int,
-        y: Int,
-        channel: Int,
-        frame: CameraFrame,
-        sourceRawBuffer: UnsafeRawBufferPointer
-    ) -> UInt8 {
-        guard x >= 0, x < frame.width, y >= 0, y < frame.height,
-              channel >= 0, channel < 4 else {
-            return 0
-        }
-        let (rowOffset, rowOverflow) = y.multipliedReportingOverflow(
-            by: frame.bytesPerRow
-        )
-        let (pixelOffset, pixelOverflow) = x.multipliedReportingOverflow(by: 4)
-        let (baseOffset, offsetOverflow) = rowOffset.addingReportingOverflow(pixelOffset)
-        let (offset, channelOverflow) = baseOffset.addingReportingOverflow(channel)
-        guard !rowOverflow, !pixelOverflow, !offsetOverflow,
-              !channelOverflow,
-              offset >= 0, offset <= sourceRawBuffer.count,
-              sourceRawBuffer.count - offset >= 1 else {
-            return 0
-        }
-        return sourceRawBuffer.load(fromByteOffset: offset, as: UInt8.self)
+        return output
     }
 }

@@ -6,6 +6,91 @@ import Testing
 
 @Suite("SQLite face embedding store")
 struct SQLiteFaceEmbeddingStoreTests {
+    @Test("one recognition sequence reuses decoded gallery and refreshes after local or external updates")
+    func perSequenceGallerySnapshotInvalidation() async throws {
+        let databaseURL = try temporaryDatabaseURL()
+        defer { try? FileManager.default.removeItem(at: databaseURL) }
+        let store = try SQLiteFaceEmbeddingStore(databaseURL: databaseURL)
+        let otherConnection = try SQLiteFaceEmbeddingStore(databaseURL: databaseURL)
+        let firstMember = try MemberID(rawValue: "first")
+        let secondMember = try MemberID(rawValue: "second")
+        let embedding = try makeEmbedding(axis: 0)
+        try await store.save(memberID: firstMember, embedding: embedding, createdAt: .now)
+
+        let first = try await store.sFaceGallerySnapshot(reusing: nil)
+        let second = try await store.sFaceGallerySnapshot(reusing: first.snapshot)
+        let third = try await store.sFaceGallerySnapshot(reusing: second.snapshot)
+        #expect(first.wasLoaded)
+        #expect(!second.wasLoaded)
+        #expect(!third.wasLoaded)
+        #expect(third.snapshot.samples.count == 1)
+
+        try await store.save(memberID: secondMember, embedding: embedding, createdAt: .now)
+        let afterLocalWrite = try await store.sFaceGallerySnapshot(reusing: third.snapshot)
+        #expect(afterLocalWrite.wasLoaded)
+        #expect(afterLocalWrite.snapshot.samples.count == 2)
+
+        try await otherConnection.deleteRecords(for: firstMember)
+        let afterExternalWrite = try await store.sFaceGallerySnapshot(
+            reusing: afterLocalWrite.snapshot
+        )
+        #expect(afterExternalWrite.wasLoaded)
+        #expect(afterExternalWrite.snapshot.samples.map(\.memberID) == [secondMember])
+    }
+
+    @Test("store-level gallery cache reuses decoded samples across sequences and invalidates on writes")
+    func crossSequenceGalleryCacheReusesAndInvalidates() async throws {
+        let databaseURL = try temporaryDatabaseURL()
+        defer { try? FileManager.default.removeItem(at: databaseURL) }
+        let store = try SQLiteFaceEmbeddingStore(databaseURL: databaseURL)
+        let otherConnection = try SQLiteFaceEmbeddingStore(databaseURL: databaseURL)
+        let firstMember = try MemberID(rawValue: "first")
+        let secondMember = try MemberID(rawValue: "second")
+        let embedding = try makeEmbedding(axis: 0)
+        try await store.save(memberID: firstMember, embedding: embedding, createdAt: .now)
+
+        let firstSequence = try await store.sFaceGallerySnapshot(reusing: nil)
+        let secondSequence = try await store.sFaceGallerySnapshot(reusing: nil)
+        #expect(firstSequence.wasLoaded)
+        #expect(!secondSequence.wasLoaded)
+        #expect(secondSequence.snapshot.samples.map(\.memberID) == [firstMember])
+
+        try await store.save(memberID: secondMember, embedding: embedding, createdAt: .now)
+        let afterLocalWrite = try await store.sFaceGallerySnapshot(reusing: nil)
+        #expect(afterLocalWrite.wasLoaded)
+        #expect(afterLocalWrite.snapshot.samples.count == 2)
+
+        try await otherConnection.deleteRecords(for: firstMember)
+        let afterExternalWrite = try await store.sFaceGallerySnapshot(reusing: nil)
+        #expect(afterExternalWrite.wasLoaded)
+        #expect(afterExternalWrite.snapshot.samples.map(\.memberID) == [secondMember])
+    }
+
+    @Test("enrolledSFaceMemberCount counts distinct SFace members without decoding embeddings")
+    func enrolledSFaceMemberCountCountsDistinctSFaceMembers() async throws {
+        let databaseURL = try temporaryDatabaseURL()
+        defer { try? FileManager.default.removeItem(at: databaseURL) }
+        let store = try SQLiteFaceEmbeddingStore(databaseURL: databaseURL)
+        let firstMember = try MemberID(rawValue: "member-a")
+        let secondMember = try MemberID(rawValue: "member-b")
+        let otherModelMember = try MemberID(rawValue: "member-other")
+        let embedding = try makeEmbedding(axis: 0)
+
+        #expect(try await store.enrolledSFaceMemberCount() == 0)
+
+        try await store.save(memberID: firstMember, embedding: embedding, createdAt: .now)
+        try await store.save(memberID: firstMember, embedding: embedding, createdAt: .now)
+        try await store.save(memberID: secondMember, embedding: embedding, createdAt: .now)
+        try await store.save(FaceEmbeddingRecord(
+            memberID: otherModelMember,
+            modelVersion: "other-model",
+            embedding: Data([1, 2, 3]),
+            createdAt: .now
+        ))
+
+        #expect(try await store.enrolledSFaceMemberCount() == 2)
+    }
+
     @Test("stores multiple opaque samples with model version")
     func storesMultipleSamples() async throws {
         let databaseURL = try temporaryDatabaseURL()
