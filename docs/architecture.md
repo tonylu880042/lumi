@@ -1,5 +1,22 @@
 # Curves Lumi — System Architecture
 
+## Owner amendment — 2026-12-01
+
+Departure encouragement eligibility begins at twenty minutes (superseding thirty
+minutes) after today's earliest saved observed recognition on the current
+Asia/Taipei date. See [ADR-0021](decisions/ADR-0021-weekly-encounters-and-interview-reminders.md).
+
+## Owner amendment — 2026-10-08
+
+Every reliably recognized enrolled member is recorded automatically before voice
+startup. Every new interaction announces the observed Monday–Sunday weekly count,
+including today once; same-date repeats never add a count. This supersedes the
+encounter consent gate, completed-greeting write timing and short-revisit count
+suppression below. Optional exercise-state memory keeps its independent consent.
+See [ADR-0021](decisions/ADR-0021-weekly-encounters-and-interview-reminders.md)
+for retention, clear/write races, departure priority and storage-failure handling.
+
+
 > File: `docs/architecture.md`
 > Status: Active Architecture Baseline
 > Last updated: 2026-08-24

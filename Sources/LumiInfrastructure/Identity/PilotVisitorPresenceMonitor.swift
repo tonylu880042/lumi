@@ -1,5 +1,3 @@
-#if DEBUG
-
 import LumiApplication
 import OSLog
 
@@ -24,12 +22,40 @@ private enum PresenceCostDiagnostics {
     }
 }
 
+/// Infrastructure-only result of comparing the current single face against the
+/// active session's ephemeral in-memory visitor embedding.
+public enum VisitorIdentityProbeResult: Equatable, Sendable {
+    case samePerson
+    case differentPerson
+    case noUsableFace
+}
+
 /// Narrow face-presence seam. Unlike identity evidence, this operation never
 /// loads or ranks the enrollment gallery.
 public protocol PilotVisitorPresenceEvidenceSource: Sendable {
     func startCamera() async throws
     func stopCamera() async
     func captureUsableFace() async throws -> Bool
+    func capturePresenceFaceStatus() async throws -> PresenceFaceProbeOutcome
+    func probeActiveVisitorIdentity(
+        differentPersonThreshold: Double
+    ) async throws -> VisitorIdentityProbeResult
+    func clearActiveVisitorReference() async
+}
+
+public extension PilotVisitorPresenceEvidenceSource {
+    func capturePresenceFaceStatus() async throws -> PresenceFaceProbeOutcome {
+        try await captureUsableFace() ? .usableFace : .absent
+    }
+
+    func probeActiveVisitorIdentity(
+        differentPersonThreshold: Double
+    ) async throws -> VisitorIdentityProbeResult {
+        _ = differentPersonThreshold
+        return try await captureUsableFace() ? .samePerson : .noUsableFace
+    }
+
+    func clearActiveVisitorReference() async {}
 }
 
 /// Monotonic time seam for deterministic continuous-absence tests.
@@ -78,10 +104,15 @@ public actor PilotVisitorPresenceMonitor: VisitorPresenceMonitoringPort {
         }
     }
 
+    public static let defaultDepartureAbsenceDuration: Duration = .milliseconds(1500)
+
     private let source: any PilotVisitorPresenceEvidenceSource
     private let departureAbsenceDuration: Duration
     private let arrivalPollInterval: Duration
     private let departurePollInterval: Duration
+    private let personChangeProbeInterval: Duration
+    private let personChangeConfirmationCount: Int
+    private let differentPersonSimilarityThreshold: Double
     private let clock: any PilotVisitorPresenceClock
     private let diagnosticSink: IdentityDiagnosticSink
     private let arrivalCostSink: @Sendable (PresenceCostRecord) -> Void
@@ -91,15 +122,21 @@ public actor PilotVisitorPresenceMonitor: VisitorPresenceMonitoringPort {
 
     public init(
         source: any PilotVisitorPresenceEvidenceSource,
-        departureAbsenceDuration: Duration = .seconds(3),
+        departureAbsenceDuration: Duration = PilotVisitorPresenceMonitor.defaultDepartureAbsenceDuration,
         arrivalPollInterval: Duration = .milliseconds(125),
-        departurePollInterval: Duration = .milliseconds(250),
+        departurePollInterval: Duration = .milliseconds(300),
+        personChangeProbeInterval: Duration = .milliseconds(1250),
+        personChangeConfirmationCount: Int = 2,
+        differentPersonSimilarityThreshold: Double = 0.42,
         onConfirmedDeparture: (@Sendable () async -> Void)? = nil
     ) {
         self.source = source
         self.departureAbsenceDuration = departureAbsenceDuration
         self.arrivalPollInterval = arrivalPollInterval
         self.departurePollInterval = departurePollInterval
+        self.personChangeProbeInterval = personChangeProbeInterval
+        self.personChangeConfirmationCount = max(1, personChangeConfirmationCount)
+        self.differentPersonSimilarityThreshold = differentPersonSimilarityThreshold
         self.clock = ContinuousPilotVisitorPresenceClock()
         self.diagnosticSink = IdentityDiagnostics.record
         self.arrivalCostSink = PresenceCostDiagnostics.record
@@ -115,6 +152,9 @@ public actor PilotVisitorPresenceMonitor: VisitorPresenceMonitoringPort {
         self.departureAbsenceDuration = departureAbsenceDuration
         self.arrivalPollInterval = .zero
         self.departurePollInterval = .zero
+        self.personChangeProbeInterval = .milliseconds(1250)
+        self.personChangeConfirmationCount = 2
+        self.differentPersonSimilarityThreshold = 0.42
         self.clock = ContinuousPilotVisitorPresenceClock()
         self.diagnosticSink = diagnosticSink
         self.arrivalCostSink = PresenceCostDiagnostics.record
@@ -130,6 +170,9 @@ public actor PilotVisitorPresenceMonitor: VisitorPresenceMonitoringPort {
         self.departureAbsenceDuration = departureAbsenceDuration
         self.arrivalPollInterval = .zero
         self.departurePollInterval = .zero
+        self.personChangeProbeInterval = .milliseconds(1250)
+        self.personChangeConfirmationCount = 2
+        self.differentPersonSimilarityThreshold = 0.42
         self.clock = ContinuousPilotVisitorPresenceClock()
         self.diagnosticSink = IdentityDiagnostics.record
         self.arrivalCostSink = arrivalCostSink
@@ -144,12 +187,18 @@ public actor PilotVisitorPresenceMonitor: VisitorPresenceMonitoringPort {
             IdentityDiagnostics.record,
         arrivalPollInterval: Duration = .zero,
         departurePollInterval: Duration = .zero,
+        personChangeProbeInterval: Duration = .milliseconds(1250),
+        personChangeConfirmationCount: Int = 2,
+        differentPersonSimilarityThreshold: Double = 0.42,
         onConfirmedDeparture: (@Sendable () async -> Void)? = nil
     ) {
         self.source = source
         self.departureAbsenceDuration = departureAbsenceDuration
         self.arrivalPollInterval = arrivalPollInterval
         self.departurePollInterval = departurePollInterval
+        self.personChangeProbeInterval = personChangeProbeInterval
+        self.personChangeConfirmationCount = max(1, personChangeConfirmationCount)
+        self.differentPersonSimilarityThreshold = differentPersonSimilarityThreshold
         self.clock = clock
         self.diagnosticSink = diagnosticSink
         self.arrivalCostSink = PresenceCostDiagnostics.record
@@ -157,27 +206,61 @@ public actor PilotVisitorPresenceMonitor: VisitorPresenceMonitoringPort {
     }
 
     public func waitForVisitor() async throws {
+        try await waitForVisitor(onGuidanceChange: { _ in })
+    }
+
+    public func waitForVisitor(
+        onGuidanceChange: @escaping @Sendable (VisitorPresenceGuidance) async -> Void
+    ) async throws {
         let context = RecognitionTimingContext(emitStageLogs: false)
         let pollInterval = arrivalPollInterval
+        let maskedConfirmationRequired = 2
         try await runCameraOperation(.arrival) { [source] in
-            while true {
-                try Task.checkCancellation()
-                let started = ContinuousClock.now
-                let hasFace = try await RecognitionTimingTrace.$context.withValue(
-                    context
-                ) {
-                    let result = try await source.captureUsableFace()
-                    RecognitionTimingDiagnostics.record(
-                        .presenceProbe, started.duration(to: .now)
-                    )
-                    return result
+            var consecutiveMaskedCount = 0
+            var activeGuidance: VisitorPresenceGuidance = .none
+            do {
+                while true {
+                    try Task.checkCancellation()
+                    let started = ContinuousClock.now
+                    let outcome = try await RecognitionTimingTrace.$context.withValue(
+                        context
+                    ) {
+                        let result = try await source.capturePresenceFaceStatus()
+                        RecognitionTimingDiagnostics.record(
+                            .presenceProbe, started.duration(to: .now)
+                        )
+                        return result
+                    }
+                    switch outcome {
+                    case .usableFace:
+                        if activeGuidance != .none {
+                            activeGuidance = .none
+                            await onGuidanceChange(.none)
+                        }
+                        return
+                    case .maskedFace:
+                        consecutiveMaskedCount += 1
+                        if consecutiveMaskedCount >= maskedConfirmationRequired,
+                           activeGuidance != .unmaskToRecognize {
+                            activeGuidance = .unmaskToRecognize
+                            await onGuidanceChange(.unmaskToRecognize)
+                        }
+                    case .absent:
+                        consecutiveMaskedCount = 0
+                        if activeGuidance != .none {
+                            activeGuidance = .none
+                            await onGuidanceChange(.none)
+                        }
+                    }
+                    if pollInterval > .zero {
+                        try await Task.sleep(for: pollInterval)
+                    }
                 }
-                if hasFace {
-                    return
+            } catch {
+                if activeGuidance != .none {
+                    await onGuidanceChange(.none)
                 }
-                if pollInterval > .zero {
-                    try await Task.sleep(for: pollInterval)
-                }
+                throw error
             }
         }
         arrivalCostSink(PresenceCostRecord(
@@ -191,31 +274,103 @@ public actor PilotVisitorPresenceMonitor: VisitorPresenceMonitoringPort {
     }
 
     public func waitForDeparture() async throws {
+        try await waitForDeparture(allowsPersonChangeDetection: { false })
+    }
+
+    public func waitForDeparture(
+        allowsPersonChangeDetection: @escaping @Sendable () async -> Bool
+    ) async throws {
         let clock = self.clock
         let absenceDuration = departureAbsenceDuration
         let pollInterval = departurePollInterval
-        try await runCameraOperation(.departure) { [source] in
-            var absenceStartedAt: Duration?
-            while true {
-                try Task.checkCancellation()
-                let hasUsableFace = try await source.captureUsableFace()
-                let now = await clock.now()
-                if hasUsableFace {
-                    absenceStartedAt = nil
-                } else {
-                    if let absenceStartedAt {
-                        if now >= absenceStartedAt + absenceDuration {
-                            return
+        let probeInterval = personChangeProbeInterval
+        let confirmationCount = personChangeConfirmationCount
+        let similarityThreshold = differentPersonSimilarityThreshold
+        do {
+            try await runCameraOperation(.departure) { [source] in
+                var absenceStartedAt: Duration?
+                var lastIdentityProbeAt: Duration?
+                var consecutiveDifferentPersonCount = 0
+                while true {
+                    try Task.checkCancellation()
+                    let canCheckPersonChange = await allowsPersonChangeDetection()
+                    let now = await clock.now()
+
+                    if !canCheckPersonChange {
+                        consecutiveDifferentPersonCount = 0
+                        lastIdentityProbeAt = nil
+                    }
+
+                    let isIdentityProbeDue: Bool
+                    if canCheckPersonChange, absenceStartedAt == nil {
+                        if let lastIdentityProbeAt {
+                            isIdentityProbeDue = now >= lastIdentityProbeAt + probeInterval
+                        } else {
+                            isIdentityProbeDue = true
                         }
                     } else {
-                        absenceStartedAt = now
+                        isIdentityProbeDue = false
+                    }
+
+                    if isIdentityProbeDue {
+                        let probe = try await source.probeActiveVisitorIdentity(
+                            differentPersonThreshold: similarityThreshold
+                        )
+                        switch probe {
+                        case .samePerson:
+                            absenceStartedAt = nil
+                            consecutiveDifferentPersonCount = 0
+                            lastIdentityProbeAt = now
+                        case .differentPerson:
+                            absenceStartedAt = nil
+                            consecutiveDifferentPersonCount += 1
+                            lastIdentityProbeAt = now
+                            if consecutiveDifferentPersonCount >= confirmationCount {
+                                return
+                            }
+                        case .noUsableFace:
+                            consecutiveDifferentPersonCount = 0
+                            lastIdentityProbeAt = nil
+                            if let started = absenceStartedAt {
+                                if now >= started + absenceDuration {
+                                    return
+                                }
+                            } else {
+                                absenceStartedAt = now
+                            }
+                        }
+                    } else {
+                        let hasUsableFace = try await source.captureUsableFace()
+                        if hasUsableFace {
+                            if absenceStartedAt != nil {
+                                // A face returned after a brief (< 3 s) gap; probe
+                                // identity promptly on the next quiet tick.
+                                lastIdentityProbeAt = nil
+                            }
+                            absenceStartedAt = nil
+                        } else {
+                            consecutiveDifferentPersonCount = 0
+                            lastIdentityProbeAt = nil
+                            if let started = absenceStartedAt {
+                                if now >= started + absenceDuration {
+                                    return
+                                }
+                            } else {
+                                absenceStartedAt = now
+                            }
+                        }
+                    }
+
+                    if pollInterval > .zero {
+                        try await Task.sleep(for: pollInterval)
                     }
                 }
-                if pollInterval > .zero {
-                    try await Task.sleep(for: pollInterval)
-                }
             }
+        } catch {
+            await source.clearActiveVisitorReference()
+            throw error
         }
+        await source.clearActiveVisitorReference()
         await onConfirmedDeparture?()
     }
 
@@ -296,5 +451,3 @@ public actor PilotVisitorPresenceMonitor: VisitorPresenceMonitoringPort {
 }
 
 extension CoreMLIdentityCalibrationService: PilotVisitorPresenceEvidenceSource {}
-
-#endif

@@ -1,5 +1,3 @@
-#if DEBUG
-
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -216,5 +214,3 @@ actor ImageIOIdentityCalibrationPhotoFrameDecoder:
         }
     }
 }
-
-#endif

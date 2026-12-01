@@ -113,6 +113,13 @@ public actor VercelOpenAIRealtimeClientSecretSource:
         self.clock = clock
     }
 
+    /// Evicts only the rejected credential; device authorization stays intact.
+    public func rejectClientSecret(_ secret: OpenAIRealtimeClientSecret) async {
+        if cachedSecret == secret {
+            cachedSecret = nil
+        }
+    }
+
     /// Loads the current device token and mints one short-lived credential.
     public func clientSecret(
         for _: OpenAIRealtimeConfiguration

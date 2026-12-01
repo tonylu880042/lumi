@@ -5,6 +5,64 @@ import Testing
 
 @Suite("Assistant session coordinator", .serialized)
 struct AssistantSessionCoordinatorTests {
+    @Test("three new interactions on one date each announce one weekly visit")
+    func repeatedRecognitionsAnnounceUnchangedCount() async throws {
+        let now = coordinatorDate("2026-10-08T11:00:00+08:00")
+        let memberID = try MemberID(rawValue: "same-day-known")
+        let store = CoordinatorMemoryStoreFake(consent: .disabled, events: [])
+        let hardware = TestHardware()
+        let identity = TestIdentity()
+        let voice = TestVoice()
+        let coordinator = AssistantSessionCoordinator(
+            hardware: hardware, identity: identity, voice: voice,
+            memberMemoryConfiguration: MemberInteractionMemorySessionConfiguration(
+                store: store, now: { now }, sessionID: { UUID().uuidString }
+            )
+        )
+        for _ in 0..<3 {
+            try await enterSpeaking(
+                coordinator: coordinator, hardware: hardware, identity: identity,
+                voice: voice,
+                result: .known(memberID: memberID, confidence: try RecognitionConfidence(value: 0.98))
+            )
+            _ = try await coordinator.endSession()
+        }
+        let contexts = await voice.startMemoryContexts
+        #expect(contexts.count == 3)
+        #expect(contexts.allSatisfy { $0?.arrivalWeeklyMeetingDayCount == 1 })
+        #expect(contexts.allSatisfy { $0?.exerciseMemoryEnabled == false })
+        let snapshot = MemberInteractionMemoryPolicy().snapshot(from: await store.events, at: now)
+        #expect(snapshot.weeklyMeetingDayCount == 1)
+        #expect(snapshot.firstMeetingTodayAt == now)
+    }
+    @Test("a known encounter is saved before voice starts even when optional memory is disabled")
+    func recognitionRecordsBeforeVoice() async throws {
+        let now = coordinatorDate("2026-10-08T11:00:00+08:00")
+        let memberID = try MemberID(rawValue: "automatic-known")
+        let store = CoordinatorMemoryStoreFake(consent: .disabled, events: [])
+        let hardware = TestHardware()
+        let identity = TestIdentity()
+        let voice = TestVoice()
+        let coordinator = AssistantSessionCoordinator(
+            hardware: hardware, identity: identity, voice: voice,
+            memberMemoryConfiguration: MemberInteractionMemorySessionConfiguration(
+                store: store, now: { now }, sessionID: { "recognition-first" }
+            )
+        )
+        try await enterGreeting(
+            coordinator: coordinator, hardware: hardware, identity: identity,
+            result: .known(memberID: memberID, confidence: try RecognitionConfidence(value: 0.98))
+        )
+        #expect(await store.events.count == 1)
+        #expect(await store.events.first?.recordedAt == now)
+        let start = Task { try await coordinator.startVoiceSession() }
+        await voice.waitForStartRequest()
+        #expect(await voice.startMemoryContexts.first??.arrivalWeeklyMeetingDayCount == 1)
+        await voice.failStart(with: TestVoiceError.startFailed)
+        await #expect(throws: TestVoiceError.startFailed) { try await start.value }
+        #expect(await store.events.count == 1)
+        _ = try await coordinator.endSession()
+    }
     @Test("natural closing stops voice once without an App listener and ignores queued old events")
     func naturalClosingStopsOnceWithoutAppListener() async throws {
         let hardware = TestHardware()
@@ -625,6 +683,23 @@ struct AssistantSessionCoordinatorTests {
         #expect(await coordinator.state == .greeting)
         #expect(await coordinator.recognitionResult == .unknown)
         #expect(await identity.callCount == 1)
+    }
+
+    @Test("camera stall does not become an unknown visitor")
+    func cameraStallDoesNotBecomeUnknown() async throws {
+        let hardware = TestHardware()
+        let identity = TestIdentity()
+        let coordinator = AssistantSessionCoordinator(hardware: hardware, identity: identity, voice: TestVoice())
+        try await enterRecognizing(coordinator: coordinator, hardware: hardware)
+        let operation = Task { try await coordinator.recognizeVisitor() }
+        guard await waitUntil({ await identity.hasPendingRequest }) else {
+            Issue.record("Timed out waiting for identity recognition")
+            return
+        }
+        await identity.fail(with: IdentityRecognitionError.cameraStalled)
+        await #expect(throws: IdentityRecognitionError.cameraStalled) { _ = try await operation.value }
+        #expect(await coordinator.state == .recognizing)
+        #expect(await coordinator.recognitionResult == nil)
     }
 
     @Test("degrades non-cancellation identity failures to unknown greeting")
@@ -1261,6 +1336,43 @@ struct AssistantSessionCoordinatorTests {
         #expect(await voice.stopCallCount == 1)
     }
 
+    @Test("protected end unblocks when voice fails during listening")
+    func protectedEndUnblocksOnVoiceFailureDuringListening() async throws {
+        let hardware = TestHardware()
+        let identity = TestIdentity()
+        let voice = TestVoice()
+        let coordinator = AssistantSessionCoordinator(
+            hardware: hardware,
+            identity: identity,
+            voice: voice
+        )
+        try await enterSpeaking(
+            coordinator: coordinator,
+            hardware: hardware,
+            identity: identity,
+            voice: voice,
+            result: .unknown
+        )
+
+        await voice.emit(.assistantOutputStarted)
+        await voice.emit(.assistantOutputEnded)
+        #expect(await waitUntil { await coordinator.canEndWithoutTruncatingVoice })
+
+        await voice.emit(.userSpeechStarted)
+        #expect(await waitUntil { await coordinator.state == .listening })
+        #expect(await coordinator.canEndWithoutTruncatingVoice == false)
+
+        let ending = Task {
+            try await coordinator.endSessionAfterCurrentVoiceTurnCompletes()
+        }
+        for _ in 0..<128 { await Task.yield() }
+        #expect(await voice.stopCallCount == 0)
+
+        await voice.emit(.failure)
+        #expect(try await ending.value == .idle)
+        #expect(await voice.stopCallCount == 1)
+    }
+
     @Test("output lifecycle and unexpected provider events cannot reset speaking")
     func internalVoiceEventsPreserveSpeaking() async throws {
         let hardware = TestHardware()
@@ -1628,7 +1740,7 @@ struct AssistantSessionCoordinatorTests {
         #expect(await coordinator.voiceRequiresRetry)
     }
 
-    @Test("later recognition uses departure context only after thirty minutes", arguments: [1799.0, 1800.0])
+    @Test("later recognition uses mid-visit buffer at 20-35m and departure at >=35m", arguments: [1199.0, 1200.0, 2099.0, 2100.0])
     func laterRecognitionSelectsDepartureContext(elapsed: TimeInterval) async throws {
         let memberID = try MemberID(rawValue: "M-departure-known")
         let first = coordinatorDate("2026-10-02T09:00:00+08:00")
@@ -1657,9 +1769,10 @@ struct AssistantSessionCoordinatorTests {
         await voice.waitForStartRequest()
         let contexts = await voice.startMemoryContexts
         let context = try #require(contexts.first ?? nil)
-        #expect(context.departureWeeklyMeetingDayCount == (elapsed >= 1800 ? 1 : nil))
-        #expect(context.arrivalWeeklyMeetingDayCount == nil)
-        #expect(await store.events.count == 1)
+        #expect(context.midVisitBufferWeeklyMeetingDayCount == (elapsed >= 1200 && elapsed < 2100 ? 1 : nil))
+        #expect(context.departureWeeklyMeetingDayCount == (elapsed >= 2100 ? 1 : nil))
+        #expect(context.arrivalWeeklyMeetingDayCount == 1)
+        #expect(await store.events.count == 2)
         await voice.completeStart()
         _ = try await start.value
         _ = try await coordinator.endSession()
@@ -1723,7 +1836,7 @@ struct AssistantSessionCoordinatorTests {
         _ = try await coordinator.endSession()
     }
 
-    @Test("records one known-member meeting only after a completed greeting, including duplicate reconnect events")
+    @Test("records a known encounter before speech and ignores duplicate greeting completion events")
     func completedGreetingRecordsMeetingOnce() async throws {
         let memberID = try MemberID(rawValue: "M-memory-meeting")
         let now = coordinatorDate("2026-09-18T12:00:00+08:00")
@@ -1756,7 +1869,7 @@ struct AssistantSessionCoordinatorTests {
             )
         )
 
-        #expect(await store.appendCallCount == 0)
+        #expect(await store.appendCallCount == 1)
         await voice.emitBatch([
             .greetingCompleted,
             .greetingCompleted,
@@ -1815,7 +1928,7 @@ struct AssistantSessionCoordinatorTests {
         #expect(await store.events.isEmpty)
     }
 
-    @Test("disabled member memory supplies no context and rejects persistence tools")
+    @Test("disabled optional memory still records visits and supplies counts while rejecting exercise tools")
     func disabledMemberMemoryDoesNotUsePersistence() async throws {
         let memberID = try MemberID(rawValue: "M-memory-disabled")
         let store = CoordinatorMemoryStoreFake(consent: .disabled, events: [])
@@ -1849,8 +1962,8 @@ struct AssistantSessionCoordinatorTests {
         let start = Task { try await coordinator.startVoiceSession() }
         await voice.waitForStartRequest()
         #expect(await store.consentStatusCallCount == 1)
-        #expect(await store.loadBatchCallCount == 0)
-        #expect(await voice.startMemoryContexts == [.none])
+        #expect(await store.loadBatchCallCount == 1)
+        #expect(await voice.startMemoryContexts.first??.arrivalWeeklyMeetingDayCount == 1)
 
         await voice.completeStart()
         #expect(try await start.value == .speaking)
@@ -1862,8 +1975,8 @@ struct AssistantSessionCoordinatorTests {
         )
         await toolPort.waitUntilSentCount(1)
         #expect(await toolPort.sentResults.first?.payload == .failure(.memberMemoryUnavailable))
-        #expect(await store.appendCallCount == 0)
-        #expect(await store.events.isEmpty)
+        #expect(await store.appendCallCount == 1)
+        #expect(await store.events.count == 1)
         _ = try await coordinator.endSession()
     }
 
@@ -1890,17 +2003,12 @@ struct AssistantSessionCoordinatorTests {
             )
         )
 
-        try await enterSpeaking(
-            coordinator: coordinator,
-            hardware: hardware,
-            identity: identity,
-            voice: voice,
-            result: .known(
-                memberID: memberID,
-                confidence: try RecognitionConfidence(value: 0.95)
-            )
-        )
-        await voice.emit(.greetingCompleted)
+        try await enterRecognizing(coordinator: coordinator, hardware: hardware)
+        let recognition = Task { try await coordinator.recognizeVisitor() }
+        #expect(await waitUntil { await identity.hasPendingRequest })
+        await identity.complete(with: .known(
+            memberID: memberID, confidence: try RecognitionConfidence(value: 0.95)
+        ))
         #expect(await waitUntil { await store.appendCallCount == 1 })
 
         try await coordinator.prepareForMemberMemoryMutation()
@@ -1913,6 +2021,7 @@ struct AssistantSessionCoordinatorTests {
         let invalidationsBeforeLateCompletion = await voice.invalidatedMemberMemoryContextCount
 
         await store.releaseBlockedAppend()
+        await #expect(throws: CancellationError.self) { try await recognition.value }
         for _ in 0 ..< 512 { await Task.yield() }
 
         #expect(await voice.updatedMemberMemoryContexts.isEmpty)

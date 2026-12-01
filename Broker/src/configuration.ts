@@ -1,4 +1,5 @@
 const OPENAI_API_KEY_ENV = "OPENAI_API_KEY";
+const GEMINI_API_KEY_ENV = "GEMINI_API_KEY";
 const DEVICE_TOKEN_ALLOWLIST_ENV = "LUMI_DEVICE_TOKEN_SHA256_ALLOWLIST";
 const RATE_LIMIT_ID_ENV = "LUMI_RATE_LIMIT_ID";
 const LOWERCASE_SHA256_DIGEST = /^[0-9a-f]{64}$/;
@@ -7,6 +8,12 @@ export type BrokerEnvironment = Readonly<Record<string, string | undefined>>;
 
 export type BrokerConfiguration = Readonly<{
   readonly openAIKey: string;
+  readonly deviceTokenDigests: readonly string[];
+  readonly rateLimitId: string;
+}>;
+
+export type GeminiBrokerConfiguration = Readonly<{
+  readonly geminiKey: string;
   readonly deviceTokenDigests: readonly string[];
   readonly rateLimitId: string;
 }>;
@@ -53,6 +60,20 @@ export function parseBrokerConfiguration(
 ): BrokerConfiguration {
   const configuration = {
     openAIKey: requiredValue(environment[OPENAI_API_KEY_ENV]),
+    deviceTokenDigests: parseDeviceTokenDigests(
+      environment[DEVICE_TOKEN_ALLOWLIST_ENV],
+    ),
+    rateLimitId: requiredValue(environment[RATE_LIMIT_ID_ENV]),
+  };
+
+  return Object.freeze(configuration);
+}
+
+export function parseGeminiBrokerConfiguration(
+  environment: BrokerEnvironment,
+): GeminiBrokerConfiguration {
+  const configuration = {
+    geminiKey: requiredValue(environment[GEMINI_API_KEY_ENV]),
     deviceTokenDigests: parseDeviceTokenDigests(
       environment[DEVICE_TOKEN_ALLOWLIST_ENV],
     ),

@@ -22,14 +22,14 @@ struct MemberInteractionMemoryTests {
             .arrivalWeeklyMeetingDayCount == 1)
     }
 
-    @Test("a saved same-day greeting prevents repeating the weekly arrival announcement")
+    @Test("every same-day encounter retains the weekly announcement without increasing its count")
     func revisitDoesNotRepeatArrivalCount() {
         let events = [meeting("first", "2026-10-01T09:00:00+08:00")]
         let policy = MemberInteractionMemoryPolicy()
-        for seconds in [0.0, 1799.0, 1800.0] {
+        for seconds in [0.0, 1199.0, 1200.0] {
             let snapshot = policy.snapshot(from: events,
                 at: date("2026-10-01T09:00:00+08:00").addingTimeInterval(seconds))
-            #expect(snapshot.arrivalWeeklyMeetingDayCount == nil)
+            #expect(snapshot.arrivalWeeklyMeetingDayCount == 1)
             #expect(snapshot.weeklyMeetingDayCount == 1)
         }
     }
@@ -44,31 +44,49 @@ struct MemberInteractionMemoryTests {
             .arrivalWeeklyMeetingDayCount == nil)
     }
 
-    @Test("departure eligibility starts thirty minutes after the earliest observed record today")
+    @Test("visit greeting stage transitions at 20 minutes (mid-visit buffer) and 35 minutes (departure)")
     func departureEligibilityUsesFirstRecord() {
         let policy = MemberInteractionMemoryPolicy()
         let events = [
-            meeting("later", "2026-10-02T09:20:00+08:00"),
+            meeting("later", "2026-10-02T09:10:00+08:00"),
             meeting("first", "2026-10-02T09:00:00+08:00"),
-            meeting("repeat", "2026-10-02T09:25:00+08:00")
+            meeting("repeat", "2026-10-02T09:15:00+08:00")
         ]
-        #expect(!policy.snapshot(
-            from: events, at: date("2026-10-02T09:29:59+08:00")
-        ).isDepartureEncouragementEligible)
-        let eligible = policy.snapshot(
-            from: events, at: date("2026-10-02T09:30:00+08:00")
+        let arrival = policy.snapshot(
+            from: events, at: date("2026-10-02T09:19:59+08:00")
         )
-        #expect(eligible.isDepartureEncouragementEligible)
-        #expect(eligible.weeklyMeetingDayCount == 1)
-        #expect(policy.snapshot(
-            from: events, at: date("2026-10-02T10:00:00+08:00")
-        ).isDepartureEncouragementEligible)
+        #expect(arrival.visitGreetingStage == .arrival)
+        #expect(!arrival.isMidVisitBufferEligible)
+        #expect(!arrival.isDepartureEncouragementEligible)
+
+        let midBufferStart = policy.snapshot(
+            from: events, at: date("2026-10-02T09:20:00+08:00")
+        )
+        #expect(midBufferStart.visitGreetingStage == .midVisitBuffer)
+        #expect(midBufferStart.isMidVisitBufferEligible)
+        #expect(!midBufferStart.isDepartureEncouragementEligible)
+        #expect(midBufferStart.weeklyMeetingDayCount == 1)
+
+        let midBufferEnd = policy.snapshot(
+            from: events, at: date("2026-10-02T09:34:59+08:00")
+        )
+        #expect(midBufferEnd.visitGreetingStage == .midVisitBuffer)
+        #expect(midBufferEnd.isMidVisitBufferEligible)
+        #expect(!midBufferEnd.isDepartureEncouragementEligible)
+
+        let departure = policy.snapshot(
+            from: events, at: date("2026-10-02T09:35:00+08:00")
+        )
+        #expect(departure.visitGreetingStage == .departure)
+        #expect(!departure.isMidVisitBufferEligible)
+        #expect(departure.isDepartureEncouragementEligible)
+        #expect(departure.weeklyMeetingDayCount == 1)
     }
 
     @Test("departure eligibility requires a valid observed record on the current Taipei day")
     func departureEligibilityFailsClosedWithoutTodaysRecord() {
         let policy = MemberInteractionMemoryPolicy()
-        let now = date("2026-10-02T00:20:00+08:00")
+        let now = date("2026-10-02T00:35:00+08:00")
         let reported = MemberMemoryEvent(
             eventID: "report", interactionID: "report", kind: .meeting,
             source: .memberReported,
@@ -85,9 +103,9 @@ struct MemberInteractionMemoryTests {
             [meeting("future", "2026-10-02T01:00:00+08:00")],
             [reported], [invalid]
         ] {
-            #expect(!policy.snapshot(
-                from: events, at: now
-            ).isDepartureEncouragementEligible)
+            let snap = policy.snapshot(from: events, at: now)
+            #expect(!snap.isDepartureEncouragementEligible)
+            #expect(!snap.isMidVisitBufferEligible)
         }
         #expect(!policy.snapshot(
             from: [meeting("first", "2026-10-02T00:00:00+08:00")],
@@ -95,7 +113,7 @@ struct MemberInteractionMemoryTests {
         ).isDepartureEncouragementEligible)
         #expect(policy.snapshot(
             from: [meeting("first", "2026-10-01T16:00:00Z")],
-            at: date("2026-10-02T00:30:00+08:00")
+            at: date("2026-10-02T00:35:00+08:00")
         ).isDepartureEncouragementEligible)
     }
 

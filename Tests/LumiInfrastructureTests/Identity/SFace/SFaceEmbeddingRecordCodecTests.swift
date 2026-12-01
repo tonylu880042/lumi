@@ -10,15 +10,15 @@ struct SFaceEmbeddingRecordCodecTests {
 
         let data = try SFaceEmbeddingRecordCodec.encode(embedding)
 
-        #expect(data.count == 512)
+        #expect(data.count == 2048)
         #expect(Array(data.prefix(4)) == [0x00, 0x00, 0x80, 0xBF])
         #expect(data.dropFirst(4).allSatisfy { $0 == 0 })
     }
 
-    @Test("uses the fixed 128-component and 512-byte contract")
+    @Test("uses the fixed 512-component and 2048-byte contract")
     func fixedShapeAndByteCount() {
-        #expect(SFaceEmbeddingRecordCodec.componentCount == 128)
-        #expect(SFaceEmbeddingRecordCodec.byteCount == 512)
+        #expect(SFaceEmbeddingRecordCodec.componentCount == 512)
+        #expect(SFaceEmbeddingRecordCodec.byteCount == 2048)
     }
 
     @Test("roundtrips an exactly representable unit vector and model version")
@@ -32,8 +32,8 @@ struct SFaceEmbeddingRecordCodecTests {
         )
 
         #expect(decoded == embedding)
-        #expect(decoded.modelVersion == "sface-opencv-zoo-4.10.0-fp32")
-        #expect(decoded.components.count == 128)
+        #expect(decoded.modelVersion == "adaface-ir18-webface4m-fp16")
+        #expect(decoded.components.count == 512)
     }
 
     @Test("decodes a valid Data slice with a nonzero start index")
@@ -160,7 +160,7 @@ struct SFaceEmbeddingRecordCodecTests {
     private func makeEmbedding(first: Float) throws -> FaceEmbedding {
         try FaceEmbedding(
             modelVersion: SFaceEmbeddingRecordCodec.modelVersion,
-            components: [first] + Array(repeating: Float.zero, count: 127)
+            components: [first] + Array(repeating: Float.zero, count: 511)
         )
     }
 

@@ -18,7 +18,7 @@ struct RecordedGreetingIntegrationTests {
             configuration: OpenAIRealtimeConfiguration(usesExternalGreeting: true),
             clientSecretSource: source,
             transportFactory: GreetingTransportFactory(transports: [transport, reconnect]),
-            recordedGreeting: greeting, now: { first.addingTimeInterval(1800) }
+            recordedGreeting: greeting, now: { first.addingTimeInterval(2400) }
         )
         let stream = await adapter.eventUpdates()
         let events = ClosingEventLog()
@@ -30,7 +30,7 @@ struct RecordedGreetingIntegrationTests {
                     highlight: nil, departureWeeklyMeetingDayCount: isArrival ? nil : 3,
                     departureFirstMeetingAt: isArrival ? nil : first,
                     arrivalWeeklyMeetingDayCount: isArrival ? 3 : nil,
-                    arrivalEncounterAt: isArrival ? first.addingTimeInterval(1800) : nil
+                    arrivalEncounterAt: isArrival ? first.addingTimeInterval(2400) : nil
                 )
             )
         }
@@ -39,10 +39,9 @@ struct RecordedGreetingIntegrationTests {
         try await start.value
         let configuration = try #require(await source.receivedConfigurations.first)
         #expect(!configuration.usesExternalGreeting)
-        #expect(configuration.instructions.contains(isArrival
-            ? "這週已經見到你 3 次" : "這週已經來 3 次"))
+        #expect(configuration.instructions.contains("這週已經來 3 次"))
         #expect(!configuration.instructions.contains("1790902800"))
-        #expect(!configuration.instructions.contains("30 分鐘"))
+        #expect(!configuration.instructions.contains("40 分鐘"))
         #expect(await greeting.contexts.isEmpty)
 
         await transport.emit(.outputAudioStarted)

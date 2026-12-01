@@ -1,5 +1,3 @@
-#if DEBUG
-
 import LumiApplication
 import LumiDomain
 
@@ -46,9 +44,12 @@ public actor PilotIdentityRecognitionAdapter: IdentityRecognitionPort {
     private let policy = RecognitionConfidencePolicy(configuration: .pilot44B)
     private let diagnosticSink: IdentityDiagnosticSink
     private let shadowEvaluator: (any RecognitionShadowEvaluationPort)?
+#if DEBUG
     private let liveQueryCapture: LiveQueryCaptureController?
+#endif
     private var recognitionInProgress = false
 
+#if DEBUG
     public init(
         source: any PilotRecognitionEvidenceSource,
         shadowEvaluator: (any RecognitionShadowEvaluationPort)? = nil,
@@ -71,6 +72,16 @@ public actor PilotIdentityRecognitionAdapter: IdentityRecognitionPort {
         self.shadowEvaluator = shadowEvaluator
         self.liveQueryCapture = liveQueryCapture
     }
+#else
+    public init(
+        source: any PilotRecognitionEvidenceSource,
+        shadowEvaluator: (any RecognitionShadowEvaluationPort)? = nil
+    ) {
+        self.source = source
+        self.diagnosticSink = IdentityDiagnostics.record
+        self.shadowEvaluator = shadowEvaluator
+    }
+#endif
 
     public func recognizeCurrentVisitor() async throws -> RecognitionResult {
         guard !recognitionInProgress else {
@@ -80,12 +91,14 @@ public actor PilotIdentityRecognitionAdapter: IdentityRecognitionPort {
         defer { recognitionInProgress = false }
         let recognitionStarted = ContinuousClock.now
         let timingContext = RecognitionTimingContext()
+#if DEBUG
         let captureGeneration: Int?
         if let liveQueryCapture {
             captureGeneration = await liveQueryCapture.encounterGeneration
         } else {
             captureGeneration = nil
         }
+#endif
 
         do {
             try Task.checkCancellation()
@@ -104,9 +117,14 @@ public actor PilotIdentityRecognitionAdapter: IdentityRecognitionPort {
             let gallerySequence = RecognitionGallerySequenceContext()
             var earlyDecided: RecognitionDecision?
             for _ in 0..<RecognitionConfidencePolicyConfiguration.pilot44B.observationCount {
+#if DEBUG
+                let groundTruthMemberID = liveQueryCapture?.groundTruthMemberID
+#else
+                let groundTruthMemberID: MemberID? = nil
+#endif
                 let captureContext = RecognitionObservationCaptureContext(
                     startedAt: recognitionStarted,
-                    groundTruthMemberID: liveQueryCapture?.groundTruthMemberID
+                    groundTruthMemberID: groundTruthMemberID
                 )
                 let result = try await RecognitionGallerySequenceTrace.$context.withValue(
                     gallerySequence
@@ -203,6 +221,7 @@ public actor PilotIdentityRecognitionAdapter: IdentityRecognitionPort {
                             continuityMilliseconds: continuityMilliseconds
                         )
                     )
+#if DEBUG
                     if let liveQueryCapture = self.liveQueryCapture, let captureGeneration,
                        let eventID = timing.traceID,
                        let first = observations.indices.first(where: { index in
@@ -224,6 +243,7 @@ public actor PilotIdentityRecognitionAdapter: IdentityRecognitionPort {
                                 capturedFaces[first]?.alignmentGeometry
                         )
                     }
+#endif
                 }
             }
             return production
@@ -281,5 +301,3 @@ public actor PilotIdentityRecognitionAdapter: IdentityRecognitionPort {
 }
 
 extension CoreMLIdentityCalibrationService: PilotRecognitionEvidenceSource {}
-
-#endif

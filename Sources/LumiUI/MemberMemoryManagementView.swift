@@ -1,8 +1,8 @@
 import LumiPresentation
 import SwiftUI
 
-/// DEBUG-Live operator surface for the independently consented local memory
-/// feature. All storage and session invalidation stay behind Presentation.
+/// Operator surface for managing enrolled members, their spoken labels,
+/// face-enrollment profiles, and local interaction memory.
 public struct MemberMemoryManagementView: View {
     private static let background = Color(
         red: 244.0 / 255.0,
@@ -10,113 +10,140 @@ public struct MemberMemoryManagementView: View {
         blue: 250.0 / 255.0
     )
 
-    private static let usageCopy = "用途：讓 Lumi 記得與會員的互動，以及會員本人告知的運動狀態。"
-    private static let retentionCopy = "僅在本機保留最近 90 天的結構化見面與本人告知；不保存錄音逐字稿，也不是正式運動紀錄。"
-    private static let consentCopy = "啟用前，管理者必須先向會員說明用途並取得會員同意。臉部身份同意不等於本功能同意。"
-    private static let identityCopy = "清除或停用本功能記憶，不會刪除臉部身份資料。"
-    private static let enableConfirmationCopy = "請確認你已向會員說明本功能，並已取得會員同意。這是管理者確認，不取代會員同意。"
+    private static let usageCopy = "管理已登錄的訪客稱呼、臉部登錄檔案、本週來店計次與運動狀態記憶。"
+    private static let retentionCopy = "來店記錄會自動保存（同一天只計一次，保留最近 90 天）；不保存錄音逐字稿，也不是正式運動紀錄。"
+    private static let enableConfirmationCopy = "請確認會員已同意保存本人告知的運動狀態；此設定不影響自動來店計次。"
 
     @Bindable private var model: MemberMemoryManagementModel
     @State private var pendingEnableRowID: String?
     @State private var pendingClearRowID: String?
+    @State private var pendingDeleteRow: MemberMemoryManagementRow?
+    @State private var pendingRenameRow: MemberMemoryManagementRow?
+    @State private var renameInput = ""
     @State private var isEnableConfirmationPresented = false
     @State private var isClearConfirmationPresented = false
+    @State private var isDeleteConfirmationPresented = false
+    @State private var isRenameAlertPresented = false
 
     public init(model: MemberMemoryManagementModel) {
         _model = Bindable(model)
     }
 
     public var body: some View {
-        NavigationStack {
-            ZStack {
-                Self.background.ignoresSafeArea()
+        ZStack {
+            Self.background.ignoresSafeArea()
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 20) {
-                        header
-                        status
-                        memberList
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 16)
-                    .frame(maxWidth: 680)
-                    .frame(maxWidth: .infinity)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    header
+                    status
+                    memberList
                 }
-                .refreshable {
-                    await model.load()
+                .padding(.horizontal, 20)
+                .padding(.vertical, 16)
+                .frame(maxWidth: 680)
+                .frame(maxWidth: .infinity)
+            }
+            .refreshable {
+                await model.load()
+            }
+        }
+        .navigationTitle("已登錄會員管理")
+        .modifier(InlineNavigationTitleModifier())
+        .confirmationDialog(
+            "啟用運動狀態記憶",
+            isPresented: $isEnableConfirmationPresented,
+            titleVisibility: .visible
+        ) {
+            Button("管理者已確認會員同意") {
+                guard let rowID = pendingEnableRowID else { return }
+                pendingEnableRowID = nil
+                Task {
+                    await model.setMemoryEnabled(
+                        for: rowID,
+                        enabled: true,
+                        managerConfirmedMemberConsent: true
+                    )
                 }
             }
-            .navigationTitle("會員互動記憶")
-            .confirmationDialog(
-                "啟用會員互動記憶",
-                isPresented: $isEnableConfirmationPresented,
-                titleVisibility: .visible
-            ) {
-                Button("管理者已確認會員同意") {
-                    guard let rowID = pendingEnableRowID else { return }
-                    pendingEnableRowID = nil
-                    Task {
-                        await model.setMemoryEnabled(
-                            for: rowID,
-                            enabled: true,
-                            managerConfirmedMemberConsent: true
-                        )
-                    }
-                }
-                Button("取消", role: .cancel) {
-                    pendingEnableRowID = nil
-                }
-            } message: {
-                Text(Self.enableConfirmationCopy)
+            Button("取消", role: .cancel) {
+                pendingEnableRowID = nil
             }
-            .confirmationDialog(
-                "清除本功能記憶？",
-                isPresented: $isClearConfirmationPresented,
-                titleVisibility: .visible
-            ) {
-                Button("清除記憶", role: .destructive) {
-                    guard let rowID = pendingClearRowID else { return }
-                    pendingClearRowID = nil
-                    Task {
-                        await model.clearMemory(for: rowID)
-                    }
-                }
-                Button("取消", role: .cancel) {
-                    pendingClearRowID = nil
-                }
-            } message: {
-                Text("只會清除這項功能的結構化記憶，不會刪除臉部身份資料。")
-            }
-            .task {
-                if model.state == .idle {
-                    await model.load()
+        } message: {
+            Text(Self.enableConfirmationCopy)
+        }
+        .confirmationDialog(
+            "清除來店與運動記憶？",
+            isPresented: $isClearConfirmationPresented,
+            titleVisibility: .visible
+        ) {
+            Button("清除記憶", role: .destructive) {
+                guard let rowID = pendingClearRowID else { return }
+                pendingClearRowID = nil
+                Task {
+                    await model.clearMemory(for: rowID)
                 }
             }
+            Button("取消", role: .cancel) {
+                pendingClearRowID = nil
+            }
+        } message: {
+            Text("只會清除來店次數與運動狀態記錄，保留臉部登錄檔案與稱呼。")
+        }
+        .confirmationDialog(
+            "刪除會員登錄資料？",
+            isPresented: $isDeleteConfirmationPresented,
+            titleVisibility: .visible
+        ) {
+            Button("永久刪除登錄檔案", role: .destructive) {
+                guard let row = pendingDeleteRow else { return }
+                pendingDeleteRow = nil
+                Task {
+                    await model.deleteEnrolledMember(for: row.id)
+                }
+            }
+            Button("取消", role: .cancel) {
+                pendingDeleteRow = nil
+            }
+        } message: {
+            if let row = pendingDeleteRow {
+                Text("將永久刪除「\(row.spokenLabel)」的臉部登錄檔案、稱呼、來店記憶與 iCloud 備份，Lumi 將不再辨識此位會員。")
+            } else {
+                Text("將永久刪除該會員的臉部登錄檔案、稱呼、來店記憶與 iCloud 備份。")
+            }
+        }
+        .alert("修改會員稱呼", isPresented: $isRenameAlertPresented) {
+            TextField("請輸入稱呼（1–32 字）", text: $renameInput)
+                .autocorrectionDisabled()
+            Button("儲存") {
+                guard let row = pendingRenameRow else { return }
+                let updatedLabel = renameInput
+                pendingRenameRow = nil
+                Task {
+                    await model.renameMember(for: row.id, to: updatedLabel)
+                }
+            }
+            Button("取消", role: .cancel) {
+                pendingRenameRow = nil
+            }
+        } message: {
+            Text("僅可使用中文、英文或數字，最多 32 字。")
+        }
+        .task {
+            await model.load()
         }
         .preferredColorScheme(.light)
         .accessibilityIdentifier("member-memory-management")
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("會員互動記憶")
-                .font(.largeTitle.weight(.semibold))
-                .foregroundStyle(.primary)
-
+        VStack(alignment: .leading, spacing: 6) {
             Text(Self.usageCopy)
-                .font(.body)
+                .font(.subheadline)
                 .foregroundStyle(.primary)
 
             Text(Self.retentionCopy)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-
-            Text(Self.consentCopy)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-
-            Text(Self.identityCopy)
-                .font(.callout)
+                .font(.footnote)
                 .foregroundStyle(.secondary)
         }
     }
@@ -125,8 +152,8 @@ public struct MemberMemoryManagementView: View {
     private var status: some View {
         switch model.state {
         case .loading:
-            ProgressView("正在載入會員記憶")
-                .accessibilityLabel(Text("正在載入會員記憶"))
+            ProgressView("正在載入會員資料")
+                .accessibilityLabel(Text("正在載入會員資料"))
         case .idle, .ready:
             EmptyView()
         case let .error(message):
@@ -138,8 +165,8 @@ public struct MemberMemoryManagementView: View {
 
         if let statusMessage = model.statusMessage {
             Text(statusMessage)
-                .font(.callout)
-                .foregroundStyle(.secondary)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(AvatarTokens.irisMid)
                 .accessibilityLabel(Text(statusMessage))
         }
     }
@@ -150,17 +177,18 @@ public struct MemberMemoryManagementView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("目前沒有已登錄會員")
                     .font(.headline)
-                Text("完成身份登錄後，管理者可在這裡設定會員互動記憶。")
+                Text("完成語音臉部登錄後，會員會顯示在這裡，可修改稱呼、管理來店記憶或刪除登錄檔案。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 16))
+            .background(.white.opacity(0.92), in: RoundedRectangle(cornerRadius: 16))
         } else {
             VStack(alignment: .leading, spacing: 12) {
-                Text("已登錄會員")
-                    .font(.title3.weight(.semibold))
+                Text("已登錄會員（\(model.rows.count) 位）")
+                    .font(.headline)
+                    .foregroundStyle(.primary)
 
                 ForEach(model.rows) { row in
                     memberRow(row)
@@ -178,17 +206,33 @@ public struct MemberMemoryManagementView: View {
 
                 Spacer(minLength: 8)
 
-                Text(row.isMemoryEnabled ? "記憶已啟用" : "記憶已停用")
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(row.isMemoryEnabled ? .green : .secondary)
+                Text("本週來店 \(row.weeklyMeetingDayCount) 次")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(AvatarTokens.irisMid)
             }
 
-            Text(row.isMemoryEnabled ? "可使用本機互動記憶" : "不讀取或保存本功能記憶")
-                .font(.callout)
-                .foregroundStyle(.secondary)
+            Text(
+                row.isMemoryEnabled
+                    ? "運動狀態記憶：已啟用"
+                    : "運動狀態記憶：已停用（來店計次仍自動記錄）"
+            )
+            .font(.footnote)
+            .foregroundStyle(.secondary)
 
-            HStack(spacing: 12) {
-                Button(row.isMemoryEnabled ? "停用記憶" : "啟用記憶") {
+            HStack(spacing: 10) {
+                if model.canEditEnrolledMember {
+                    Button("修改稱呼") {
+                        pendingRenameRow = row
+                        renameInput = row.spokenLabel
+                        isRenameAlertPresented = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .disabled(model.isOperating || model.state == .loading)
+                    .accessibilityIdentifier("member-rename-\(row.spokenLabel)")
+                }
+
+                Button(row.isMemoryEnabled ? "停用運動記憶" : "啟用運動記憶") {
                     if row.isMemoryEnabled {
                         Task {
                             await model.setMemoryEnabled(
@@ -202,23 +246,48 @@ public struct MemberMemoryManagementView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+                .tint(AvatarTokens.irisMid)
+                .controlSize(.regular)
                 .disabled(model.isOperating || model.state == .loading)
                 .accessibilityIdentifier("member-memory-toggle-\(row.spokenLabel)")
+            }
 
-                Button("清除本功能記憶", role: .destructive) {
+            HStack(spacing: 10) {
+                Button("清除來店記錄", role: .destructive) {
                     pendingClearRowID = row.id
                     isClearConfirmationPresented = true
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.large)
+                .controlSize(.regular)
                 .disabled(model.isOperating || model.state == .loading)
                 .accessibilityIdentifier("member-memory-clear-\(row.spokenLabel)")
+
+                if model.canDeleteEnrolledMember {
+                    Button("刪除登錄檔案", role: .destructive) {
+                        pendingDeleteRow = row
+                        isDeleteConfirmationPresented = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .controlSize(.regular)
+                    .disabled(model.isOperating || model.state == .loading)
+                    .accessibilityIdentifier("member-delete-enrollment-\(row.spokenLabel)")
+                }
             }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.white.opacity(0.9), in: RoundedRectangle(cornerRadius: 16))
+        .background(.white.opacity(0.92), in: RoundedRectangle(cornerRadius: 16))
         .accessibilityElement(children: .contain)
+    }
+}
+
+private struct InlineNavigationTitleModifier: ViewModifier {
+    func body(content: Content) -> some View {
+#if os(iOS)
+        content.navigationBarTitleDisplayMode(.inline)
+#else
+        content
+#endif
     }
 }

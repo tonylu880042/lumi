@@ -2,7 +2,7 @@ import Foundation
 
 /// The two fixed Core ML resources shipped by the App target.
 enum AppIdentityModelResource: String, CaseIterable, Equatable, Sendable {
-    case sFace = "SFace"
+    case sFace = "AdaFaceIR18"
     case yuNet = "YuNet"
 
     static let compiledModelExtension = "mlmodelc"
@@ -10,7 +10,7 @@ enum AppIdentityModelResource: String, CaseIterable, Equatable, Sendable {
     var noticeName: String {
         switch self {
         case .sFace:
-            "SFace-Apache-2.0"
+            "AdaFace-MIT"
         case .yuNet:
             "YuNet-MIT"
         }
@@ -57,6 +57,7 @@ struct AppIdentityModelResources: Equatable, Sendable {
 
     let sFaceModelURL: URL
     let yuNetModelURL: URL
+    let faceMaskModelURL: URL?
     let sFaceNoticeURL: URL
     let yuNetNoticeURL: URL
     let provenanceURL: URL
@@ -76,6 +77,11 @@ struct AppIdentityModelResources: Equatable, Sendable {
                 ext: compiledModelExtension,
                 using: resolver
             ),
+            faceMaskModelURL: optionalURL(
+                name: "FaceMask",
+                ext: compiledModelExtension,
+                using: resolver
+            ),
             sFaceNoticeURL: try requiredURL(
                 name: AppIdentityModelResource.sFace.noticeName,
                 ext: "txt",
@@ -92,6 +98,20 @@ struct AppIdentityModelResources: Equatable, Sendable {
                 using: resolver
             )
         )
+    }
+
+    private static func optionalURL(
+        name: String,
+        ext: String,
+        using resolver: any AppIdentityModelResourceURLResolving
+    ) -> URL? {
+        guard let url = resolver.url(forResource: name, withExtension: ext),
+              url.isFileURL,
+              url.lastPathComponent == "\(name).\(ext)",
+              FileManager.default.fileExists(atPath: url.path) else {
+            return nil
+        }
+        return url
     }
 
     private static func requiredURL(

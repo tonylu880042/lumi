@@ -1533,6 +1533,7 @@ private actor RecordingPeerDriver: OpenAIRealtimePeerDriver {
 
     func setMediaEnabled(_ enabled: Bool) async throws {
         mediaEnabledHistory.append(enabled)
+        await trace?.append("peer.media.\(enabled)")
     }
 
     func createLocalOffer() async throws -> String {

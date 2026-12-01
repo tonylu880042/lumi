@@ -7,6 +7,54 @@ import SQLite3
 
 @Suite("SQLite member interaction memory")
 struct SQLiteMemberInteractionMemoryStoreTests {
+    @Test("disabling optional exercise memory keeps encounters and removes exercise disclosures")
+    func disableOnlyRemovesOptionalDisclosures() async throws {
+        let databaseURL = try temporaryDatabaseURL()
+        defer { try? FileManager.default.removeItem(at: databaseURL) }
+        let store = try SQLiteMemberInteractionMemoryStore(databaseURL: databaseURL)
+        let memberID = try MemberID(rawValue: "separate-memory")
+        let now = date("2026-10-08T11:00:00+08:00")
+        try await store.setConsent(for: memberID, status: .enabled(consentedAt: now))
+        let initial = try await store.loadBatch(for: memberID, at: now)
+        let meeting = MemberMemoryEvent(
+            eventID: "meeting:first", interactionID: "first", kind: .meeting,
+            source: .lumiObserved, recordedAt: now, exerciseDisclosure: nil
+        )
+        let recorded = try await store.append(meeting, for: memberID, expectedRevision: initial.revision)
+        let exercise = MemberMemoryEvent(
+            eventID: "exercise:first", interactionID: "exercise", kind: .exerciseDisclosure,
+            source: .memberReported, recordedAt: now, exerciseDisclosure: .completedToday
+        )
+        _ = try await store.append(exercise, for: memberID, expectedRevision: recorded.revision)
+        try await store.setConsent(for: memberID, status: .disabled)
+        #expect(try await store.loadBatch(for: memberID, at: now).events == [meeting])
+        try await store.setConsent(for: memberID, status: .enabled(consentedAt: now))
+        #expect(try await store.loadBatch(for: memberID, at: now).events == [meeting])
+    }
+    @Test("observed encounters persist and reload without a memory enable setting")
+    func observedMeetingsAreAlwaysAvailable() async throws {
+        let databaseURL = try temporaryDatabaseURL()
+        defer { try? FileManager.default.removeItem(at: databaseURL) }
+        let store = try SQLiteMemberInteractionMemoryStore(databaseURL: databaseURL)
+        let memberID = try MemberID(rawValue: "automatic-meetings")
+        let now = date("2026-10-08T11:00:00+08:00")
+        let initial = try await store.loadBatch(for: memberID, at: now)
+        let event = MemberMemoryEvent(
+            eventID: "meeting:first", interactionID: "first", kind: .meeting,
+            source: .lumiObserved, recordedAt: now, exerciseDisclosure: nil
+        )
+        let result = try await store.append(event, for: memberID, expectedRevision: initial.revision)
+        #expect(result.outcome == .appended)
+        #expect(try await store.consentStatus(for: memberID) == .disabled)
+        let reopened = try SQLiteMemberInteractionMemoryStore(databaseURL: databaseURL)
+        #expect(try await reopened.loadBatch(for: memberID, at: now).events == [event])
+        let exercise = MemberMemoryEvent(
+            eventID: "exercise:first", interactionID: "exercise", kind: .exerciseDisclosure,
+            source: .memberReported, recordedAt: now, exerciseDisclosure: .completedToday
+        )
+        #expect(try await store.append(exercise, for: memberID, expectedRevision: result.revision)
+            .outcome == .rejected)
+    }
     @Test("connection resources are released after an outstanding statement is finalized")
     func deferredConnectionCloseReleasesResources() throws {
         let databaseURL = try temporaryDatabaseURL()
@@ -328,7 +376,7 @@ struct SQLiteMemberInteractionMemoryStoreTests {
         )
     }
 
-    @Test("disabled consent prevents a memory batch from being loaded")
+    @Test("disabled optional memory still permits loading observed encounters")
     func disabledConsentFailsClosed() async throws {
         let databaseURL = try temporaryDatabaseURL()
         defer { try? FileManager.default.removeItem(at: databaseURL) }
@@ -337,12 +385,10 @@ struct SQLiteMemberInteractionMemoryStoreTests {
         let now = date("2026-09-18T12:00:00+08:00")
 
         try await store.setConsent(for: memberID, status: .disabled)
-        await #expect(throws: SQLiteMemberInteractionMemoryStoreError.memoryDisabled) {
-            _ = try await store.loadBatch(for: memberID, at: now)
-        }
+        #expect(try await store.loadBatch(for: memberID, at: now).events.isEmpty)
     }
 
-    @Test("disabling consent clears events and stale revisions cannot return after re-enable")
+    @Test("disabling optional memory preserves observed encounters and invalidates stale revisions")
     func disablingConsentClearsAndInvalidates() async throws {
         let databaseURL = try temporaryDatabaseURL()
         defer { try? FileManager.default.removeItem(at: databaseURL) }
@@ -365,18 +411,68 @@ struct SQLiteMemberInteractionMemoryStoreTests {
         )
 
         try await store.setConsent(for: memberID, status: .disabled)
-        await #expect(throws: SQLiteMemberInteractionMemoryStoreError.memoryDisabled) {
-            _ = try await store.loadBatch(for: memberID, at: now)
-        }
+        #expect(try await store.loadBatch(for: memberID, at: now).events == [event])
 
         try await store.setConsent(for: memberID, status: .enabled(consentedAt: now))
         let reenabled = try await store.loadBatch(for: memberID, at: now)
-        #expect(reenabled.events.isEmpty)
+        #expect(reenabled.events == [event])
         #expect(reenabled.revision > initial.revision + 1)
         #expect(
             (try await store.append(event, for: memberID, expectedRevision: initial.revision + 1)).outcome
                 == .rejected
         )
+    }
+
+    @Test("exports and idempotently merges member interaction memory backups across devices")
+    func exportsAndMergesMemoryBackup() async throws {
+        let sourceURL = try temporaryDatabaseURL()
+        let restoredURL = try temporaryDatabaseURL()
+        defer {
+            try? FileManager.default.removeItem(at: sourceURL)
+            try? FileManager.default.removeItem(at: restoredURL)
+        }
+        let sourceStore = try SQLiteMemberInteractionMemoryStore(databaseURL: sourceURL)
+        let restoredStore = try SQLiteMemberInteractionMemoryStore(databaseURL: restoredURL)
+        let memberID = try MemberID(rawValue: "member-weekly")
+        let day1 = date("2026-11-30T09:00:00+08:00")
+        let day2 = date("2026-12-01T10:00:00+08:00")
+
+        try await sourceStore.setConsent(for: memberID, status: .enabled(consentedAt: day1))
+        let batch0 = try await sourceStore.loadBatch(for: memberID, at: day1)
+        let event1 = MemberMemoryEvent(
+            eventID: "meeting:day1",
+            interactionID: "session-day1",
+            kind: .meeting,
+            source: .lumiObserved,
+            recordedAt: day1,
+            exerciseDisclosure: nil
+        )
+        let event2 = MemberMemoryEvent(
+            eventID: "meeting:day2",
+            interactionID: "session-day2",
+            kind: .meeting,
+            source: .lumiObserved,
+            recordedAt: day2,
+            exerciseDisclosure: nil
+        )
+        let res1 = try await sourceStore.append(event1, for: memberID, expectedRevision: batch0.revision)
+        _ = try await sourceStore.append(event2, for: memberID, expectedRevision: res1.revision)
+
+        let snapshot = try #require(await sourceStore.exportMemoryBackup(for: memberID))
+        #expect(snapshot.memberID == memberID.rawValue)
+        #expect(snapshot.consentEnabled == true)
+        #expect(snapshot.events.count == 2)
+
+        // Restore into empty device
+        let firstChanged = try await restoredStore.mergeMemoryBackup(snapshot)
+        #expect(firstChanged == true)
+        #expect(try await restoredStore.consentStatus(for: memberID) == .enabled(consentedAt: day1))
+        #expect(try await restoredStore.loadBatch(for: memberID, at: day2).events == [event1, event2])
+
+        // Re-merging exact snapshot is a no-op
+        let secondChanged = try await restoredStore.mergeMemoryBackup(snapshot)
+        #expect(secondChanged == false)
+        #expect(try await restoredStore.loadBatch(for: memberID, at: day2).events == [event1, event2])
     }
 
     private func temporaryDatabaseURL() throws -> URL {

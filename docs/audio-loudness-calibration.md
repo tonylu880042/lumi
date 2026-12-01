@@ -1,21 +1,53 @@
 # Recorded voice loudness calibration
 
-Status: offline mastering completed on 2026-09-17; physical Live-device A/B
-acceptance remains pending.
+## 2026-11-30 Unified Gemini 3.8 Live (`Leda`) + `-13.0 LUFS` `.videoChat` pipeline
 
-The eight bundled Marin recordings were consistently quieter than the Live
-speech path. The approved trial target is -18.0 LUFS integrated loudness with
-a maximum true peak of -1.5 dBTP and ±0.5 LU measurement tolerance. This is an
-offline asset calibration; it does not claim that the recordings will match
-the measured output level of Live on an iPhone until the physical A/B check is
-complete. The existing Live gain of 2.0 is unchanged.
+All 22 pre-recorded `Leda` clips (`Resources/RecordedVoice/*.wav`, `-13.0 LUFS`
+calibrated with 4x oversampled true-peak limiting `<= -1.0 dBTP` — 8 core
+welcome/returning/goodbye clips + 7 weekly arrival + 7 weekly departure clips)
+and live Gemini 3.8 Live (`models/gemini-3.8-live`, voice `Leda`) 24 kHz PCM16
+speech render through the single shared CoreAudio `VoiceProcessingIO` unit
+(`VoiceProcessingAudioPipeline`):
+
+- `AVAudioSession` is configured atomically in `.playAndRecord`, mode
+  `.videoChat`, options `[.defaultToSpeaker, .allowBluetoothHFP]` for hands-free
+  bottom-speaker headroom while preserving hardware acoustic echo cancellation.
+- `GeminiLiveAdapter` plays local `Leda` greetings (including weekly arrival and
+  departure counts `1..7`) immediately at `0 ms` while establishing the
+  ephemeral-token Gemini Live WebSocket session in parallel, suppressing mic
+  capture on bus 1 until local playback completes.
+
+## 2026-11-11 Unified VoiceProcessingIO audio pipeline (`RTCAudioDevice`)
+
+Both pre-recorded `marin` clips (`Resources/RecordedVoice/*.wav`, `-18.0 LUFS`
+linearly normalized from `-22.2 LUFS`) and live OpenAI Realtime `marin` speech
+are now rendered through a single shared CoreAudio `VoiceProcessingIO` unit
+(`VoiceProcessingAudioPipeline` + `WebRTCVoiceProcessingAudioDevice` conforming
+to WebRTC's `RTCAudioDevice` protocol):
+
+- `OpenAIRealtimeAudioSession` configures `AVAudioSession` atomically once in
+  `.playAndRecord`, mode `.voiceChat`, options
+  `[.defaultToSpeaker, .allowBluetoothHFP]`, without switching between
+  `.videoChat` and `.voiceChat` or restarting the audio unit between greeting,
+  conversation, and farewell.
+- `AVFoundationRecordedVoicePlayer` decodes the bundled 24 kHz mono PCM16 WAVs,
+  resamples to the active `VoiceProcessingIO` output sample rate (`48 kHz`), and
+  injects frames directly into the same `VoiceProcessingIO` output bus (bus 0)
+  used by `RTCAudioDeviceDelegate.getPlayoutData`.
+- `OpenAIRealtimeWebRTCPeerDriver` sets `RemoteAudioPolicy.gain = 1.6`
+  (`+4.1 dB`), matching the raw OpenAI `marin` stream (`~-22.1 LUFS`) to the
+  `-18.0 LUFS` bundled `RecordedVoice` clips inside the same `VoiceProcessingIO`
+  output buffer.
+- While a local clip is playing, microphone capture on `VoiceProcessingIO` input
+  bus 1 is zeroed and suppressed so local greetings and farewells cannot echo
+  into WebRTC input.
 
 ## Source preservation and method
 
 The pre-calibration WAVs are preserved in
-[`tools/AudioCalibration/originals/`](../tools/AudioCalibration/originals/),
+[`Tools/AudioCalibration/originals/`](../Tools/AudioCalibration/originals/),
 with SHA-256 hashes, frame counts, and PCM format metadata in
-[`manifest.json`](../tools/AudioCalibration/originals/manifest.json). The
+[`manifest.json`](../Tools/AudioCalibration/originals/manifest.json). The
 bundle derivatives are generated only from those immutable sources, so running
 the normalizer again cannot compound a previous gain change.
 
@@ -45,36 +77,21 @@ and retain their exact source frame counts and durations.
 From the repository root, with ffmpeg and ffprobe available on `PATH`:
 
 ```sh
-python3 tools/AudioCalibration/audio_calibration.py audit \
+python3 Tools/AudioCalibration/audio_calibration.py audit \
   --assets Sources/LumiInfrastructure/Resources/RecordedVoice \
   --check \
   --json-output /private/tmp/lumi-recorded-loudness-audit-after.json
 
-python3 tools/AudioCalibration/audio_calibration.py normalize \
-  --originals tools/AudioCalibration/originals \
+python3 Tools/AudioCalibration/audio_calibration.py normalize \
+  --originals Tools/AudioCalibration/originals \
   --assets Sources/LumiInfrastructure/Resources/RecordedVoice \
-  --manifest tools/AudioCalibration/originals/manifest.json \
+  --manifest Tools/AudioCalibration/originals/manifest.json \
   --json-output /private/tmp/lumi-after-audio-leveling.json
 
-python3 tools/AudioCalibration/test_audio_calibration.py
+python3 Tools/AudioCalibration/test_audio_calibration.py
 ```
 
 The `normalize` command verifies the source manifest and stages all outputs in
 a temporary directory. It copies into the resource bundle only after every
 output passes loudness, true-peak, codec, channel, sample-rate, bit-depth, and
 frame-count checks.
-
-## Physical acceptance boundary
-
-Manual iPhone A/B playback of a calibrated clip and comparable Live speech is
-still pending. Check perceived level, clipping, route changes, playback
-handoff, microphone echo, and Taiwanese Mandarin intelligibility in the Live
-composition.
-
-The bundled WebRTC header
-`.build/artifacts/webrtc/WebRTC/WebRTC.xcframework/ios-arm64/WebRTC.framework/Headers/RTCAudioSession.h`
-documents that an active VoIP audio unit can cut off an AVPlayer or play it at
-a reduced volume, and exposes `useManualAudio`/`isAudioEnabled` for that
-lifecycle. That is a possible device-side explanation for a remaining
-mismatch. This calibration does not change the audio session, AEC, routing, or
-Live gain; those changes require measured device evidence first.

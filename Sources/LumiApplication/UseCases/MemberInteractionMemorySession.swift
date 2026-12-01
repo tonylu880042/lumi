@@ -21,6 +21,7 @@ struct MemberExerciseDisclosureSessionState: Equatable, Sendable {
 public actor MemberInteractionMemorySession {
     public let memberID: MemberID
     public let sessionID: String
+    public let exerciseMemoryEnabled: Bool
 
     private let meetingUseCase: RecordMemberMeetingUseCase
     private let exerciseUseCase: RecordMemberExerciseDisclosureUseCase
@@ -29,6 +30,7 @@ public actor MemberInteractionMemorySession {
     private var invalidated = false
     private var currentExerciseDisclosure: MemberExerciseDisclosure?
     private var currentExerciseDisclosureRecordedAt: Date?
+    private var completedTodayRecordedAt: Date?
     private var writeInFlight = false
     private var writeWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -38,10 +40,12 @@ public actor MemberInteractionMemorySession {
         initialRevision: UInt64,
         initialExerciseDisclosure: MemberExerciseDisclosure? = nil,
         initialExerciseDisclosureRecordedAt: Date? = nil,
+        exerciseMemoryEnabled: Bool = true,
         store: any MemberInteractionMemoryStore
     ) {
         self.memberID = memberID
         self.sessionID = sessionID
+        self.exerciseMemoryEnabled = exerciseMemoryEnabled
         self.revision = initialRevision
         if initialExerciseDisclosure == .completedToday,
            let recordedAt = initialExerciseDisclosureRecordedAt,
@@ -49,6 +53,7 @@ public actor MemberInteractionMemorySession {
         {
             self.currentExerciseDisclosure = .completedToday
             self.currentExerciseDisclosureRecordedAt = recordedAt
+            self.completedTodayRecordedAt = recordedAt
         } else if initialExerciseDisclosure == .completedToday {
             // A persistent completion without its source timestamp cannot be
             // proven current and must never cross the provider boundary.
@@ -91,7 +96,7 @@ public actor MemberInteractionMemorySession {
     ) async throws -> MemberMemoryCorrectionResult {
         await acquireWrite()
         defer { releaseWrite() }
-        guard !invalidated else {
+        guard !invalidated, exerciseMemoryEnabled else {
             return MemberMemoryCorrectionResult(
                 outcome: .rejected,
                 revision: revision
@@ -109,9 +114,13 @@ public actor MemberInteractionMemorySession {
             )
         }
         revision = result.revision
+        if result.outcome == .rejected {
+            invalidated = true
+        }
         if result.outcome == .corrected || result.outcome == .notFound {
             currentExerciseDisclosure = nil
             currentExerciseDisclosureRecordedAt = nil
+            completedTodayRecordedAt = nil
         }
         return result
     }
@@ -143,7 +152,7 @@ public actor MemberInteractionMemorySession {
     ) async throws -> MemberMemoryAppendResult {
         await acquireWrite()
         defer { releaseWrite() }
-        guard !invalidated else {
+        guard !invalidated, exerciseMemoryEnabled else {
             return rejectedResult()
         }
         let result = try await exerciseUseCase.execute(
@@ -160,6 +169,18 @@ public actor MemberInteractionMemorySession {
         if result.outcome == .appended || result.outcome == .ignored {
             currentExerciseDisclosure = disclosure
             currentExerciseDisclosureRecordedAt = recordedAt
+            if disclosure == .completedToday {
+                completedTodayRecordedAt = recordedAt
+            }
+        } else if result.outcome == .duplicate,
+                  let originalTime = completedTodayRecordedAt,
+                  MemberInteractionMemoryPolicy.isExerciseDisclosureActive(
+                    disclosure, recordedAt: originalTime, at: recordedAt
+                  ) {
+            // Deduplication skips storage only. Restore valid session context
+            // using the original evidence time, without extending its day.
+            currentExerciseDisclosure = disclosure
+            currentExerciseDisclosureRecordedAt = originalTime
         }
         return result
     }

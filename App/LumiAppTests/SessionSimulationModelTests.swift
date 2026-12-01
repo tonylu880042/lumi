@@ -10,6 +10,68 @@ import Testing
 @MainActor
 @Suite("Session simulation dual-mode wrapper", .serialized)
 struct SessionSimulationModelTests {
+    @Test("returning to ready resumes an awake kiosk but preserves initial manual wake")
+    func returningToReadyResumesOnlyAwakeKiosk() async throws {
+        let hardware = MockHardwareControlPort()
+        let presence = ControlledVisitorPresenceMonitor()
+        let voice = MockVoiceSessionPort()
+        let coordinator = AssistantSessionCoordinator(
+            hardware: hardware,
+            identity: ImmediateIdentityRecognitionPort(result: .unknown),
+            voice: voice
+        )
+        let model = SessionSimulationModel(
+            coordinator: coordinator, hardware: hardware,
+            visitorPresenceMonitor: presence
+        )
+        await model.resumeContinuousExperienceIfAwake()
+        #expect(!model.isAwake)
+        #expect(!model.isContinuousExperienceRunning)
+        #expect(await voice.prewarmCallCount == 0)
+
+        await model.wakeUp()
+        await presence.waitForArrivalRequest()
+        model.stopContinuousExperience()
+        #expect(model.isAwake)
+        #expect(!model.isContinuousExperienceRunning)
+
+        await model.resumeContinuousExperienceIfAwake()
+        await presence.waitForArrivalRequest(count: 2)
+        #expect(model.isContinuousExperienceRunning)
+        #expect(await voice.prewarmCallCount == 1)
+        await model.resumeContinuousExperienceIfAwake()
+        #expect(await presence.arrivalRequestCount == 2)
+        model.stopContinuousExperience()
+    }
+
+    @Test("cancelled ready-route resumption cannot restart after delayed teardown")
+    func cancelledReadyResumptionCannotRestart() async throws {
+        let presence = DeterministicRestartPresenceMonitor()
+        let hardware = MockHardwareControlPort()
+        let coordinator = AssistantSessionCoordinator(
+            hardware: hardware,
+            identity: ImmediateIdentityRecognitionPort(result: .unknown),
+            voice: ImmediateVoiceSessionPort()
+        )
+        let model = SessionSimulationModel(
+            coordinator: coordinator, hardware: hardware,
+            visitorPresenceMonitor: presence
+        )
+        model.startContinuousExperience()
+        try #require(await presence.waitForVisitorRequest(count: 1))
+        model.stopContinuousExperience()
+        let resumption = Task { @MainActor in
+            await model.resumeContinuousExperienceIfAwake()
+        }
+        await presence.waitForStopCall(count: 1)
+        resumption.cancel()
+        await presence.releaseStop()
+        await resumption.value
+        #expect(!model.isContinuousExperienceRunning)
+        #expect(await presence.visitorWaitCount == 1)
+        await presence.releaseAllVisitorsAsCancellation()
+    }
+
     @Test("releasing the model cancels its pending vitality refresh immediately")
     func releasingModelCancelsVitalityRefresh() async throws {
         let hardware = MockHardwareControlPort()
@@ -762,6 +824,53 @@ struct SessionSimulationModelTests {
         #expect(await hardware.returnHomeCallCount == 1)
     }
 
+    @Test("idle session re-arms recognition after the rearm delay without confirmed departure")
+    func idleTimeoutRearmsWithoutDeparture() async throws {
+        var diagnostics: [SessionSimulationModel.ContinuousExperienceDiagnostic] = []
+        let (model, presence, voice) = makeRearmModel(delay: .milliseconds(200)) {
+            diagnostics.append($0)
+        }
+        try await endConversation(model: model, presence: presence, voice: voice)
+
+        await presence.waitForArrivalRequest(count: 2)
+        #expect(await presence.departureCancelCount == 1)
+        #expect(diagnostics.contains(.rearmed(.timeout)))
+        #expect(await presence.arrivalRequestCount == 2)
+        model.stopContinuousExperience()
+    }
+
+    @Test("manual rearm after the session ended re-arms without waiting for the delay")
+    func manualRearmAfterSessionEnded() async throws {
+        var diagnostics: [SessionSimulationModel.ContinuousExperienceDiagnostic] = []
+        let (model, presence, voice) = makeRearmModel(delay: .seconds(60)) {
+            diagnostics.append($0)
+        }
+        try await endConversation(model: model, presence: presence, voice: voice)
+
+        model.rearmContinuousExperience()
+        await presence.waitForArrivalRequest(count: 2)
+        #expect(await presence.departureCancelCount == 1)
+        #expect(diagnostics.contains(.rearmed(.manual)))
+        model.stopContinuousExperience()
+    }
+
+    @Test("rearm is ignored while the conversation is active")
+    func rearmIgnoredDuringActiveConversation() async throws {
+        let (model, presence, _) = makeRearmModel(delay: .milliseconds(100)) { _ in }
+        model.startContinuousExperience()
+        await presence.waitForArrivalRequest()
+        await presence.signalArrival()
+        try #require(await waitUntilCurrent { model.assistantState == .speaking })
+        await presence.waitForDepartureRequest()
+
+        model.rearmContinuousExperience()
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(model.assistantState == .speaking)
+        #expect(await presence.arrivalRequestCount == 1)
+        #expect(await presence.departureCancelCount == 0)
+        model.stopContinuousExperience()
+    }
+
     @Test("goodbye returns home but requires departure before greeting again")
     func naturalClosingWaitsForDepartureBeforeRearming() async throws {
         let hardware = MockHardwareControlPort()
@@ -827,13 +936,8 @@ struct SessionSimulationModelTests {
         await presence.waitForDepartureRequest()
         await presence.signalDeparture()
 
-        for _ in 0..<256 {
-            await Task.yield()
-        }
-        #expect(await voice.stopCallCount == 0)
-        #expect(model.assistantState == .speaking)
-
-        await voice.emit(.assistantOutputEnded)
+        // Face presence is required for interaction: confirmed departure
+        // immediately stops active voice output and returns to idle.
         try #require(await waitUntilCurrent { model.assistantState == .idle })
         #expect(await voice.stopCallCount == 1)
     }
@@ -1045,6 +1149,84 @@ struct SessionSimulationModelTests {
         #expect(await hardware.returnHomeCallCount == 0)
     }
 
+    @Test("manual retry after a departure camera stall resumes monitoring the active visit")
+    func departureCameraStallRetryPreservesVisit() async throws {
+        let hardware = MockHardwareControlPort()
+        let presence = ControlledVisitorPresenceMonitor()
+        let voice = ImmediateVoiceSessionPort()
+        let coordinator = AssistantSessionCoordinator(
+            hardware: hardware, identity: ImmediateIdentityRecognitionPort(result: .unknown), voice: voice
+        )
+        let model = SessionSimulationModel(
+            coordinator: coordinator, hardware: hardware,
+            voiceSimulationControls: nil, visitorPresenceMonitor: presence
+        )
+        model.startContinuousExperience()
+        await presence.waitForArrivalRequest()
+        await presence.signalArrival()
+        await presence.waitForDepartureRequest()
+        await presence.stallDeparture()
+        try #require(await waitUntilCurrent { !model.isContinuousExperienceRunning })
+        #expect(model.errorMessage != nil)
+        await model.restartContinuousExperience()
+        try #require(await waitUntilCurrent { model.isContinuousExperienceRunning })
+        for _ in 0..<4_096 {
+            if await presence.departureRequestCount == 2 { break }
+            await Task.yield()
+        }
+        #expect(await presence.departureRequestCount == 2)
+        #expect(await presence.arrivalRequestCount == 1)
+        #expect(await voice.startCallCount == 1)
+        model.stopContinuousExperience()
+    }
+
+    @Test("camera stall shows a retry action and does not automatically restart")
+    func cameraStallRequiresManualRetry() async throws {
+        let hardware = MockHardwareControlPort()
+        let presence = ControlledVisitorPresenceMonitor()
+        let coordinator = AssistantSessionCoordinator(
+            hardware: hardware,
+            identity: ImmediateIdentityRecognitionPort(result: .unknown),
+            voice: ImmediateVoiceSessionPort()
+        )
+        let model = SessionSimulationModel(
+            coordinator: coordinator, hardware: hardware,
+            voiceSimulationControls: nil, visitorPresenceMonitor: presence
+        )
+        model.startContinuousExperience()
+        await presence.waitForArrivalRequest()
+        await presence.stallArrival()
+        try #require(await waitUntilCurrent { !model.isContinuousExperienceRunning })
+        #expect(model.errorMessage == "自動辨識暫時無法使用，請再試一次。")
+        #expect(await presence.arrivalRequestCount == 1)
+        await model.restartContinuousExperience()
+        await presence.waitForArrivalRequest(count: 2)
+        #expect(model.errorMessage == nil)
+        model.stopContinuousExperience()
+    }
+
+    @Test("voice startup timeout shows a retry action and stops automatic restart")
+    func voiceTimeoutRequiresManualRetry() async throws {
+        let hardware = MockHardwareControlPort()
+        let presence = ControlledVisitorPresenceMonitor()
+        let voice = ImmediateVoiceSessionPort(startBehavior: .timedOut)
+        let coordinator = AssistantSessionCoordinator(
+            hardware: hardware, identity: ImmediateIdentityRecognitionPort(result: .unknown), voice: voice
+        )
+        let model = SessionSimulationModel(
+            coordinator: coordinator, hardware: hardware,
+            voiceSimulationControls: nil, visitorPresenceMonitor: presence
+        )
+        model.startContinuousExperience()
+        await presence.waitForArrivalRequest()
+        await presence.signalArrival()
+        try #require(await waitUntilCurrent { !model.isContinuousExperienceRunning })
+        #expect(model.errorMessage == "語音啟動失敗，請再試一次。")
+        #expect(await voice.startCallCount == 1)
+        #expect(await presence.arrivalRequestCount == 1)
+        model.stopContinuousExperience()
+    }
+
     @Test("transient arrival failure does not stop continuous experience and resumes waiting")
     func continuousArrivalFailureRecoversAndResumes() async throws {
         let hardware = MockHardwareControlPort()
@@ -1176,6 +1358,47 @@ struct SessionSimulationModelTests {
         #expect(routing.requested == 0)
         #expect(model.assistantState == .greeting)
     }
+}
+
+@MainActor
+private func makeRearmModel(
+    delay: Duration,
+    diagnostic: @escaping @MainActor (SessionSimulationModel.ContinuousExperienceDiagnostic) -> Void
+) -> (SessionSimulationModel, ControlledVisitorPresenceMonitor, ImmediateVoiceSessionPort) {
+    let hardware = MockHardwareControlPort()
+    let voice = ImmediateVoiceSessionPort()
+    let presence = ControlledVisitorPresenceMonitor()
+    let coordinator = AssistantSessionCoordinator(
+        hardware: hardware,
+        identity: ImmediateIdentityRecognitionPort(result: .unknown),
+        voice: voice
+    )
+    let model = SessionSimulationModel(
+        coordinator: coordinator,
+        hardware: hardware,
+        voiceSimulationControls: nil,
+        visitorPresenceMonitor: presence,
+        rearmDelay: delay,
+        onContinuousExperienceDiagnostic: diagnostic
+    )
+    return (model, presence, voice)
+}
+
+@MainActor
+private func endConversation(
+    model: SessionSimulationModel,
+    presence: ControlledVisitorPresenceMonitor,
+    voice: ImmediateVoiceSessionPort
+) async throws {
+    model.startContinuousExperience()
+    await presence.waitForArrivalRequest()
+    await presence.signalArrival()
+    try #require(await waitUntilCurrent { model.assistantState == .speaking })
+    await presence.waitForDepartureRequest()
+    await voice.emit(.conversationEndRequested)
+    try #require(await waitUntilCurrent {
+        model.assistantState == .idle && model.pendingAction == nil
+    })
 }
 
 @MainActor
@@ -1327,6 +1550,7 @@ private actor ImmediateVoiceSessionPort: VoiceSessionPort {
         case success
         case authorizationRequired
         case ordinaryFailure
+        case timedOut
     }
 
     private let startBehavior: StartBehavior
@@ -1364,6 +1588,8 @@ private actor ImmediateVoiceSessionPort: VoiceSessionPort {
             throw VoiceSessionAuthorizationError.authorizationRequired
         case .ordinaryFailure:
             throw TestVoiceFailure.injected
+        case .timedOut:
+            throw OpenAIRealtimeAdapterError.startTimedOut
         }
     }
 
@@ -1528,6 +1754,7 @@ private actor ControlledVisitorPresenceMonitor: VisitorPresenceMonitoringPort {
     private var stopCallCount = 0
     private var stopWaiters: [CheckedContinuation<Void, Never>] = []
     private(set) var departureRequestCount = 0
+    private(set) var departureCancelCount = 0
 
     func waitForVisitor() async throws {
         arrivalRequestCount += 1
@@ -1541,7 +1768,26 @@ private actor ControlledVisitorPresenceMonitor: VisitorPresenceMonitoringPort {
         departureRequestCount += 1
         for waiter in departureWaiters { waiter.resume() }
         departureWaiters.removeAll()
-        try await withCheckedThrowingContinuation { departureContinuation = $0 }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation {
+                (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    departureCancelCount += 1
+                    continuation.resume(throwing: CancellationError())
+                } else {
+                    departureContinuation = continuation
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelDeparture() }
+        }
+    }
+
+    private func cancelDeparture() {
+        guard let continuation = departureContinuation else { return }
+        departureCancelCount += 1
+        departureContinuation = nil
+        continuation.resume(throwing: CancellationError())
     }
 
     func stop() async {
@@ -1580,6 +1826,11 @@ private actor ControlledVisitorPresenceMonitor: VisitorPresenceMonitoringPort {
         arrivalContinuation = nil
     }
 
+    func stallArrival() {
+        arrivalContinuation?.resume(throwing: VisitorPresenceMonitoringError.stalled)
+        arrivalContinuation = nil
+    }
+
     func signalDeparture() {
         departureContinuation?.resume()
         departureContinuation = nil
@@ -1587,6 +1838,11 @@ private actor ControlledVisitorPresenceMonitor: VisitorPresenceMonitoringPort {
 
     func failDeparture() {
         departureContinuation?.resume(throwing: TestVoiceFailure.injected)
+        departureContinuation = nil
+    }
+
+    func stallDeparture() {
+        departureContinuation?.resume(throwing: VisitorPresenceMonitoringError.stalled)
         departureContinuation = nil
     }
 }

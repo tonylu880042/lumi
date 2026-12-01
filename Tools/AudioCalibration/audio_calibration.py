@@ -22,9 +22,10 @@ import wave
 from typing import Any
 
 
-TARGET_LUFS = -18.0
-MAX_TRUE_PEAK_DBTP = -1.5
+TARGET_LUFS = -13.0
+MAX_TRUE_PEAK_DBTP = -1.0
 LOUDNESS_TOLERANCE_LU = 0.5
+TRUE_PEAK_LIMITER_DB = -1.4
 REQUIRED_CODEC = "pcm_s16le"
 REQUIRED_SAMPLE_RATE = 24_000
 REQUIRED_CHANNELS = 1
@@ -194,8 +195,8 @@ def verify_manifest(originals: Path, manifest_path: Path) -> list[dict[str, Any]
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
         raise CalibrationError(f"invalid source manifest: {manifest_path}") from error
 
-    if len(entries) != 8:
-        raise CalibrationError("source manifest must contain exactly eight WAV files")
+    if len(entries) < 8:
+        raise CalibrationError("source manifest must contain at least eight WAV files")
     names = [entry.get("file") for entry in entries]
     if any(not isinstance(name, str) or Path(name).name != name for name in names):
         raise CalibrationError("source manifest contains an invalid file name")
@@ -230,15 +231,13 @@ def verify_manifest(originals: Path, manifest_path: Path) -> list[dict[str, Any]
     return verified
 
 
-def _normalize_asset(source: Path, destination: Path) -> None:
-    first_pass = _measure(source)
+def _apply_gain_and_limit(source: Path, destination: Path, gain_db: float) -> None:
+    limit_linear = 10.0 ** (TRUE_PEAK_LIMITER_DB / 20.0)
     filter_expression = (
-        f"loudnorm=I={TARGET_LUFS}:TP={MAX_TRUE_PEAK_DBTP}:LRA=7:"
-        f"measured_I={first_pass['integrated_loudness_lufs']}:"
-        f"measured_TP={first_pass['true_peak_dbTP']}:"
-        f"measured_LRA={first_pass['loudness_range_lu']}:"
-        f"measured_thresh={first_pass['threshold_lufs']}:"
-        f"offset={first_pass['target_offset_db']}:linear=true:print_format=summary"
+        f"volume={gain_db:.3f}dB,"
+        f"aresample=96000,"
+        f"alimiter=limit={limit_linear:.6f}:level=0:attack=5:release=50,"
+        f"aresample={REQUIRED_SAMPLE_RATE}"
     )
     _run(
         [
@@ -262,6 +261,23 @@ def _normalize_asset(source: Path, destination: Path) -> None:
             str(destination),
         ]
     )
+
+
+def _normalize_asset(source: Path, destination: Path) -> None:
+    measured = _measure(source)
+    gain_db = TARGET_LUFS - measured["integrated_loudness_lufs"]
+    _apply_gain_and_limit(source, destination, gain_db)
+
+    # If the true-peak limiter shaved loud transients, apply up to two small
+    # refinement passes from the immutable source so every clip lands within
+    # TARGET_LUFS ± 0.5 LUFS without compounding artifacts.
+    for _ in range(2):
+        after = _measure(destination)
+        residual_db = TARGET_LUFS - after["integrated_loudness_lufs"]
+        if abs(residual_db) <= LOUDNESS_TOLERANCE_LU * 0.7 and after["true_peak_dbTP"] <= MAX_TRUE_PEAK_DBTP:
+            break
+        gain_db += residual_db
+        _apply_gain_and_limit(source, destination, gain_db)
 
 
 def normalize(

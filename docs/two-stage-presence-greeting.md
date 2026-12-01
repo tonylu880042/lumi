@@ -32,6 +32,8 @@ This is an accepted interaction direction, **not an enabled trigger rule**. The 
 2. **Approach:** use calibrated camera-frame face size. A face disappearing, multiple faces or an unusable observation must not silently become a known member. The exact size, observation count, hysteresis and reset behavior need a recorded decision after Live measurement.
 3. **Identify:** invoke existing `IdentityRecognitionPort` only at the approved approach gate. `known` may then enable the confirmed name and authorized personal reminders. `unknown` leads only to an approved generic interaction. Do not translate unknown into “too far away.”
 4. **Leave/reset:** keep one distant 「你好」 per accepted visit. A visitor who never approaches receives no more speech. Retain the existing continuous-absence departure contract unless explicitly revised. The first greeting must not cause repeated welcoming while the same face remains present.
+   - **Re-arm after session end (kiosk loop):** once the session has ended (`assistantState == .idle`) while the loop is still waiting for departure, the loop returns to waiting for a visitor after 30 seconds continuously idle (`rearmDelay`, injectable) or when the screen is tapped. Neither applies while a conversation is active, and tapping before the kiosk is awake still only wakes it.
+   - A re-arm is not a confirmed departure: the in-flight departure wait is cancelled and the arrival-vitality de-duplicator is not re-armed, so the same person is not counted twice toward store arrival vitality.
 
 ## Field measurements before setting a threshold
 

@@ -1,7 +1,6 @@
 // Xcode 26 still imports Core ML without complete concurrency annotations.
 // The shim is local: MLModel remains inside its existing actor-isolated
 // inference adapters and never crosses the Application port.
-#if DEBUG
 
 @preconcurrency import CoreML
 import Foundation
@@ -43,12 +42,22 @@ protocol IdentityCalibrationCameraAdapter: Sendable {
 /// Internal frame-to-embedding boundary. Core ML and Vision remain behind it.
 protocol IdentityCalibrationEmbeddingProducing: Sendable {
     func embedding(for frame: CameraFrame) async throws -> FaceEmbedding?
+    func enrollmentEmbedding(for frame: CameraFrame) async throws -> FaceEmbedding?
     func hasSingleFace(in frame: CameraFrame) async throws -> Bool
+    func probePresenceFace(in frame: CameraFrame) async throws -> PresenceFaceProbeOutcome
 }
 
 extension IdentityCalibrationEmbeddingProducing {
+    func enrollmentEmbedding(for frame: CameraFrame) async throws -> FaceEmbedding? {
+        try await embedding(for: frame)
+    }
+
     func hasSingleFace(in frame: CameraFrame) async throws -> Bool {
         try await embedding(for: frame) != nil
+    }
+
+    func probePresenceFace(in frame: CameraFrame) async throws -> PresenceFaceProbeOutcome {
+        try await hasSingleFace(in: frame) ? .usableFace : .absent
     }
 }
 
@@ -72,10 +81,25 @@ protocol IdentityCalibrationStore: Sendable {
 
     func deleteRecords(for memberID: MemberID) async throws
 
+    func deleteMemberIdentity(for memberID: MemberID) async throws
+
+    func updateSpokenLabel(
+        for memberID: MemberID,
+        address: VoiceMemberAddress
+    ) async throws
+
     func localMemberProfiles() async throws -> [MemberMemoryProfile]
 }
 
 extension IdentityCalibrationStore {
+    func deleteMemberIdentity(for memberID: MemberID) async throws {
+        try await deleteRecords(for: memberID)
+    }
+
+    func updateSpokenLabel(
+        for _: MemberID,
+        address _: VoiceMemberAddress
+    ) async throws {}
     func sFaceGallerySnapshot(
         reusing previous: RecognitionGallerySnapshot?
     ) async throws -> RecognitionGalleryRead {
@@ -110,6 +134,15 @@ protocol VisitorEnrollmentStore: Sendable {
         embeddings: [FaceEmbedding]
     ) async throws
 
+    func mergeVisitorEnrollmentSamples(
+        into existingMemberID: MemberID,
+        fallbackAddress: VoiceMemberAddress,
+        consentedAt: Date,
+        completedAt: Date,
+        embeddings: [FaceEmbedding],
+        maxSamplesPerMember: Int
+    ) async throws
+
     func address(for memberID: MemberID) async throws -> VoiceMemberAddress?
 }
 
@@ -124,10 +157,14 @@ public actor CoreMLIdentityCalibrationService:
     IdentityEnrollmentSummaryPort,
     VisitorEnrollmentPort,
     VoiceMemberAddressRepository,
-    MemberMemoryProfileDirectory
+    MemberMemoryProfileDirectory,
+    LocalMemberIdentityManagementPort
 {
     /// Public diagnostic label tied to the actual embedding implementation.
     public static let validationModelIdentifier = SFaceCoreMLInference.modelVersion
+    static let duplicateMergeSimilarityThreshold = 0.62
+    static let duplicateMergeMinimumMargin = 0.12
+    static let maxSamplesPerEnrolledMember = 6
 
     private let frameSource: any IdentityCalibrationFrameSource
     private let photoFrameSource: any IdentityCalibrationPhotoFrameSource
@@ -135,6 +172,8 @@ public actor CoreMLIdentityCalibrationService:
     private let store: any IdentityCalibrationStore
     private let visitorEnrollmentStore: (any VisitorEnrollmentStore)?
     private let enrollmentEvaluationFrameLimit: Int
+    private let enrollmentSampleSpacing: Duration
+    private let enrollmentSampleSleeper: @Sendable (Duration) async throws -> Void
     private let matcher = BruteForceCosineFaceMatcher()
     private let captureGate = IdentityCalibrationCaptureGate()
     private let cameraLeaseCoordinator: IdentityCalibrationCameraLeaseCoordinator
@@ -142,6 +181,8 @@ public actor CoreMLIdentityCalibrationService:
     private var enrollmentGeneration: UInt64 = 0
     private var enrollmentInProgress = false
     private var pendingEnrollment: PendingVisitorEnrollment?
+    private var activeVisitorReferenceEmbedding: FaceEmbedding?
+    private var identityMutationObserver: (@Sendable (MemberID, BackupMutationKind) async -> Void)?
 
     /// Internal dependency injection keeps framework-free tests deterministic.
     init(
@@ -152,7 +193,11 @@ public actor CoreMLIdentityCalibrationService:
         photoFrameSource: any IdentityCalibrationPhotoFrameSource =
             ImageIOIdentityCalibrationPhotoFrameDecoder(),
         enrollmentEvaluationFrameLimit: Int = 30,
-        cameraStopGracePeriod: Duration = .zero
+        cameraStopGracePeriod: Duration = .zero,
+        enrollmentSampleSpacing: Duration = .zero,
+        enrollmentSampleSleeper: @escaping @Sendable (Duration) async throws -> Void = {
+            try await Task.sleep(for: $0)
+        }
     ) {
         self.frameSource = frameSource
         self.photoFrameSource = photoFrameSource
@@ -163,10 +208,18 @@ public actor CoreMLIdentityCalibrationService:
             VisitorEnrollmentToolCallRouter.requiredSampleCount,
             enrollmentEvaluationFrameLimit
         )
+        self.enrollmentSampleSpacing = enrollmentSampleSpacing
+        self.enrollmentSampleSleeper = enrollmentSampleSleeper
         self.cameraLeaseCoordinator = IdentityCalibrationCameraLeaseCoordinator(
             frameSource: frameSource,
             stopGracePeriod: cameraStopGracePeriod
         )
+    }
+
+    public func setIdentityMutationObserver(
+        _ observer: (@Sendable (MemberID, BackupMutationKind) async -> Void)?
+    ) {
+        self.identityMutationObserver = observer
     }
 
     public func begin(
@@ -200,8 +253,13 @@ public actor CoreMLIdentityCalibrationService:
                           evaluatedFrames < self.enrollmentEvaluationFrameLimit {
                         try self.ensureEnrollmentGeneration(generation)
                         evaluatedFrames += 1
-                        if let embedding = try await self.captureEmbeddingWithoutGate() {
+                        if let embedding = try await self.captureEnrollmentEmbeddingWithoutGate() {
                             embeddings.append(embedding)
+                            if embeddings.count < VisitorEnrollmentToolCallRouter.requiredSampleCount,
+                               self.enrollmentSampleSpacing > .zero {
+                                try self.ensureEnrollmentGeneration(generation)
+                                try await self.enrollmentSampleSleeper(self.enrollmentSampleSpacing)
+                            }
                         }
                         try self.ensureEnrollmentGeneration(generation)
                     }
@@ -248,16 +306,37 @@ public actor CoreMLIdentityCalibrationService:
 
         do {
             try Task.checkCancellation()
-            try await visitorEnrollmentStore.commitVisitorEnrollment(
-                memberID: memberID,
-                address: address,
-                consentedAt: pendingEnrollment.consentedAt,
-                completedAt: completedAt,
-                embeddings: pendingEnrollment.embeddings
-            )
+            let pendingCentroid = FaceEmbedding.normalizedCentroid(of: pendingEnrollment.embeddings)
+            let persistedMemberID: MemberID
+            if let existingMemberID = try await findDuplicateMemberID(for: pendingCentroid) {
+                try Task.checkCancellation()
+                try await visitorEnrollmentStore.mergeVisitorEnrollmentSamples(
+                    into: existingMemberID,
+                    fallbackAddress: address,
+                    consentedAt: pendingEnrollment.consentedAt,
+                    completedAt: completedAt,
+                    embeddings: pendingEnrollment.embeddings,
+                    maxSamplesPerMember: Self.maxSamplesPerEnrolledMember
+                )
+                persistedMemberID = existingMemberID
+            } else {
+                try Task.checkCancellation()
+                try await visitorEnrollmentStore.commitVisitorEnrollment(
+                    memberID: memberID,
+                    address: address,
+                    consentedAt: pendingEnrollment.consentedAt,
+                    completedAt: completedAt,
+                    embeddings: pendingEnrollment.embeddings
+                )
+                persistedMemberID = memberID
+            }
+            if let pendingCentroid {
+                activeVisitorReferenceEmbedding = pendingCentroid
+            }
             // A committed transaction wins a cancellation race. Clearing the
             // in-memory value prevents a caller from duplicating the write.
             self.pendingEnrollment = nil
+            notifyIdentityMutation(for: persistedMemberID, kind: .upsert)
         } catch let cancellation as CancellationError {
             throw cancellation
         } catch {
@@ -266,6 +345,24 @@ public actor CoreMLIdentityCalibrationService:
             }
             throw IdentityCalibrationError.failed
         }
+    }
+
+    private func findDuplicateMemberID(
+        for pendingCentroid: FaceEmbedding?
+    ) async throws -> MemberID? {
+        guard let pendingCentroid else { return nil }
+        let existingSamples = try await store.sFaceSamples()
+        guard !existingSamples.isEmpty else { return nil }
+        let evidence = try matcher.evidence(for: pendingCentroid, against: existingSamples)
+        guard let best = evidence.bestCandidate,
+              best.cosineSimilarity >= Self.duplicateMergeSimilarityThreshold else {
+            return nil
+        }
+        if evidence.secondCandidate != nil,
+           (evidence.margin ?? 0) < Self.duplicateMergeMinimumMargin {
+            return nil
+        }
+        return best.memberID
     }
 
     public func cancel() async {
@@ -301,6 +398,39 @@ public actor CoreMLIdentityCalibrationService:
             let profiles = try await store.localMemberProfiles()
             try Task.checkCancellation()
             return profiles
+        } catch let cancellation as CancellationError {
+            throw cancellation
+        } catch {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            throw IdentityCalibrationError.failed
+        }
+    }
+
+    public func updateSpokenLabel(
+        for memberID: MemberID,
+        address: VoiceMemberAddress
+    ) async throws {
+        do {
+            try Task.checkCancellation()
+            try await store.updateSpokenLabel(for: memberID, address: address)
+            notifyIdentityMutation(for: memberID, kind: .upsert)
+        } catch let cancellation as CancellationError {
+            throw cancellation
+        } catch {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            throw IdentityCalibrationError.failed
+        }
+    }
+
+    public func deleteEnrolledMember(for memberID: MemberID) async throws {
+        do {
+            try Task.checkCancellation()
+            try await store.deleteMemberIdentity(for: memberID)
+            notifyIdentityMutation(for: memberID, kind: .delete)
         } catch let cancellation as CancellationError {
             throw cancellation
         } catch {
@@ -402,6 +532,7 @@ public actor CoreMLIdentityCalibrationService:
                 embedding: embedding,
                 createdAt: createdAt
             )
+            notifyIdentityMutation(for: temporaryMemberID, kind: .upsert)
             // Deliberately no post-save cancellation check. A non-cooperative
             // store may have committed; report the side-effect success rather
             // than making a retry look safe.
@@ -487,13 +618,14 @@ public actor CoreMLIdentityCalibrationService:
     public func captureReturnVisit() async throws -> IdentityCalibrationReturnResult {
         do {
             try Task.checkCancellation()
-            let preferLatestFrame = RecognitionGallerySequenceTrace.context?.snapshot() != nil
+            let preferLatestFrame = RecognitionGallerySequenceTrace.context != nil
             guard let embedding = try await captureEmbedding(
                 preferLatestFrame: preferLatestFrame
             ) else {
                 try Task.checkCancellation()
                 return .noUsableFace
             }
+            activeVisitorReferenceEmbedding = embedding
             try Task.checkCancellation()
 
             let galleryStarted = ContinuousClock.now
@@ -559,15 +691,19 @@ public actor CoreMLIdentityCalibrationService:
         }
     }
 
-    /// Presence needs only a fresh single face via lightweight Vision detection.
-    /// It avoids YuNet, alignment, SFace embedding, SQLite gallery reads, and
-    /// cosine ranking.
+    /// Presence needs only a fresh single face via lightweight Vision detection
+    /// (and optional on-device mask check). It avoids YuNet, alignment, SFace
+    /// embedding, SQLite gallery reads, and cosine ranking.
     public func captureUsableFace() async throws -> Bool {
+        try await capturePresenceFaceStatus() == .usableFace
+    }
+
+    public func capturePresenceFaceStatus() async throws -> PresenceFaceProbeOutcome {
         do {
             try Task.checkCancellation()
-            let hasFace = try await capturePresenceFace()
+            let outcome = try await capturePresenceFaceOutcome()
             try Task.checkCancellation()
-            return hasFace
+            return outcome
         } catch IdentityCalibrationError.stalled {
             throw IdentityCalibrationError.stalled
         } catch let cancellation as CancellationError {
@@ -576,7 +712,7 @@ public actor CoreMLIdentityCalibrationService:
             // Presence owns no semantic side effect. A regular diagnostic
             // capture that is already in flight is simply an absent sample;
             // the monitor will retry without tearing down its camera lease.
-            return false
+            return .absent
         } catch SFaceFrameEmbeddingPipelineError.failed {
             // Presence is a continuous fresh-frame probe. One frame that
             // Vision/YuNet/alignment/SFace cannot process is equivalent to no
@@ -584,13 +720,55 @@ public actor CoreMLIdentityCalibrationService:
             // and waits for the next frame. Calibration and identity capture
             // keep their existing fail-closed behavior.
             try Task.checkCancellation()
-            return false
+            return .absent
         } catch {
             if Task.isCancelled {
                 throw CancellationError()
             }
-            return false
+            return .absent
         }
+    }
+
+    /// Compares one fresh single-face embedding against the active visit's
+    /// ephemeral in-memory reference embedding without reading the enrollment
+    /// gallery or persisting any biometric data.
+    public func probeActiveVisitorIdentity(
+        differentPersonThreshold: Double
+    ) async throws -> VisitorIdentityProbeResult {
+        try Task.checkCancellation()
+        guard let referenceEmbedding = activeVisitorReferenceEmbedding else {
+            return try await captureUsableFace() ? .samePerson : .noUsableFace
+        }
+        do {
+            guard let embedding = try await capturePresenceEmbedding() else {
+                try Task.checkCancellation()
+                return .noUsableFace
+            }
+            try Task.checkCancellation()
+            guard let similarity = embedding.cosineSimilarity(with: referenceEmbedding) else {
+                return .samePerson
+            }
+            return similarity < differentPersonThreshold ? .differentPerson : .samePerson
+        } catch IdentityCalibrationError.stalled {
+            throw IdentityCalibrationError.stalled
+        } catch let cancellation as CancellationError {
+            throw cancellation
+        } catch IdentityCalibrationCaptureError.busy {
+            return .noUsableFace
+        } catch SFaceFrameEmbeddingPipelineError.failed {
+            try Task.checkCancellation()
+            return .noUsableFace
+        } catch {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            return .noUsableFace
+        }
+    }
+
+    /// Discards the active visit's in-memory reference embedding.
+    public func clearActiveVisitorReference() async {
+        activeVisitorReferenceEmbedding = nil
     }
 
     public func captureReturnVisitPhoto(
@@ -681,6 +859,7 @@ public actor CoreMLIdentityCalibrationService:
         do {
             try Task.checkCancellation()
             try await store.deleteRecords(for: temporaryMemberID)
+            notifyIdentityMutation(for: temporaryMemberID, kind: .delete)
             // Deletion is an explicit side effect; do not turn a committed
             // reset into a retry signal with a post-delete cancellation check.
         } catch let cancellation as CancellationError {
@@ -703,7 +882,7 @@ public actor CoreMLIdentityCalibrationService:
         }
     }
 
-    private func capturePresenceFace() async throws -> Bool {
+    private func capturePresenceFaceOutcome() async throws -> PresenceFaceProbeOutcome {
         try await withPresenceCaptureSlot {
             let frameStarted = ContinuousClock.now
             let frame = try await self.frameSource.nextLatestFrame()
@@ -712,7 +891,20 @@ public actor CoreMLIdentityCalibrationService:
                 frameStarted.duration(to: .now)
             )
             try Task.checkCancellation()
-            return try await self.embeddingPipeline.hasSingleFace(in: frame)
+            return try await self.embeddingPipeline.probePresenceFace(in: frame)
+        }
+    }
+
+    private func capturePresenceEmbedding() async throws -> FaceEmbedding? {
+        try await withPresenceCaptureSlot {
+            let frameStarted = ContinuousClock.now
+            let frame = try await self.frameSource.nextLatestFrame()
+            RecognitionTimingDiagnostics.record(
+                .frameAvailability,
+                frameStarted.duration(to: .now)
+            )
+            try Task.checkCancellation()
+            return try await self.embeddingPipeline.embedding(for: frame)
         }
     }
 
@@ -731,9 +923,27 @@ public actor CoreMLIdentityCalibrationService:
         return try await self.embeddingPipeline.embedding(for: frame)
     }
 
+    private func captureEnrollmentEmbeddingWithoutGate() async throws -> FaceEmbedding? {
+        let frameStarted = ContinuousClock.now
+        let frame = try await self.frameSource.nextLatestFrame()
+        RecognitionTimingDiagnostics.record(
+            .frameAvailability,
+            frameStarted.duration(to: .now)
+        )
+        try Task.checkCancellation()
+        return try await self.embeddingPipeline.enrollmentEmbedding(for: frame)
+    }
+
     private func ensureEnrollmentGeneration(_ generation: UInt64) throws {
         guard generation == enrollmentGeneration, !Task.isCancelled else {
             throw CancellationError()
+        }
+    }
+
+    private func notifyIdentityMutation(for memberID: MemberID, kind: BackupMutationKind) {
+        guard let observer = identityMutationObserver else { return }
+        Task {
+            await observer(memberID, kind)
         }
     }
 
@@ -1126,12 +1336,14 @@ public enum CoreMLIdentityCalibrationFactory {
     public static func load(
         sFaceModelURL: URL,
         yuNetModelURL: URL,
+        faceMaskModelURL: URL? = nil,
         databaseURL: URL,
         cameraStopGracePeriod: Duration = .zero
     ) async throws -> CoreMLIdentityCalibrationService {
         try await load(
             sFaceModelURL: sFaceModelURL,
             yuNetModelURL: yuNetModelURL,
+            faceMaskModelURL: faceMaskModelURL,
             databaseURL: databaseURL,
             cameraStopGracePeriod: cameraStopGracePeriod,
             diagnosticSink: IdentityDiagnostics.record
@@ -1141,6 +1353,7 @@ public enum CoreMLIdentityCalibrationFactory {
     static func load(
         sFaceModelURL: URL,
         yuNetModelURL: URL,
+        faceMaskModelURL: URL? = nil,
         databaseURL: URL,
         cameraStopGracePeriod: Duration = .zero,
         diagnosticSink: @escaping IdentityDiagnosticSink
@@ -1150,7 +1363,7 @@ public enum CoreMLIdentityCalibrationFactory {
             diagnosticSink(.identityFactoryLoadStarted)
             guard isCompiledModelURL(
                 sFaceModelURL,
-                expectedName: "SFace"
+                expectedName: "AdaFaceIR18"
             ), isCompiledModelURL(
                 yuNetModelURL,
                 expectedName: "YuNet"
@@ -1215,10 +1428,23 @@ public enum CoreMLIdentityCalibrationFactory {
                 inference: yuNetInference,
                 postprocessor: postprocessor
             )
+            let faceMaskClassifier: FaceMaskCoreMLClassifier?
+            if let faceMaskModelURL,
+               isCompiledModelURL(faceMaskModelURL, expectedName: "FaceMask"),
+               let faceMaskModel = try? await MLModel.load(
+                   contentsOf: faceMaskModelURL,
+                   configuration: MLModelConfiguration()
+               ) {
+                faceMaskClassifier = try? FaceMaskCoreMLClassifier(model: faceMaskModel)
+            } else {
+                faceMaskClassifier = nil
+            }
+            try Task.checkCancellation()
             let embeddingPipeline = SFaceFrameEmbeddingPipeline(
                 visionDetector: VisionFaceDetector(),
                 yuNetDetector: yuNetCandidates,
-                sFaceInference: sFaceInference
+                sFaceInference: sFaceInference,
+                faceMaskClassifier: faceMaskClassifier
             )
 
 #if canImport(SQLite3)
@@ -1249,7 +1475,9 @@ public enum CoreMLIdentityCalibrationFactory {
                 embeddingPipeline: embeddingPipeline,
                 store: store,
                 visitorEnrollmentStore: store,
-                cameraStopGracePeriod: cameraStopGracePeriod
+                enrollmentEvaluationFrameLimit: 45,
+                cameraStopGracePeriod: cameraStopGracePeriod,
+                enrollmentSampleSpacing: .milliseconds(350)
             )
             diagnosticSink(.identityFactoryLoadSucceeded)
             return service
@@ -1285,5 +1513,3 @@ extension SQLiteFaceEmbeddingStore: VisitorEnrollmentStore {}
 
 extension SFaceFrameEmbeddingPipeline: IdentityCalibrationEmbeddingProducing {}
 extension CameraCaptureAdapter: IdentityCalibrationCameraAdapter {}
-
-#endif

@@ -15,7 +15,7 @@ struct OpenAIRealtimeAudioSessionTests {
             .activate(
                 OpenAIRealtimeAudioSessionIntent(
                     category: .playAndRecord,
-                    mode: .voiceChat,
+                    mode: .videoChat,
                     options: [.defaultToSpeaker, .allowBluetoothHFP]
                 )
             ),
@@ -51,7 +51,7 @@ struct OpenAIRealtimeAudioSessionTests {
             .activate(
                 OpenAIRealtimeAudioSessionIntent(
                     category: .playAndRecord,
-                    mode: .voiceChat,
+                    mode: .videoChat,
                     options: [.defaultToSpeaker, .allowBluetoothHFP]
                 )
             ),
@@ -76,7 +76,7 @@ struct OpenAIRealtimeAudioSessionTests {
             .activate(
                 OpenAIRealtimeAudioSessionIntent(
                     category: .playAndRecord,
-                    mode: .voiceChat,
+                    mode: .videoChat,
                     options: [.defaultToSpeaker, .allowBluetoothHFP]
                 )
             ),
@@ -124,7 +124,7 @@ struct OpenAIRealtimeAudioSessionTests {
             .activate(
                 OpenAIRealtimeAudioSessionIntent(
                     category: .playAndRecord,
-                    mode: .voiceChat,
+                    mode: .videoChat,
                     options: [.defaultToSpeaker, .allowBluetoothHFP]
                 )
             ),
@@ -154,7 +154,7 @@ struct OpenAIRealtimeAudioSessionTests {
             .activate(
                 OpenAIRealtimeAudioSessionIntent(
                     category: .playAndRecord,
-                    mode: .voiceChat,
+                    mode: .videoChat,
                     options: [.defaultToSpeaker, .allowBluetoothHFP]
                 )
             ),

@@ -9,9 +9,9 @@ struct AppIdentityModelResourcesTests {
     func resourceDescriptorsAreFixed() {
         #expect(AppIdentityModelResources.compiledModelExtension == "mlmodelc")
         #expect(AppIdentityModelResources.provenanceResourceName == "ModelProvenance")
-        #expect(AppIdentityModelResource.sFace.rawValue == "SFace")
+        #expect(AppIdentityModelResource.sFace.rawValue == "AdaFaceIR18")
         #expect(AppIdentityModelResource.yuNet.rawValue == "YuNet")
-        #expect(AppIdentityModelResource.sFace.noticeName == "SFace-Apache-2.0")
+        #expect(AppIdentityModelResource.sFace.noticeName == "AdaFace-MIT")
         #expect(AppIdentityModelResource.yuNet.noticeName == "YuNet-MIT")
     }
 
@@ -39,7 +39,7 @@ struct AppIdentityModelResourcesTests {
         let files = try makeResourceFiles(in: temporaryDirectory)
         var malformed = files
         malformed[.sFaceModel] = temporaryDirectory
-            .appendingPathComponent("SFace.mlpackage")
+            .appendingPathComponent("AdaFaceIR18.mlpackage")
         let resolver = StubResourceResolver(urls: malformed)
 
         do {
@@ -57,9 +57,9 @@ struct AppIdentityModelResourcesTests {
     func hostBundleContainsCompiledResources() throws {
         let resources = try AppIdentityModelResources.resolve(using: Bundle.main)
 
-        #expect(resources.sFaceModelURL.lastPathComponent == "SFace.mlmodelc")
+        #expect(resources.sFaceModelURL.lastPathComponent == "AdaFaceIR18.mlmodelc")
         #expect(resources.yuNetModelURL.lastPathComponent == "YuNet.mlmodelc")
-        #expect(resources.sFaceNoticeURL.lastPathComponent == "SFace-Apache-2.0.txt")
+        #expect(resources.sFaceNoticeURL.lastPathComponent == "AdaFace-MIT.txt")
         #expect(resources.yuNetNoticeURL.lastPathComponent == "YuNet-MIT.txt")
         #expect(resources.provenanceURL.lastPathComponent == "ModelProvenance.json")
         #expect(FileManager.default.fileExists(atPath: resources.sFaceModelURL.path))
@@ -80,25 +80,25 @@ struct AppIdentityModelResourcesTests {
         )
 
         #expect(manifest.schemaVersion == 1)
-        #expect(manifest.models["SFace"]?.package == "SFace.mlpackage")
+        #expect(manifest.models["AdaFaceIR18"]?.package == "AdaFaceIR18.mlpackage")
         #expect(manifest.models["YuNet"]?.package == "YuNet.mlpackage")
-        #expect(manifest.models["SFace"]?.source.bytes == 38_696_353)
+        #expect(manifest.models["AdaFaceIR18"]?.source.bytes == 96_105_345)
         #expect(manifest.models["YuNet"]?.source.bytes == 232_589)
         #expect(
-            manifest.models["SFace"]?.source.sha256
-                == "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"
+            manifest.models["AdaFaceIR18"]?.source.sha256
+                == "6b6a35772fb636cdd4fa86520c1a259d0c41472a76f70f802b351837a00d9870"
         )
         #expect(
             manifest.models["YuNet"]?.source.sha256
                 == "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
         )
         #expect(
-            manifest.models["SFace"]?.components["Manifest.json"]?.sha256
-                == "68aff1e0bfb9998c3e1c9a93a96787cad93d0182e99d2bc23c042ae43c5da60a"
+            manifest.models["AdaFaceIR18"]?.components["Manifest.json"]?.sha256
+                == "7d961ef394404d9a6d0ac4af91655d1646bb2781daf6b22404535925cdb68ea5"
         )
         #expect(
-            manifest.models["SFace"]?.components["Data/com.apple.CoreML/model.mlmodel"]?.sha256
-                == "e1efcb13f4da3b8704637ca4c95e86e1a51e3d33a0afe14a3a8ab29a639bbbe5"
+            manifest.models["AdaFaceIR18"]?.components["Data/com.apple.CoreML/model.mlmodel"]?.sha256
+                == "ad5de003f7bfe38669c183119cf400594782b147ff41d5e1d4a16bafd81098c5"
         )
     }
 
@@ -110,19 +110,19 @@ struct AppIdentityModelResourcesTests {
             .deletingLastPathComponent()
         let expected: [(String, String, Int)] = [
             (
-                "SFace.mlpackage/Manifest.json",
-                "68aff1e0bfb9998c3e1c9a93a96787cad93d0182e99d2bc23c042ae43c5da60a",
+                "AdaFaceIR18.mlpackage/Manifest.json",
+                "7d961ef394404d9a6d0ac4af91655d1646bb2781daf6b22404535925cdb68ea5",
                 617
             ),
             (
-                "SFace.mlpackage/Data/com.apple.CoreML/model.mlmodel",
-                "e1efcb13f4da3b8704637ca4c95e86e1a51e3d33a0afe14a3a8ab29a639bbbe5",
-                48_548
+                "AdaFaceIR18.mlpackage/Data/com.apple.CoreML/model.mlmodel",
+                "ad5de003f7bfe38669c183119cf400594782b147ff41d5e1d4a16bafd81098c5",
+                58_657
             ),
             (
-                "SFace.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
-                "97b7c06ffa35068a66418e3d8df60ef511d480775cc2eb6f80cf219e56c6267a",
-                19_296_256
+                "AdaFaceIR18.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
+                "259d625751dd73da5f9a3b5fab9a21531cd66c1a6d5b0f39a23d19332915d962",
+                48_052_992
             ),
             (
                 "YuNet.mlpackage/Manifest.json",
@@ -171,9 +171,9 @@ struct AppIdentityModelResourcesTests {
 
     private func makeResourceFiles(in directory: URL) throws -> [ResourceKey: URL] {
         let names: [ResourceKey: String] = [
-            .sFaceModel: "SFace.mlmodelc",
+            .sFaceModel: "AdaFaceIR18.mlmodelc",
             .yuNetModel: "YuNet.mlmodelc",
-            .sFaceNotice: "SFace-Apache-2.0.txt",
+            .sFaceNotice: "AdaFace-MIT.txt",
             .yuNetNotice: "YuNet-MIT.txt",
             .provenance: "ModelProvenance.json"
         ]
@@ -193,9 +193,9 @@ fileprivate struct StubResourceResolver: AppIdentityModelResourceURLResolving {
     func url(forResource name: String?, withExtension ext: String?) -> URL? {
         let key: AppIdentityModelResourcesTests.ResourceKey?
         switch "\(name ?? "").\(ext ?? "")" {
-        case "SFace.mlmodelc": key = .sFaceModel
+        case "AdaFaceIR18.mlmodelc": key = .sFaceModel
         case "YuNet.mlmodelc": key = .yuNetModel
-        case "SFace-Apache-2.0.txt": key = .sFaceNotice
+        case "AdaFace-MIT.txt": key = .sFaceNotice
         case "YuNet-MIT.txt": key = .yuNetNotice
         case "ModelProvenance.json": key = .provenance
         default: key = nil

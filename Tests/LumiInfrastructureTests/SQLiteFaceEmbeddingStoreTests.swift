@@ -288,6 +288,31 @@ struct SQLiteFaceEmbeddingStoreTests {
         ])
     }
 
+    @Test("updateSpokenLabel edits an enrolled member's spoken name and preserves embeddings")
+    func updateSpokenLabelEditsNameAndPreservesEmbeddings() async throws {
+        let databaseURL = try temporaryDatabaseURL()
+        defer { try? FileManager.default.removeItem(at: databaseURL) }
+        let store = try SQLiteFaceEmbeddingStore(databaseURL: databaseURL)
+        let memberID = try MemberID(rawValue: "member-edit")
+        let embedding = try makeEmbedding(axis: 0)
+
+        try await store.commitVisitorEnrollment(
+            memberID: memberID,
+            address: try VoiceMemberAddress(spokenLabel: "小美"),
+            consentedAt: Date(timeIntervalSince1970: 1),
+            completedAt: Date(timeIntervalSince1970: 2),
+            embeddings: [embedding, embedding, embedding]
+        )
+
+        try await store.updateSpokenLabel(
+            for: memberID,
+            address: try VoiceMemberAddress(spokenLabel: "大美")
+        )
+
+        #expect(try await store.address(for: memberID)?.spokenLabel == "大美")
+        #expect(try await store.sFaceSamples(for: memberID).count == 3)
+    }
+
     @Test("typed reads fail the whole query for a corrupt exact-version row")
     func corruptTypedRowFailsClosedWithoutPartialResult() async throws {
         let databaseURL = try temporaryDatabaseURL()
@@ -402,8 +427,108 @@ struct SQLiteFaceEmbeddingStoreTests {
         #expect(try await store.sFaceSamples(for: memberID).count == 3)
     }
 
+    @Test("merging enrollment samples preserves existing spoken label and caps samples at newest six")
+    func mergePreservesSpokenLabelAndCapsNewestSix() async throws {
+        let databaseURL = try temporaryDatabaseURL()
+        defer { try? FileManager.default.removeItem(at: databaseURL) }
+        let store = try SQLiteFaceEmbeddingStore(databaseURL: databaseURL)
+        let memberID = try MemberID(rawValue: "existing-member")
+        let bystanderID = try MemberID(rawValue: "bystander-member")
+        let originalAddress = try VoiceMemberAddress(spokenLabel: "美玲")
+        let batch1 = try [0, 1, 2].map(makeEmbedding)
+        let batch2 = try [3, 4, 5].map(makeEmbedding)
+        let batch3 = try [6, 7, 8].map(makeEmbedding)
+        let bystanderSamples = try [9, 10, 11].map(makeEmbedding)
+
+        try await store.commitVisitorEnrollment(
+            memberID: memberID,
+            address: originalAddress,
+            consentedAt: Date(timeIntervalSince1970: 100),
+            completedAt: Date(timeIntervalSince1970: 110),
+            embeddings: batch1
+        )
+        try await store.commitVisitorEnrollment(
+            memberID: bystanderID,
+            address: try VoiceMemberAddress(spokenLabel: "小芳"),
+            consentedAt: Date(timeIntervalSince1970: 120),
+            completedAt: Date(timeIntervalSince1970: 130),
+            embeddings: bystanderSamples
+        )
+
+        // First merge: 3 -> 6 samples, original spoken label strictly preserved
+        try await store.mergeVisitorEnrollmentSamples(
+            into: memberID,
+            fallbackAddress: try VoiceMemberAddress(spokenLabel: "聽錯的名字"),
+            consentedAt: Date(timeIntervalSince1970: 200),
+            completedAt: Date(timeIntervalSince1970: 210),
+            embeddings: batch2,
+            maxSamplesPerMember: 6
+        )
+
+        #expect(try await store.address(for: memberID) == originalAddress)
+        #expect(try await store.sFaceSamples(for: memberID).map(\.embedding) == batch1 + batch2)
+
+        // Second merge: 6 + 3 -> pruned to newest 6 (batch2 + batch3)
+        try await store.mergeVisitorEnrollmentSamples(
+            into: memberID,
+            fallbackAddress: try VoiceMemberAddress(spokenLabel: "另一個名字"),
+            consentedAt: Date(timeIntervalSince1970: 300),
+            completedAt: Date(timeIntervalSince1970: 310),
+            embeddings: batch3,
+            maxSamplesPerMember: 6
+        )
+
+        #expect(try await store.address(for: memberID) == originalAddress)
+        #expect(try await store.sFaceSamples(for: memberID).map(\.embedding) == batch2 + batch3)
+        #expect(try await store.sFaceSamples(for: bystanderID).map(\.embedding) == bystanderSamples)
+    }
+
+    @Test("exports and idempotently merges identity backup snapshots across devices")
+    func exportsAndMergesIdentityBackupSnapshots() async throws {
+        let sourceURL = try temporaryDatabaseURL()
+        let restoredURL = try temporaryDatabaseURL()
+        defer {
+            try? FileManager.default.removeItem(at: sourceURL)
+            try? FileManager.default.removeItem(at: restoredURL)
+        }
+        let sourceStore = try SQLiteFaceEmbeddingStore(databaseURL: sourceURL)
+        let restoredStore = try SQLiteFaceEmbeddingStore(databaseURL: restoredURL)
+        let memberID = try MemberID(rawValue: "member-iphone-15")
+        let address = try VoiceMemberAddress(spokenLabel: "美玲")
+        let embeddings = try [0, 1, 2].map(makeEmbedding)
+
+        try await sourceStore.commitVisitorEnrollment(
+            memberID: memberID,
+            address: address,
+            consentedAt: Date(timeIntervalSince1970: 100),
+            completedAt: Date(timeIntervalSince1970: 200),
+            embeddings: embeddings
+        )
+
+        let snapshot = try #require(await sourceStore.exportIdentityBackup(for: memberID))
+        #expect(snapshot.memberID == memberID.rawValue)
+        #expect(snapshot.spokenLabel == "美玲")
+        #expect(snapshot.samples.count == 3)
+
+        // Restore into empty device (e.g. new iPhone 19)
+        let firstMergeChanged = try await restoredStore.mergeIdentityBackup(snapshot)
+        #expect(firstMergeChanged == true)
+        #expect(try await restoredStore.address(for: memberID) == address)
+        #expect(try await restoredStore.sFaceSamples(for: memberID).map(\.embedding) == embeddings)
+
+        // Idempotent re-merge of exact same snapshot inserts zero duplicates
+        let secondMergeChanged = try await restoredStore.mergeIdentityBackup(snapshot)
+        #expect(secondMergeChanged == false)
+        #expect(try await restoredStore.sFaceSamples(for: memberID).count == 3)
+
+        // Remote deletion removes both embeddings and profile
+        try await restoredStore.deleteMemberIdentity(for: memberID)
+        #expect(try await restoredStore.address(for: memberID) == nil)
+        #expect(try await restoredStore.sFaceSamples(for: memberID).isEmpty)
+    }
+
     private func makeEmbedding(axis: Int) throws -> FaceEmbedding {
-        var components = Array(repeating: Float.zero, count: 128)
+        var components = Array(repeating: Float.zero, count: SFaceEmbeddingRecordCodec.componentCount)
         components[axis] = 1
         return try FaceEmbedding(
             modelVersion: SFaceEmbeddingRecordCodec.modelVersion,

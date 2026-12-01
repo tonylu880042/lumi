@@ -275,6 +275,90 @@ struct MemberMemoryManagementModelTests {
         #expect(await store.setConsentCalls.isEmpty)
     }
 
+    @Test("renaming a member validates label, invalidates session, and updates the row")
+    func renamingMemberUpdatesRow() async throws {
+        let memberID = try MemberID(rawValue: "member-a")
+        let trace = OperationTrace()
+        let store = RecordingMemberMemoryStore(
+            profiles: [
+                MemberMemoryManagementProfile(
+                    memberID: memberID,
+                    spokenLabel: "小美",
+                    consent: .disabled
+                )
+            ],
+            trace: trace
+        )
+        let model = MemberMemoryManagementModel(
+            store: store,
+            directory: store,
+            consentUseCase: SetMemberMemoryConsentUseCase(store: store),
+            clearUseCase: ClearMemberMemoryUseCase(store: store),
+            renameUseCase: RenameEnrolledMemberUseCase(identityManagement: store),
+            deleteUseCase: DeleteEnrolledMemberUseCase(identityManagement: store, memoryStore: store),
+            onBeforeMemoryMutation: {
+                await trace.append("invalidate")
+                return true
+            },
+            onAfterMemoryMutation: {
+                await trace.append("after")
+            }
+        )
+        await model.load()
+
+        let invalidResult = await model.renameMember(for: memberID.rawValue, to: "   ")
+        #expect(invalidResult == false)
+        #expect(model.statusMessage == MemberMemoryManagementModel.invalidSpokenLabelMessage)
+        #expect(await store.renamedCalls.isEmpty)
+
+        let validResult = await model.renameMember(for: memberID.rawValue, to: "美美")
+        #expect(validResult == true)
+        #expect(await trace.values == ["invalidate", "rename", "after"])
+        #expect(model.rows.first?.spokenLabel == "美美")
+        #expect(model.statusMessage == MemberMemoryManagementModel.renamedMessage)
+    }
+
+    @Test("deleting an enrolled member invalidates session, removes the row, and notifies gallery change")
+    func deletingEnrolledMemberRemovesRowAndNotifiesGallery() async throws {
+        let memberID = try MemberID(rawValue: "member-a")
+        let trace = OperationTrace()
+        let store = RecordingMemberMemoryStore(
+            profiles: [
+                MemberMemoryManagementProfile(
+                    memberID: memberID,
+                    spokenLabel: "小美",
+                    consent: .enabled(consentedAt: Date(timeIntervalSince1970: 1))
+                )
+            ],
+            trace: trace
+        )
+        let model = MemberMemoryManagementModel(
+            store: store,
+            directory: store,
+            consentUseCase: SetMemberMemoryConsentUseCase(store: store),
+            clearUseCase: ClearMemberMemoryUseCase(store: store),
+            renameUseCase: RenameEnrolledMemberUseCase(identityManagement: store),
+            deleteUseCase: DeleteEnrolledMemberUseCase(identityManagement: store, memoryStore: store),
+            onBeforeMemoryMutation: {
+                await trace.append("invalidate")
+                return true
+            },
+            onAfterMemoryMutation: {
+                await trace.append("after")
+            },
+            onIdentityGalleryChanged: {
+                await trace.append("gallery-changed")
+            }
+        )
+        await model.load()
+
+        await model.deleteEnrolledMember(for: memberID.rawValue)
+
+        #expect(await trace.values == ["invalidate", "deleteIdentity", "deleteMemory", "gallery-changed", "after"])
+        #expect(model.rows.isEmpty)
+        #expect(model.statusMessage == MemberMemoryManagementModel.deletedMemberMessage)
+    }
+
     private func makeModel(
         store: RecordingMemberMemoryStore,
         onBeforeMemoryMutation: @escaping @MainActor () async -> Bool = { true },
@@ -307,7 +391,8 @@ private struct TestMemoryError: Error, CustomStringConvertible, Sendable {
 
 private actor RecordingMemberMemoryStore:
     MemberInteractionMemoryStore,
-    MemberMemoryProfileDirectory
+    MemberMemoryProfileDirectory,
+    LocalMemberIdentityManagementPort
 {
     private var profiles: [MemberMemoryManagementProfile]
     private var failure: TestMemoryError?
@@ -320,6 +405,9 @@ private actor RecordingMemberMemoryStore:
 
     private(set) var setConsentCalls: [(MemberID, MemberMemoryConsentStatus)] = []
     private(set) var clearMemberIDs: [MemberID] = []
+    private(set) var renamedCalls: [(MemberID, String)] = []
+    private(set) var deletedIdentityMemberIDs: [MemberID] = []
+    private(set) var deletedMemoryMemberIDs: [MemberID] = []
 
     init(
         profiles: [MemberMemoryManagementProfile],
@@ -374,6 +462,34 @@ private actor RecordingMemberMemoryStore:
         if let failure { throw failure }
         await trace?.append("clearMemory")
         clearMemberIDs.append(memberID)
+    }
+
+    func deleteMemory(for memberID: MemberID) async throws {
+        if let failure { throw failure }
+        await trace?.append("deleteMemory")
+        deletedMemoryMemberIDs.append(memberID)
+    }
+
+    func updateSpokenLabel(
+        for memberID: MemberID,
+        address: VoiceMemberAddress
+    ) async throws {
+        if let failure { throw failure }
+        await trace?.append("rename")
+        renamedCalls.append((memberID, address.spokenLabel))
+        guard let index = profiles.firstIndex(where: { $0.memberID == memberID }) else { return }
+        profiles[index] = MemberMemoryManagementProfile(
+            memberID: memberID,
+            spokenLabel: address.spokenLabel,
+            consent: profiles[index].consent
+        )
+    }
+
+    func deleteEnrolledMember(for memberID: MemberID) async throws {
+        if let failure { throw failure }
+        await trace?.append("deleteIdentity")
+        deletedIdentityMemberIDs.append(memberID)
+        profiles.removeAll { $0.memberID == memberID }
     }
 
     func managementProfiles() async throws -> [MemberMemoryManagementProfile] {

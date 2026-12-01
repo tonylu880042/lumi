@@ -30,4 +30,23 @@ struct MemberDeparturePromptTests {
             #expect(prompt.contains("不要求會員回應"))
         }
     }
+
+    @Test("mid-visit buffer opening uses neutral inclusive tone without assuming departure")
+    func selectsMidVisitBufferOpening() throws {
+        let context = VoiceMemberMemoryContext(
+            highlight: .seenToday,
+            departureFirstMeetingAt: Date(timeIntervalSince1970: 1_790_902_800),
+            midVisitBufferWeeklyMeetingDayCount: 4
+        )
+        let prompt = OpenAIConversationPrompts.returningMember(
+            address: try VoiceMemberAddress(spokenLabel: "小美"),
+            memoryContext: context,
+            includesWeeklySummaryTool: false
+        )
+        #expect(prompt.contains("這週已經來 4 次"))
+        #expect(prompt.contains("中性緩衝鼓勵"))
+        #expect(prompt.contains("無論剛要開始還是要回家"))
+        #expect(!prompt.contains("這次開場改為離店鼓勵"))
+        #expect(prompt.contains("不要求會員回應"))
+    }
 }

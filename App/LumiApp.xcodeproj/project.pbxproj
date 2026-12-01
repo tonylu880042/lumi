@@ -13,10 +13,12 @@
 		E47B6A2FD8C84F1A9C02E503 /* LumiInfrastructure in Frameworks */ = {isa = PBXBuildFile; productRef = 6A3F8C1D4E5B4790B2C7D604 /* LumiInfrastructure */; };
 		A4569A74F03F70DCCBE42FB8 /* LumiUI in Frameworks */ = {isa = PBXBuildFile; productRef = 1B2A9C8B8430A4A68E2E31A2 /* LumiUI */; };
 		F6E6D7C8B9A04152A3B4C5D6 /* XCTest.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F6E6D7C7B9A04152A3B4C5D6 /* XCTest.framework */; };
-		B1243B63F2A54A00A50FB286 /* SFace.mlpackage in Resources */ = {isa = PBXBuildFile; fileRef = 086F984E67C14EC391532445 /* SFace.mlpackage */; };
+		B1243B63F2A54A00A50FB286 /* AdaFaceIR18.mlpackage in Resources */ = {isa = PBXBuildFile; fileRef = 086F984E67C14EC391532445 /* AdaFaceIR18.mlpackage */; };
 		AC21E9DC2420452699CA90A3 /* YuNet.mlpackage in Resources */ = {isa = PBXBuildFile; fileRef = 95FFF6AA40FE46A5B75E7132 /* YuNet.mlpackage */; };
-		1A22EA0BFB7D48A49EAC0366 /* SFace-Apache-2.0.txt in Resources */ = {isa = PBXBuildFile; fileRef = 786C8AFB946C4BB29D870171 /* SFace-Apache-2.0.txt */; };
+		1A22EA0BFB7D48A49EAC0366 /* AdaFace-MIT.txt in Resources */ = {isa = PBXBuildFile; fileRef = 786C8AFB946C4BB29D870171 /* AdaFace-MIT.txt */; };
 		27CF6F96E315422FB360853D /* YuNet-MIT.txt in Resources */ = {isa = PBXBuildFile; fileRef = E31519F015374DE680A9EC49 /* YuNet-MIT.txt */; };
+		4A9C1D2E5F6B708192A3B4C5 /* FaceMask.mlpackage in Resources */ = {isa = PBXBuildFile; fileRef = 5B0D2E3F607C8192A3B4C5D6 /* FaceMask.mlpackage */; };
+		6C1E3F40718D92A3B4C5D6E7 /* FaceMask-MIT.txt in Resources */ = {isa = PBXBuildFile; fileRef = 7D2F4051829EA3B4C5D6E7F8 /* FaceMask-MIT.txt */; };
 		A3796F30E108414FAFF825E5 /* ModelProvenance.json in Resources */ = {isa = PBXBuildFile; fileRef = C0F7A4B8D2E94B54A5A6C1F8 /* ModelProvenance.json */; };
 		A7B8C9D0E1F2031425364758 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B8C9D0E1F203142536475869 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
@@ -25,10 +27,12 @@
 		2FCFB5F3A8CE804B4FA0CE6E /* LumiApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = LumiApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F6E6D7C6B9A04152A3B4C5D6 /* LumiAppTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = LumiAppTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		F6E6D7C7B9A04152A3B4C5D6 /* XCTest.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = XCTest.framework; path = System/Library/Frameworks/XCTest.framework; sourceTree = SDKROOT; };
-		086F984E67C14EC391532445 /* SFace.mlpackage */ = {isa = PBXFileReference; lastKnownFileType = wrapper.mlpackage; name = SFace.mlpackage; path = SFace.mlpackage; sourceTree = "<group>"; };
+		086F984E67C14EC391532445 /* AdaFaceIR18.mlpackage */ = {isa = PBXFileReference; lastKnownFileType = wrapper.mlpackage; name = AdaFaceIR18.mlpackage; path = AdaFaceIR18.mlpackage; sourceTree = "<group>"; };
 		95FFF6AA40FE46A5B75E7132 /* YuNet.mlpackage */ = {isa = PBXFileReference; lastKnownFileType = wrapper.mlpackage; name = YuNet.mlpackage; path = YuNet.mlpackage; sourceTree = "<group>"; };
-		786C8AFB946C4BB29D870171 /* SFace-Apache-2.0.txt */ = {isa = PBXFileReference; lastKnownFileType = text; name = SFace-Apache-2.0.txt; path = SFace-Apache-2.0.txt; sourceTree = "<group>"; };
+		786C8AFB946C4BB29D870171 /* AdaFace-MIT.txt */ = {isa = PBXFileReference; lastKnownFileType = text; name = AdaFace-MIT.txt; path = AdaFace-MIT.txt; sourceTree = "<group>"; };
 		E31519F015374DE680A9EC49 /* YuNet-MIT.txt */ = {isa = PBXFileReference; lastKnownFileType = text; name = YuNet-MIT.txt; path = YuNet-MIT.txt; sourceTree = "<group>"; };
+		5B0D2E3F607C8192A3B4C5D6 /* FaceMask.mlpackage */ = {isa = PBXFileReference; lastKnownFileType = wrapper.mlpackage; name = FaceMask.mlpackage; path = FaceMask.mlpackage; sourceTree = "<group>"; };
+		7D2F4051829EA3B4C5D6E7F8 /* FaceMask-MIT.txt */ = {isa = PBXFileReference; lastKnownFileType = text; name = FaceMask-MIT.txt; path = FaceMask-MIT.txt; sourceTree = "<group>"; };
 		C0F7A4B8D2E94B54A5A6C1F8 /* ModelProvenance.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; name = ModelProvenance.json; path = ModelProvenance.json; sourceTree = "<group>"; };
 		B8C9D0E1F203142536475869 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = Assets.xcassets; path = Assets.xcassets; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -92,10 +96,12 @@
 		B3E4F5678901234567890123 /* Models */ = {
 			isa = PBXGroup;
 			children = (
-				086F984E67C14EC391532445 /* SFace.mlpackage */,
+				086F984E67C14EC391532445 /* AdaFaceIR18.mlpackage */,
 				95FFF6AA40FE46A5B75E7132 /* YuNet.mlpackage */,
-				786C8AFB946C4BB29D870171 /* SFace-Apache-2.0.txt */,
+				786C8AFB946C4BB29D870171 /* AdaFace-MIT.txt */,
 				E31519F015374DE680A9EC49 /* YuNet-MIT.txt */,
+				5B0D2E3F607C8192A3B4C5D6 /* FaceMask.mlpackage */,
+				7D2F4051829EA3B4C5D6E7F8 /* FaceMask-MIT.txt */,
 				C0F7A4B8D2E94B54A5A6C1F8 /* ModelProvenance.json */,
 			);
 			path = Models;
@@ -208,10 +214,12 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				B1243B63F2A54A00A50FB286 /* SFace.mlpackage in Resources */,
+				B1243B63F2A54A00A50FB286 /* AdaFaceIR18.mlpackage in Resources */,
 				AC21E9DC2420452699CA90A3 /* YuNet.mlpackage in Resources */,
-				1A22EA0BFB7D48A49EAC0366 /* SFace-Apache-2.0.txt in Resources */,
+				1A22EA0BFB7D48A49EAC0366 /* AdaFace-MIT.txt in Resources */,
 				27CF6F96E315422FB360853D /* YuNet-MIT.txt in Resources */,
+				4A9C1D2E5F6B708192A3B4C5 /* FaceMask.mlpackage in Resources */,
+				6C1E3F40718D92A3B4C5D6E7 /* FaceMask-MIT.txt in Resources */,
 				A3796F30E108414FAFF825E5 /* ModelProvenance.json in Resources */,
 				A7B8C9D0E1F2031425364758 /* Assets.xcassets in Resources */,
 			);
@@ -486,10 +494,11 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS = NO;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 5;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Lumi 需要使用相機，才能進行現場人臉校準與辨識測試。";
+				INFOPLIST_KEY_NSCalendarsFullAccessUsageDescription = "Lumi 需要讀取指定門市行事曆，才能自動切換體驗日、量身週、靜音模式與定時語音廣播。";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Lumi 需要使用麥克風，才能與您進行即時語音互動。";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -513,9 +522,10 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS = NO;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 5;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSCalendarsFullAccessUsageDescription = "Lumi 需要讀取指定門市行事曆，才能自動切換體驗日、量身週、靜音模式與定時語音廣播。";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Lumi 需要使用麥克風，才能與您進行即時語音互動。";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -538,13 +548,15 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS = NO;
+				CODE_SIGN_ENTITLEMENTS = "LumiApp/LumiApp-Live.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 5;
 				DEVELOPMENT_TEAM = 85867ARTR8;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = LumiApp/Info-Live.plist;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Lumi 需要使用相機，才能進行現場人臉校準與辨識測試。";
+				INFOPLIST_KEY_NSCalendarsFullAccessUsageDescription = "Lumi 需要讀取指定門市行事曆，才能自動切換體驗日、量身週、靜音模式與定時語音廣播。";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Lumi 需要使用麥克風，才能與您進行即時語音互動。";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -570,11 +582,16 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS = NO;
+				CODE_SIGN_ENTITLEMENTS = "LumiApp/LumiApp-Live.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 5;
+				DEVELOPMENT_TEAM = 85867ARTR8;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = LumiApp/Info-Live.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Lumi;
+				INFOPLIST_KEY_NSCameraUsageDescription = "Lumi 需要使用相機，才能自動偵測訪客並進行現場人臉辨識。";
+				INFOPLIST_KEY_NSCalendarsFullAccessUsageDescription = "Lumi 需要讀取指定門市行事曆，才能自動切換體驗日、量身週、靜音模式與定時語音廣播。";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Lumi 需要使用麥克風，才能與您進行即時語音互動。";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -584,8 +601,8 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.0;
-				LUMI_BROKER_ENDPOINT = "";
-				LUMI_BROKER_ENVIRONMENT = production;
+				LUMI_BROKER_ENDPOINT = "https://curves-lumi-realtime-preview.vercel.app/api/realtime/client-secret";
+				LUMI_BROKER_ENVIRONMENT = preview;
 				PRODUCT_BUNDLE_IDENTIFIER = com.curves.lumi.live;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) LUMI_LIVE";

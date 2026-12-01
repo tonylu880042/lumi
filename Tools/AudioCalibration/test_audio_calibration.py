@@ -26,7 +26,7 @@ class RecordedVoiceCalibrationTests(unittest.TestCase):
         report = audio_calibration.audit(ASSETS)
 
         self.assertTrue(report["passes"], report)
-        self.assertEqual(len(report["clips"]), 8)
+        self.assertEqual(len(report["clips"]), 23)
 
     def test_bundled_assets_preserve_original_wav_contract(self) -> None:
         manifest = audio_calibration.verify_manifest(ORIGINALS, MANIFEST)
@@ -47,7 +47,7 @@ class RecordedVoiceCalibrationTests(unittest.TestCase):
         payload = json.loads(MANIFEST.read_text(encoding="utf-8"))
 
         self.assertEqual(payload["version"], 1)
-        self.assertEqual(len(payload["files"]), 8)
+        self.assertEqual(len(payload["files"]), 23)
         self.assertTrue(all(len(entry["sha256"]) == 64 for entry in payload["files"]))
 
 

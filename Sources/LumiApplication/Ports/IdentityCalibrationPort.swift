@@ -1,5 +1,3 @@
-#if DEBUG
-
 import Foundation
 import LumiDomain
 
@@ -208,5 +206,3 @@ public extension IdentityCalibrationPort {
         throw IdentityCalibrationError.failed
     }
 }
-
-#endif

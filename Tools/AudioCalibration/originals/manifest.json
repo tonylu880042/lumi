@@ -1,67 +1,187 @@
 {
   "version": 1,
-  "description": "Immutable Marin WAV sources preserved before offline loudness calibration.",
+  "description": "Immutable Gemini (gemini-3.8-flash-tts, voice=Leda) WAV sources preserved before offline loudness calibration.",
   "files": [
     {
       "file": "01-welcome.wav",
-      "sha256": "93af8df960eacaa96d0762badaeaf0989d1c8d2399b8676664b2d91fe5d7b098",
-      "frames": 108000,
+      "sha256": "4828fe666924554fdccac6e593ac9715498cd5602eca13deb3a5605579fefd92",
+      "frames": 81091,
       "sample_rate": 24000,
       "channels": 1,
       "bytes_per_sample": 2
     },
     {
       "file": "02-welcome.wav",
-      "sha256": "881c5d0ccbde788051666a73e6c9a26d8b17a0d485702fcfcfd0328f62c7540f",
-      "frames": 90000,
+      "sha256": "ab81d152e556da9f218568bfe2212078721b0aa4f4b2de820767c1d62ddc29d0",
+      "frames": 83282,
       "sample_rate": 24000,
       "channels": 1,
       "bytes_per_sample": 2
     },
     {
       "file": "03-welcome.wav",
-      "sha256": "cdd65e3b64f7b49f312cd0ba7d3e6c9623f79f5f53215b4bbefbf2c966a60705",
-      "frames": 68400,
+      "sha256": "81d44168e6a871cf1a499fc73405d67575fe3f3b69394da36d1fde9355d80072",
+      "frames": 77057,
       "sample_rate": 24000,
       "channels": 1,
       "bytes_per_sample": 2
     },
     {
       "file": "04-returning.wav",
-      "sha256": "b96ff1985e2eefaa0d61da759854df51bc8315a5fef2f1cde7c8782568766dee",
-      "frames": 61200,
+      "sha256": "e78cacef841e0fbcefbab460a9e4322e7ac44e66a13a56af433e15b40f9c0c25",
+      "frames": 63224,
       "sample_rate": 24000,
       "channels": 1,
       "bytes_per_sample": 2
     },
     {
       "file": "05-returning.wav",
-      "sha256": "dad34630cc4984c26acf5eab98cccb370cdddd708842e25e252364cfd3c80f23",
-      "frames": 73200,
+      "sha256": "c997c57ce9f03cfd54d84fcf904122c59a5dd0e298ef6b65404bd2daccf267be",
+      "frames": 72213,
       "sample_rate": 24000,
       "channels": 1,
       "bytes_per_sample": 2
     },
     {
       "file": "06-returning.wav",
-      "sha256": "b0db57dfd5820308ab0c9b90c4050a649bf9694473993940a790d69ad03def5c",
-      "frames": 80400,
+      "sha256": "28d036ec0899a202a226ec4e30b31503e2e07c978e97a5acfe2fff01b759be30",
+      "frames": 82773,
       "sample_rate": 24000,
       "channels": 1,
       "bytes_per_sample": 2
     },
     {
       "file": "07-goodbye.wav",
-      "sha256": "e1724cb8c0725c6f4eca68b08746ca8e6accba7e2d39634aaade545b4c229f1e",
-      "frames": 85200,
+      "sha256": "878cd3210738e2531f6f6abb4bdd171a028e2c65bf3ec984f6249ea37bcfefd0",
+      "frames": 67044,
       "sample_rate": 24000,
       "channels": 1,
       "bytes_per_sample": 2
     },
     {
       "file": "08-goodbye.wav",
-      "sha256": "a2fd9d40bfd06925013003a8c2ac41d302bae578e43775e97b2ab5dde5398cae",
-      "frames": 66000,
+      "sha256": "543efbde296c543ba9fc0b97b128a8ae262e487f6ea93b4a7b488a6c3bb0059a",
+      "frames": 60722,
+      "sample_rate": 24000,
+      "channels": 1,
+      "bytes_per_sample": 2
+    },
+    {
+      "file": "visitor-enroll-invite.wav",
+      "sha256": "c03c37f8ae7a86e41080a663ce6eb59673376d2ff4d679e1426bdb6e82c4510d",
+      "frames": 247827,
+      "sample_rate": 24000,
+      "channels": 1,
+      "bytes_per_sample": 2
+    },
+    {
+      "file": "weekly-arrival-1.wav",
+      "sha256": "4bb39d79fbcb419e215311de51b98dbc9da64ea238c8f33ee111db3d44e9afc5",
+      "frames": 108907,
+      "sample_rate": 24000,
+      "channels": 1,
+      "bytes_per_sample": 2
+    },
+    {
+      "file": "weekly-arrival-2.wav",
+      "sha256": "3b4fd89ba93d01d8217ea7a248d0338d897368ca59bd38296e1baff111c2d1bc",
+      "frames": 114713,
+      "sample_rate": 24000,
+      "channels": 1,
+      "bytes_per_sample": 2
+    },
+    {
+      "file": "weekly-arrival-3.wav",
+      "sha256": "10fa23a9891d60745215d3d4a54def8a4a96381cf78ac8e831c306db1849cf72",
+      "frames": 147842,
+      "sample_rate": 24000,
+      "channels": 1,
+      "bytes_per_sample": 2
+    },
+    {
+      "file": "weekly-arrival-4.wav",
+      "sha256": "9a9991c40f0fb34749e03ba0e2b39e0f0c8a5b61c1ae1591a82f694adae26ba6",
+      "frames": 155652,
+      "sample_rate": 24000,
+      "channels": 1,
+      "bytes_per_sample": 2
+    },
+    {
+      "file": "weekly-arrival-5.wav",
+      "sha256": "03e04f9c4ec47d3db34db675636dde1cc7de9e009baf28614c0f5a419dcfecbe",
+      "frames": 136381,
+      "sample_rate": 24000,
+      "channels": 1,
+      "bytes_per_sample": 2
+    },
+    {
+      "file": "weekly-arrival-6.wav",
+      "sha256": "6e22008d231c012f9220ede477af8d20e3b250f703228c0fc0a43510eb2087a2",
+      "frames": 158815,
+      "sample_rate": 24000,
+      "channels": 1,
+      "bytes_per_sample": 2
+    },
+    {
+      "file": "weekly-arrival-7.wav",
+      "sha256": "1e9c6f50765e3b3bc31748f9e233be6467b7835270931e62705bdfc488de03bf",
+      "frames": 141471,
+      "sample_rate": 24000,
+      "channels": 1,
+      "bytes_per_sample": 2
+    },
+    {
+      "file": "weekly-departure-1.wav",
+      "sha256": "afd86f38d497e98a4760d83fa7b5548183ca9712363ab6b1dbc65327892f524a",
+      "frames": 117129,
+      "sample_rate": 24000,
+      "channels": 1,
+      "bytes_per_sample": 2
+    },
+    {
+      "file": "weekly-departure-2.wav",
+      "sha256": "e3d42c0e434bfd9b22e04d7d346a6a623ed74fa6fd273005a765bf4ac5bcbc5e",
+      "frames": 132291,
+      "sample_rate": 24000,
+      "channels": 1,
+      "bytes_per_sample": 2
+    },
+    {
+      "file": "weekly-departure-3.wav",
+      "sha256": "2b65e8bc224fc5ff62a4cf23651efd679c9c68ee75920cd641a85a578fca7996",
+      "frames": 183201,
+      "sample_rate": 24000,
+      "channels": 1,
+      "bytes_per_sample": 2
+    },
+    {
+      "file": "weekly-departure-4.wav",
+      "sha256": "75ed3793fd41e01d2f7865220926be0b5354c515c1af1e28806a50e628f1dd03",
+      "frames": 168482,
+      "sample_rate": 24000,
+      "channels": 1,
+      "bytes_per_sample": 2
+    },
+    {
+      "file": "weekly-departure-5.wav",
+      "sha256": "963534ff62e54b31cb288c5a288db3208f2962a496ce649d5ec22963859228f5",
+      "frames": 152860,
+      "sample_rate": 24000,
+      "channels": 1,
+      "bytes_per_sample": 2
+    },
+    {
+      "file": "weekly-departure-6.wav",
+      "sha256": "ded54d751a249775e40266279a850ed90974961311935c72813b7db51d818d68",
+      "frames": 162405,
+      "sample_rate": 24000,
+      "channels": 1,
+      "bytes_per_sample": 2
+    },
+    {
+      "file": "weekly-departure-7.wav",
+      "sha256": "458d2973c08f47deac8d51f9f58b30c8ae8823422d07c42ae0cb1488a5a744f3",
+      "frames": 139728,
       "sample_rate": 24000,
       "channels": 1,
       "bytes_per_sample": 2

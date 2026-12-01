@@ -83,19 +83,69 @@ struct BruteForceCosineFaceMatcherTests {
         let truth = try MemberID(rawValue: "truth")
         let first = try MemberID(rawValue: "first")
         let second = try MemberID(rawValue: "second")
-        let evidence = try BruteForceCosineFaceMatcher().evidence(
+        let samples = [
+            try sample(truth, [0.2, 0.98]),
+            try sample(truth, [0.3, 0.954]),
+            try sample(first, [1, 0]),
+            try sample(second, [0.8, 0.6]),
+        ]
+        let maxEvidence = try BruteForceCosineFaceMatcher(scoringStrategy: .maxSample).evidence(
             for: query,
-            against: [
-                try sample(truth, [0.2, 0.98]),
-                try sample(truth, [0.3, 0.954]),
-                try sample(first, [1, 0]),
-                try sample(second, [0.8, 0.6]),
-            ],
+            against: samples,
             trackingMemberID: truth
         )
-        #expect(evidence.bestCandidate?.memberID == first)
-        #expect(evidence.secondCandidate?.memberID == second)
-        #expect(abs((evidence.trackedSimilarity ?? 0) - 0.3) < 0.001)
+        #expect(maxEvidence.bestCandidate?.memberID == first)
+        #expect(maxEvidence.secondCandidate?.memberID == second)
+        #expect(abs((maxEvidence.trackedSimilarity ?? 0) - 0.3) < 0.001)
+
+        let hybridEvidence = try BruteForceCosineFaceMatcher().evidence(
+            for: query,
+            against: samples,
+            trackingMemberID: truth
+        )
+        #expect(hybridEvidence.bestCandidate?.memberID == first)
+        #expect(hybridEvidence.secondCandidate?.memberID == second)
+        #expect(abs((hybridEvidence.trackedSimilarity ?? 0) - 0.270) < 0.002)
+    }
+
+    @Test("hybrid centroid scoring damps a single dirty outlier sample so consistent members win")
+    func hybridCentroidDampsSingleDirtyOutlier() throws {
+        let query = try FaceEmbedding(modelVersion: "sface-4.10.0", components: [1, 0])
+        let consistentMember = try MemberID(rawValue: "consistent")
+        let noisyMember = try MemberID(rawValue: "noisy")
+        let samples = [
+            // Consistent member: all 3 samples tightly around query (~0.85)
+            try sample(consistentMember, [0.85, 0.526_78]),
+            try sample(consistentMember, [0.86, 0.510_29]),
+            try sample(consistentMember, [0.84, 0.542_59]),
+            // Noisy member: 2 unrelated samples + 1 lucky/dirty outlier sample (0.90)
+            try sample(noisyMember, [0.1, 0.994_99]),
+            try sample(noisyMember, [0.15, 0.988_69]),
+            try sample(noisyMember, [0.90, 0.435_89]),
+        ]
+
+        let maxEvidence = try BruteForceCosineFaceMatcher(scoringStrategy: .maxSample)
+            .evidence(for: query, against: samples)
+        #expect(maxEvidence.bestCandidate?.memberID == noisyMember)
+
+        let hybridEvidence = try BruteForceCosineFaceMatcher()
+            .evidence(for: query, against: samples)
+        #expect(hybridEvidence.bestCandidate?.memberID == consistentMember)
+        #expect(hybridEvidence.secondCandidate?.memberID == noisyMember)
+        #expect((hybridEvidence.margin ?? 0) > 0.15)
+    }
+
+    @Test("normalizedCentroid computes unit-length mean embedding for compatible samples")
+    func normalizedCentroidComputesUnitMean() throws {
+        let first = try FaceEmbedding(modelVersion: "sface-4.10.0", components: [1, 0])
+        let second = try FaceEmbedding(modelVersion: "sface-4.10.0", components: [0, 1])
+
+        let centroid = FaceEmbedding.normalizedCentroid(of: [first, second])
+
+        #expect(centroid != nil)
+        #expect(abs((centroid?.cosineSimilarity(with: first) ?? 0) - 0.707_106_78) < 0.000_1)
+        #expect(abs((centroid?.cosineSimilarity(with: second) ?? 0) - 0.707_106_78) < 0.000_1)
+        #expect(FaceEmbedding.normalizedCentroid(of: []) == nil)
     }
 
     @Test("ignores samples from another model version")

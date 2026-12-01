@@ -73,6 +73,17 @@ public enum MemberMemoryHighlight: Equatable, Sendable {
     case longAbsent
 }
 
+/// Time-windowed greeting stage derived from today's earliest observed encounter.
+public enum MemberVisitGreetingStage: Equatable, Sendable {
+    /// First visit today or within 20 minutes of earliest observation.
+    case arrival
+    /// 20–35 minutes after earliest observation: neutral inclusive tone that
+    /// fits both late-starting workouts and early departures.
+    case midVisitBuffer
+    /// 35+ minutes after earliest observation: explicit departure encouragement.
+    case departure
+}
+
 /// Facts derived from still-retained meeting events before the current event
 /// is written.
 public struct MemberMemorySnapshot: Equatable, Sendable {
@@ -82,13 +93,18 @@ public struct MemberMemorySnapshot: Equatable, Sendable {
     /// Distinct observed dates in the current Monday–Sunday store week.
     /// This counts retained Lumi observations, not verified workouts.
     public let weeklyMeetingDayCount: Int
-    /// First arrival's observed week ordinal, including this encounter.
-    /// This does not persist the unfinished greeting into historical counts.
+    /// Observed week count for every encounter, including today's date once.
     public let arrivalWeeklyMeetingDayCount: Int?
     /// Earliest retained observed greeting on the current store date.
     public let firstMeetingTodayAt: Date?
-    /// A later recognized encounter may use departure encouragement.
+    /// Three-stage same-day greeting window (`<20m` arrival, `20..<35m` buffer, `>=35m` departure).
+    public let visitGreetingStage: MemberVisitGreetingStage
+    /// A later recognized encounter may use departure encouragement (`>= 35m`).
     public let isDepartureEncouragementEligible: Bool
+    /// A later recognized encounter falls in the `20..<35m` neutral buffer window.
+    public var isMidVisitBufferEligible: Bool {
+        visitGreetingStage == .midVisitBuffer
+    }
     public let isLongAbsent: Bool
     public let primaryHighlight: MemberMemoryHighlight?
     public let currentExerciseDisclosure: MemberExerciseDisclosure?
@@ -105,6 +121,7 @@ public struct MemberMemorySnapshot: Equatable, Sendable {
         weeklyMeetingDayCount: Int = 0,
         firstMeetingTodayAt: Date? = nil,
         isDepartureEncouragementEligible: Bool = false,
+        visitGreetingStage: MemberVisitGreetingStage? = nil,
         arrivalWeeklyMeetingDayCount: Int? = nil
     ) {
         self.lastMeetingAt = lastMeetingAt
@@ -114,7 +131,9 @@ public struct MemberMemorySnapshot: Equatable, Sendable {
         self.arrivalWeeklyMeetingDayCount = arrivalWeeklyMeetingDayCount
             .flatMap { (1...7).contains($0) ? $0 : nil }
         self.firstMeetingTodayAt = firstMeetingTodayAt
-        self.isDepartureEncouragementEligible = isDepartureEncouragementEligible
+        let resolvedStage = visitGreetingStage ?? (isDepartureEncouragementEligible ? .departure : .arrival)
+        self.visitGreetingStage = resolvedStage
+        self.isDepartureEncouragementEligible = resolvedStage == .departure
         self.isLongAbsent = isLongAbsent
         self.primaryHighlight = primaryHighlight
         self.currentExerciseDisclosure = currentExerciseDisclosure
@@ -131,7 +150,8 @@ public struct MemberInteractionMemoryPolicy: Sendable {
     public static let recentWindowDays = 7
     public static let frequentMeetingDayThreshold = 3
     public static let longAbsenceDayThreshold = 14
-    public static let departureMinimumElapsedSeconds: TimeInterval = 30 * 60
+    public static let midVisitBufferMinimumElapsedSeconds: TimeInterval = 20 * 60
+    public static let departureMinimumElapsedSeconds: TimeInterval = 35 * 60
 
     public init() {}
 
@@ -242,6 +262,9 @@ public struct MemberInteractionMemoryPolicy: Sendable {
             primaryHighlight = nil
         }
 
+        let greetingStage = Self.visitGreetingStage(
+            firstMeetingTodayAt: firstMeetingTodayAt, at: now, timeZone: timeZone
+        )
         return MemberMemorySnapshot(
             lastMeetingAt: lastMeetingAt,
             hasSeenToday: hasSeenToday,
@@ -253,11 +276,10 @@ public struct MemberInteractionMemoryPolicy: Sendable {
                 currentExerciseDisclosureRecordedAt,
             weeklyMeetingDayCount: weeklyDays.count,
             firstMeetingTodayAt: firstMeetingTodayAt,
-            isDepartureEncouragementEligible: Self.isDepartureEncouragementEligible(
-                firstMeetingTodayAt: firstMeetingTodayAt, at: now, timeZone: timeZone
-            ),
-            arrivalWeeklyMeetingDayCount: firstMeetingTodayAt == nil
-                ? weeklyDays.count + 1 : nil
+            isDepartureEncouragementEligible: greetingStage == .departure,
+            visitGreetingStage: greetingStage,
+            arrivalWeeklyMeetingDayCount: weeklyDays.count
+                + (firstMeetingTodayAt == nil ? 1 : 0)
         )
     }
 
@@ -276,6 +298,29 @@ public struct MemberInteractionMemoryPolicy: Sendable {
         return calendar.isDate(encounterAt, inSameDayAs: now)
     }
 
+    /// Resolves the three-stage same-day greeting window from today's earliest
+    /// observed encounter: `<20m` arrival, `20..<35m` neutral buffer, `>=35m` departure.
+    public static func visitGreetingStage(
+        firstMeetingTodayAt: Date?,
+        at now: Date,
+        timeZone: TimeZone = storeTimeZone
+    ) -> MemberVisitGreetingStage {
+        guard let firstMeetingTodayAt,
+              firstMeetingTodayAt.timeIntervalSinceReferenceDate.isFinite,
+              now.timeIntervalSinceReferenceDate.isFinite
+        else { return .arrival }
+        let elapsed = now.timeIntervalSince(firstMeetingTodayAt)
+        guard elapsed >= midVisitBufferMinimumElapsedSeconds else {
+            return .arrival
+        }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        guard calendar.isDate(firstMeetingTodayAt, inSameDayAs: now) else {
+            return .arrival
+        }
+        return elapsed >= departureMinimumElapsedSeconds ? .departure : .midVisitBuffer
+    }
+
     /// Eligibility does not prove a workout or departure. Application applies
     /// it only after recognizing the member again in a later interaction.
     public static func isDepartureEncouragementEligible(
@@ -283,14 +328,11 @@ public struct MemberInteractionMemoryPolicy: Sendable {
         at now: Date,
         timeZone: TimeZone = storeTimeZone
     ) -> Bool {
-        guard let firstMeetingTodayAt,
-              firstMeetingTodayAt.timeIntervalSinceReferenceDate.isFinite,
-              now.timeIntervalSinceReferenceDate.isFinite,
-              now.timeIntervalSince(firstMeetingTodayAt) >= departureMinimumElapsedSeconds
-        else { return false }
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = timeZone
-        return calendar.isDate(firstMeetingTodayAt, inSameDayAs: now)
+        visitGreetingStage(
+            firstMeetingTodayAt: firstMeetingTodayAt,
+            at: now,
+            timeZone: timeZone
+        ) == .departure
     }
 
     /// Applies the approved lifetime without exposing a date to the voice

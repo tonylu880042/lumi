@@ -1,5 +1,57 @@
 # Curves Lumi — System Specification
 
+## Owner amendment — 2026-12-02
+
+Calendar Task Dispatcher (Phase 1–3) reads a designated store calendar (default
+`Curves_Lumi任務`, synced via iOS EventKit) with a 7-day local offline cache and
+daily Asia/Taipei deduplication:
+- State overrides: `[暫停語音]` (highest priority mute, subtitles only), `[體驗日]`
+  (suppresses new-visitor face enrollment, plays trial welcome, displays offline
+  coach-notify button with local chime + banner), `[量身週]` (appends reminder on
+  `>= 35m` departure once per member per day).
+- Scheduled point-in-time broadcasts: `[廣播]` pre-synthesizes HTML-stripped
+  notes (<= 60 chars) in `Leda` voice and plays only when `.idle` within a 3-min
+  window (falls back to subtitle banner if offline & uncached).
+- Member triggers: `[生日祝賀] <稱呼>` (overrides arrival greeting once per day
+  with celebration Avatar event) and `[提醒會員] <稱呼>` (triggers on `>= 35m`
+  departure once per day with discreet cue + generic non-sensitive screen card;
+  private notes are never spoken or rendered). Duplicate nicknames are strictly
+  skipped and flagged in Settings.
+
+## Owner amendment — 2026-12-01
+
+Same-day revisit greetings use a three-stage window measured from that member's
+earliest saved observed recognition on the current Asia/Taipei date:
+- `< 20 minutes`: arrival encouragement.
+- `20 to < 35 minutes`: neutral inclusive mid-visit buffer (fits both
+  late-starting workouts after changing/chatting and early departures).
+- `>= 35 minutes`: explicit departure encouragement while the member remains
+  visible.
+Weekly counts 4–6 use two rotating non-repeating suffix variants per count, and
+enrolled members' spoken labels are pre-synthesized once in the same `Leda`
+voice and cached locally for 0 ms seamless playback.
+See [ADR-0021](docs/decisions/ADR-0021-weekly-encounters-and-interview-reminders.md).
+
+## Owner amendment — 2026-11-10
+
+For the Live experience, a camera frame stream that stops delivering fresh
+frames for three seconds, or a voice startup that does not become ready within
+three seconds, stops the automatic attempt and presents a manual retry. These
+conditions must not be treated as an unknown visitor or as confirmed departure.
+Waiting for a visitor when frames continue normally has no three-second limit.
+The values require validation on the target device.
+
+## Owner amendment — 2026-10-08
+
+Every reliably recognized enrolled member is recorded automatically before voice
+startup. Every new interaction announces the observed Monday–Sunday weekly count,
+including today once; same-date repeats never add a count. This supersedes the
+encounter consent gate, completed-greeting write timing and short-revisit count
+suppression below. Optional exercise-state memory keeps its independent consent.
+See [ADR-0021](docs/decisions/ADR-0021-weekly-encounters-and-interview-reminders.md)
+for retention, clear/write races, departure priority and storage-failure handling.
+
+
 > File: `SYSTEM_SPEC.md`
 > Status: Active Product/System Baseline
 > Version: 0.5

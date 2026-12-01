@@ -98,6 +98,70 @@ struct FaceTargetSelectorTests {
         acceptsSendable(target)
     }
 
+    @Test("primary dominant mode selects foreground face when background bystander is clearly smaller")
+    func primaryDominantSelectsForegroundOverDistantBystander() throws {
+        let foreground = try makeFace(
+            x: 0.25,
+            y: 0.2,
+            width: 0.4,
+            height: 0.45,
+            confidence: 0.92
+        )
+        let bystander = try makeFace(
+            x: 0.05,
+            y: 0.65,
+            width: 0.1,
+            height: 0.12,
+            confidence: 0.99
+        )
+        let selector = FaceTargetSelector(mode: .primaryDominantFace())
+
+        #expect(selector.select(from: [bystander, foreground]) == foreground)
+        #expect(selector.select(from: [foreground, bystander]) == foreground)
+    }
+
+    @Test("primary dominant mode fails closed when two faces have similar size")
+    func primaryDominantRejectsSimilarSizedSideBySideFaces() throws {
+        let leftVisitor = try makeFace(
+            x: 0.1,
+            y: 0.2,
+            width: 0.3,
+            height: 0.35,
+            confidence: 0.95
+        )
+        let rightVisitor = try makeFace(
+            x: 0.55,
+            y: 0.2,
+            width: 0.32,
+            height: 0.36,
+            confidence: 0.94
+        )
+        let selector = FaceTargetSelector(mode: .primaryDominantFace())
+
+        #expect(selector.select(from: [leftVisitor, rightVisitor]) == nil)
+    }
+
+    @Test("primary dominant mode fails closed when multiple faces are all too small")
+    func primaryDominantRejectsTinyMultiFaces() throws {
+        let tinyFirst = try makeFace(
+            x: 0.1,
+            y: 0.1,
+            width: 0.1,
+            height: 0.1,
+            confidence: 0.9
+        )
+        let tinySecond = try makeFace(
+            x: 0.7,
+            y: 0.7,
+            width: 0.05,
+            height: 0.05,
+            confidence: 0.9
+        )
+        let selector = FaceTargetSelector(mode: .primaryDominantFace())
+
+        #expect(selector.select(from: [tinyFirst, tinySecond]) == nil)
+    }
+
     private func makeFace(
         x: Double,
         y: Double,

@@ -72,6 +72,25 @@ struct VercelOpenAIRealtimeClientSecretSourceTests {
         #expect(await store.loadCallCount == 1)
     }
 
+    @Test("only a matching rejected credential evicts the cache without clearing device authorization", arguments: [true, false])
+    func evictsOnlyRejectedCachedCredential(matching: Bool) async throws {
+        let token = try #require(DeviceAuthorizationToken(rawValue: tokenValue))
+        let store = RecordingDeviceAuthorizationStore(token: token)
+        let loader = RecordingVercelClientSecretDataLoader(result: .success(
+            Data(#"{"value":"client-secret-marker","expiresAt":1700000100}"#.utf8),
+            httpResponse(statusCode: 200, url: endpoint)
+        ))
+        let source = makeSource(store: store, loader: loader)
+        let secret = try await source.clientSecret(for: OpenAIRealtimeConfiguration())
+        let rejected = matching ? secret : try OpenAIRealtimeClientSecret(
+            value: "older-rejected-secret", expiresAt: secret.expiresAt
+        )
+        await source.rejectClientSecret(rejected)
+        _ = try await source.clientSecret(for: OpenAIRealtimeConfiguration())
+        #expect(await loader.requestCount == (matching ? 2 : 1))
+        #expect(await store.removeCallCount == 0)
+    }
+
     @Test("missing authorization fails before making a broker request")
     func missingTokenRequiresAuthorization() async throws {
         let store = RecordingDeviceAuthorizationStore(token: nil)

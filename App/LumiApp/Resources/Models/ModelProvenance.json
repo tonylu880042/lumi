@@ -1,25 +1,25 @@
 {
   "schemaVersion": 1,
   "models": {
-    "SFace": {
-      "package": "SFace.mlpackage",
+    "AdaFaceIR18": {
+      "package": "AdaFaceIR18.mlpackage",
       "source": {
-        "path": "opencv_zoo/4.10.0/models/face_recognition_sface/face_recognition_sface_2021dec.onnx",
-        "bytes": 38696353,
-        "sha256": "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"
+        "path": "yakhyo/adaface-onnx/weights/adaface_ir_18.onnx",
+        "bytes": 96105345,
+        "sha256": "6b6a35772fb636cdd4fa86520c1a259d0c41472a76f70f802b351837a00d9870"
       },
       "components": {
         "Manifest.json": {
           "bytes": 617,
-          "sha256": "68aff1e0bfb9998c3e1c9a93a96787cad93d0182e99d2bc23c042ae43c5da60a"
+          "sha256": "7d961ef394404d9a6d0ac4af91655d1646bb2781daf6b22404535925cdb68ea5"
         },
         "Data/com.apple.CoreML/model.mlmodel": {
-          "bytes": 48548,
-          "sha256": "e1efcb13f4da3b8704637ca4c95e86e1a51e3d33a0afe14a3a8ab29a639bbbe5"
+          "bytes": 58657,
+          "sha256": "ad5de003f7bfe38669c183119cf400594782b147ff41d5e1d4a16bafd81098c5"
         },
         "Data/com.apple.CoreML/weights/weight.bin": {
-          "bytes": 19296256,
-          "sha256": "97b7c06ffa35068a66418e3d8df60ef511d480775cc2eb6f80cf219e56c6267a"
+          "bytes": 48052992,
+          "sha256": "259d625751dd73da5f9a3b5fab9a21531cd66c1a6d5b0f39a23d19332915d962"
         }
       },
       "computePrecision": "float16"
@@ -46,10 +46,34 @@
         }
       },
       "computePrecision": "float16"
+    },
+    "FaceMask": {
+      "package": "FaceMask.mlpackage",
+      "source": {
+        "path": "huggingface/Dao-Dung/face-mask-detector-onnx/mask_detector.onnx",
+        "bytes": 9564435,
+        "sha256": "fcc9e8d5a19b8000e11fbae4e2cb40315c477c32c5dbf533d3a00f84fd258c00"
+      },
+      "components": {
+        "Manifest.json": {
+          "bytes": 617,
+          "sha256": "66840676d77fc4688b4828118214d6ec9ad6eb583527dbbbb0f0ddad76f9d56c"
+        },
+        "Data/com.apple.CoreML/model.mlmodel": {
+          "bytes": 98074,
+          "sha256": "439ebab0ea4839efe1e18c2025b44e63114b3445d5967ff3477df1750ab286af"
+        },
+        "Data/com.apple.CoreML/weights/weight.bin": {
+          "bytes": 4749248,
+          "sha256": "ab6c18c94a55579fc815e12c5d38292809e83484087c34e79"
+        }
+      },
+      "computePrecision": "float16"
     }
   },
   "licenses": {
-    "SFace": "https://raw.githubusercontent.com/opencv/opencv_zoo/4.10.0/models/face_recognition_sface/LICENSE",
-    "YuNet": "https://raw.githubusercontent.com/opencv/opencv_zoo/4.10.0/models/face_detection_yunet/LICENSE"
+    "AdaFaceIR18": "https://raw.githubusercontent.com/mk-minchul/AdaFace/master/LICENSE",
+    "YuNet": "https://raw.githubusercontent.com/opencv/opencv_zoo/4.10.0/models/face_detection_yunet/LICENSE",
+    "FaceMask": "https://github.com/chandrikadeb7/Face-Mask-Detection/blob/master/LICENSE"
   }
 }

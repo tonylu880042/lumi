@@ -25,15 +25,15 @@ enum SFaceEmbeddingRecordCodecError:
     }
 }
 
-/// Deterministic binary representation for one versioned SFace embedding.
+/// Deterministic binary representation for one versioned face embedding.
 ///
 /// The model version is stored in SQLite's adjacent text column, so the
-/// payload is exactly 128 IEEE754 Float32 values in little-endian order with
+/// payload is exactly 512 IEEE754 Float32 values in little-endian order with
 /// no header or checksum.
 struct SFaceEmbeddingRecordCodec: Sendable {
     static let modelVersion = SFaceCoreMLInference.modelVersion
-    static let componentCount = 128
-    static let byteCount = 512
+    static let componentCount = 512
+    static let byteCount = 2048
 
     init() {}
 

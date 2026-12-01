@@ -6,9 +6,10 @@ public enum MemberMemoryUseCaseError: Error, Equatable, Sendable {
     case invalidSessionID
     case invalidInteractionID
     case invalidDate
+    case invalidSpokenLabel
 }
 
-/// Result of loading one member's independent, consent-gated memory context.
+/// Result of loading mandatory encounters and optionally consented exercise facts.
 public enum MemberMemoryLoadResult: Equatable, Sendable {
     case disabled
     case available(MemberMemorySessionContext)
@@ -17,10 +18,16 @@ public enum MemberMemoryLoadResult: Equatable, Sendable {
 public struct MemberMemorySessionContext: Equatable, Sendable {
     public let snapshot: MemberMemorySnapshot
     public let revision: UInt64
+    public let exerciseMemoryEnabled: Bool
 
-    public init(snapshot: MemberMemorySnapshot, revision: UInt64) {
+    public init(
+        snapshot: MemberMemorySnapshot,
+        revision: UInt64,
+        exerciseMemoryEnabled: Bool = false
+    ) {
         self.snapshot = snapshot
         self.revision = revision
+        self.exerciseMemoryEnabled = exerciseMemoryEnabled
     }
 }
 
@@ -42,28 +49,25 @@ public struct LoadMemberMemoryUseCase: Sendable {
         at now: Date
     ) async throws -> MemberMemoryLoadResult {
         try Task.checkCancellation()
-        switch try await store.consentStatus(for: memberID) {
-        case .disabled:
-            return .disabled
-        case .enabled:
-            let batch = try await store.loadBatch(for: memberID, at: now)
-            try Task.checkCancellation()
-            let snapshot = policy.snapshot(
-                from: batch.events,
-                at: now,
-                timeZone: MemberInteractionMemoryPolicy.storeTimeZone
-            )
-            return .available(
-                MemberMemorySessionContext(
-                    snapshot: snapshot,
-                    revision: batch.revision
-                )
-            )
+        let consent = try await store.consentStatus(for: memberID)
+        let exerciseMemoryEnabled = if case .enabled = consent { true } else { false }
+        let batch = try await store.loadBatch(for: memberID, at: now)
+        try Task.checkCancellation()
+        let events = exerciseMemoryEnabled ? batch.events : batch.events.filter {
+            $0.kind == .meeting && $0.source == .lumiObserved
         }
+        return .available(MemberMemorySessionContext(
+            snapshot: policy.snapshot(
+                from: events, at: now,
+                timeZone: MemberInteractionMemoryPolicy.storeTimeZone
+            ),
+            revision: batch.revision,
+            exerciseMemoryEnabled: exerciseMemoryEnabled
+        ))
     }
 }
 
-/// Writes one completed known-member meeting after the greeting completes.
+/// Writes a reliable known-member observation independently of voice output.
 public struct RecordMemberMeetingUseCase: Sendable {
     private let store: any MemberInteractionMemoryStore
 
@@ -182,25 +186,36 @@ public struct CorrectMemberExerciseDisclosureUseCase: Sendable {
 public struct LoadMemberMemoryManagementProfilesUseCase: Sendable {
     private let store: any MemberInteractionMemoryStore
     private let directory: any MemberMemoryProfileDirectory
+    private let policy: MemberInteractionMemoryPolicy
 
     public init(
         store: any MemberInteractionMemoryStore,
-        directory: any MemberMemoryProfileDirectory
+        directory: any MemberMemoryProfileDirectory,
+        policy: MemberInteractionMemoryPolicy = MemberInteractionMemoryPolicy()
     ) {
         self.store = store
         self.directory = directory
+        self.policy = policy
     }
 
-    public func execute() async throws -> [MemberMemoryManagementProfile] {
+    public func execute(at now: Date = Date()) async throws -> [MemberMemoryManagementProfile] {
         let profiles = try await directory.memberMemoryProfiles()
         var result: [MemberMemoryManagementProfile] = []
         result.reserveCapacity(profiles.count)
         for profile in profiles {
+            let consent = try await store.consentStatus(for: profile.memberID)
+            let batch = try await store.loadBatch(for: profile.memberID, at: now)
+            let snapshot = policy.snapshot(
+                from: batch.events,
+                at: now,
+                timeZone: MemberInteractionMemoryPolicy.storeTimeZone
+            )
             result.append(
                 MemberMemoryManagementProfile(
                     memberID: profile.memberID,
                     spokenLabel: profile.spokenLabel,
-                    consent: try await store.consentStatus(for: profile.memberID)
+                    consent: consent,
+                    weeklyMeetingDayCount: snapshot.weeklyMeetingDayCount
                 )
             )
         }
@@ -210,7 +225,52 @@ public struct LoadMemberMemoryManagementProfilesUseCase: Sendable {
     }
 }
 
-/// Enables or disables a member's independent interaction-memory consent.
+/// Validates and updates the locally enrolled spoken label for a member.
+public struct RenameEnrolledMemberUseCase: Sendable {
+    private let identityManagement: any LocalMemberIdentityManagementPort
+
+    public init(identityManagement: any LocalMemberIdentityManagementPort) {
+        self.identityManagement = identityManagement
+    }
+
+    public func execute(
+        for memberID: MemberID,
+        spokenLabel: String
+    ) async throws {
+        let trimmed = spokenLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let address = try? VoiceMemberAddress(spokenLabel: trimmed) else {
+            throw MemberMemoryUseCaseError.invalidSpokenLabel
+        }
+        try Task.checkCancellation()
+        try await identityManagement.updateSpokenLabel(
+            for: memberID,
+            address: address
+        )
+    }
+}
+
+/// Permanently removes a member's enrolled face identity and interaction memory.
+public struct DeleteEnrolledMemberUseCase: Sendable {
+    private let identityManagement: any LocalMemberIdentityManagementPort
+    private let memoryStore: any MemberInteractionMemoryStore
+
+    public init(
+        identityManagement: any LocalMemberIdentityManagementPort,
+        memoryStore: any MemberInteractionMemoryStore
+    ) {
+        self.identityManagement = identityManagement
+        self.memoryStore = memoryStore
+    }
+
+    public func execute(for memberID: MemberID) async throws {
+        try Task.checkCancellation()
+        try await identityManagement.deleteEnrolledMember(for: memberID)
+        try await memoryStore.deleteMemory(for: memberID)
+    }
+}
+
+/// Enables or disables optional member-reported exercise-state memory.
+/// Observed encounters remain enabled independently of this setting.
 public struct SetMemberMemoryConsentUseCase: Sendable {
     private let store: any MemberInteractionMemoryStore
 

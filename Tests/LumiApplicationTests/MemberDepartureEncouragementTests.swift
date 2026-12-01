@@ -7,7 +7,7 @@ import Testing
 struct MemberDepartureEncouragementTests {
     private let first = Date(timeIntervalSince1970: 1_790_902_800) // 2026-10-02 09:00 Taipei
 
-    @Test("only eligible later encounters disclose the observed calendar-week count")
+    @Test("maps 3-stage windows: <20m arrival, 20-35m mid-visit buffer, >=35m departure")
     func mapsEligibleSnapshot() {
         let event = MemberMemoryEvent(
             eventID: "first", interactionID: "first", kind: .meeting,
@@ -15,27 +15,51 @@ struct MemberDepartureEncouragementTests {
         )
         let policy = MemberInteractionMemoryPolicy()
         let early = VoiceMemberMemoryContext(snapshot: policy.snapshot(
-            from: [event], at: first.addingTimeInterval(1799)
+            from: [event], at: first.addingTimeInterval(1199)
         ))
-        let later = VoiceMemberMemoryContext(snapshot: policy.snapshot(
-            from: [event], at: first.addingTimeInterval(1800)
+        let bufferStart = VoiceMemberMemoryContext(snapshot: policy.snapshot(
+            from: [event], at: first.addingTimeInterval(1200)
         ))
+        let bufferEnd = VoiceMemberMemoryContext(snapshot: policy.snapshot(
+            from: [event], at: first.addingTimeInterval(2099)
+        ))
+        let departure = VoiceMemberMemoryContext(snapshot: policy.snapshot(
+            from: [event], at: first.addingTimeInterval(2100)
+        ))
+        #expect(early.midVisitBufferWeeklyMeetingDayCount == nil)
         #expect(early.departureWeeklyMeetingDayCount == nil)
-        #expect(later.departureWeeklyMeetingDayCount == 1)
+        #expect(bufferStart.midVisitBufferWeeklyMeetingDayCount == 1)
+        #expect(bufferStart.departureWeeklyMeetingDayCount == nil)
+        #expect(bufferEnd.midVisitBufferWeeklyMeetingDayCount == 1)
+        #expect(bufferEnd.departureWeeklyMeetingDayCount == nil)
+        #expect(departure.midVisitBufferWeeklyMeetingDayCount == nil)
+        #expect(departure.departureWeeklyMeetingDayCount == 1)
     }
 
-    @Test("departure count expires at the Taipei date boundary and on clock rollback")
+    @Test("mid-visit buffer and departure expire at Taipei date boundary and on clock rollback")
     func expiresDepartureContext() {
-        let context = VoiceMemberMemoryContext(
+        let departureContext = VoiceMemberMemoryContext(
             highlight: .seenToday, departureWeeklyMeetingDayCount: 3,
             departureFirstMeetingAt: first
         )
-        #expect(context.effective(at: first.addingTimeInterval(1800))
+        #expect(departureContext.effective(at: first.addingTimeInterval(2100))
             .departureWeeklyMeetingDayCount == 3)
-        #expect(context.effective(at: first.addingTimeInterval(1799))
+        #expect(departureContext.effective(at: first.addingTimeInterval(2099))
             .departureWeeklyMeetingDayCount == nil)
-        #expect(context.effective(at: first.addingTimeInterval(86400))
+        #expect(departureContext.effective(at: first.addingTimeInterval(86400))
             .departureWeeklyMeetingDayCount == nil)
+
+        let bufferContext = VoiceMemberMemoryContext(
+            highlight: .seenToday,
+            departureFirstMeetingAt: first,
+            midVisitBufferWeeklyMeetingDayCount: 3
+        )
+        #expect(bufferContext.effective(at: first.addingTimeInterval(1200))
+            .midVisitBufferWeeklyMeetingDayCount == 3)
+        #expect(bufferContext.effective(at: first.addingTimeInterval(1199))
+            .midVisitBufferWeeklyMeetingDayCount == nil)
+        #expect(bufferContext.effective(at: first.addingTimeInterval(2100))
+            .midVisitBufferWeeklyMeetingDayCount == nil)
     }
 
     @Test("exercise updates and expiry preserve valid departure context")
@@ -45,7 +69,7 @@ struct MemberDepartureEncouragementTests {
             departureFirstMeetingAt: first
         )
         let updated = context.updatingExerciseDisclosure(.completedToday, recordedAt: nil)
-        let effective = updated.effective(at: first.addingTimeInterval(1800))
+        let effective = updated.effective(at: first.addingTimeInterval(2100))
         #expect(effective.currentExerciseDisclosure == nil)
         #expect(effective.departureWeeklyMeetingDayCount == 3)
     }

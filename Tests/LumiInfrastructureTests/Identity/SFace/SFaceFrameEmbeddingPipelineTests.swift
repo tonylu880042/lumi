@@ -183,6 +183,157 @@ struct SFaceFrameEmbeddingPipelineTests {
         #expect(await embedding.receivedFace == expectedAlignedFace)
     }
 
+    @Test("selects dominant foreground visitor when a distant background bystander is visible")
+    func selectsDominantForegroundOverDistantBystander() async throws {
+        let frame = try makeFrame()
+        let foregroundLandmarks = try makeLandmarks(seed: 0.01)
+        let bystanderLandmarks = try makeLandmarks(seed: 0.05)
+        let foregroundVision = try makeFace(
+            rect: try makeRect(x: 0.2, y: 0.2, width: 0.5, height: 0.5),
+            confidence: 0.88,
+            landmarks: nil
+        )
+        let bystanderVision = try makeFace(
+            rect: try makeRect(x: 0.82, y: 0.78, width: 0.1, height: 0.1),
+            confidence: 0.95,
+            landmarks: nil
+        )
+        let foregroundYuNet = try makeFace(
+            rect: try makeRect(x: 0.25, y: 0.25, width: 0.4, height: 0.4),
+            confidence: 0.96,
+            landmarks: foregroundLandmarks
+        )
+        let bystanderYuNet = try makeFace(
+            rect: try makeRect(x: 0.82, y: 0.78, width: 0.1, height: 0.1),
+            confidence: 0.99,
+            landmarks: bystanderLandmarks
+        )
+        let expectedEmbedding = try makeEmbedding()
+        let pipeline = makePipeline(
+            vision: RecordingVisionDetector(.values([bystanderVision, foregroundVision])),
+            yuNet: RecordingYuNetDetector(.values([bystanderYuNet, foregroundYuNet])),
+            embedding: RecordingEmbeddingInferrer(.success(expectedEmbedding))
+        )
+
+        #expect(try await pipeline.hasSingleFace(in: frame) == true)
+        #expect(try await pipeline.embedding(for: frame) == expectedEmbedding)
+    }
+
+    @Test("enrollment quality gate accepts clear centered frontal face")
+    func enrollmentQualityGateAcceptsGoodFace() async throws {
+        let frame = try makeFrame(width: 480, height: 480)
+        let vision = try DetectedFace(
+            boundingBox: try makeRect(x: 0.25, y: 0.25, width: 0.45, height: 0.45),
+            confidence: 0.92,
+            pose: try FacePoseObservation(yawRadians: 0.1, rollRadians: 0.05)
+        )
+        let candidate = try makeFace(
+            rect: try makeRect(x: 0.28, y: 0.28, width: 0.4, height: 0.4),
+            confidence: 0.95,
+            landmarks: try makeLandmarks(seed: 0.01)
+        )
+        let expected = try makeEmbedding()
+        let pipeline = makePipeline(
+            vision: RecordingVisionDetector(.values([vision])),
+            yuNet: RecordingYuNetDetector(.values([candidate])),
+            embedding: RecordingEmbeddingInferrer(.success(expected))
+        )
+
+        #expect(try await pipeline.enrollmentEmbedding(for: frame) == expected)
+    }
+
+    @Test("enrollment quality gate rejects small, edge-clipped, low-confidence, or extreme-pose faces before YuNet")
+    func enrollmentQualityGateRejectsLowQualityFaces() async throws {
+        let frame = try makeFrame(width: 480, height: 480)
+        let candidate = try makeFace(
+            rect: try makeRect(x: 0.28, y: 0.28, width: 0.4, height: 0.4),
+            confidence: 0.95,
+            landmarks: try makeLandmarks(seed: 0.01)
+        )
+        let lowQualityFaces: [DetectedFace] = [
+            // Too small (< 96px on 480px frame)
+            try DetectedFace(
+                boundingBox: try makeRect(x: 0.4, y: 0.4, width: 0.12, height: 0.12),
+                confidence: 0.95
+            ),
+            // Near image edge
+            try DetectedFace(
+                boundingBox: try makeRect(x: 0.005, y: 0.25, width: 0.45, height: 0.45),
+                confidence: 0.95
+            ),
+            // Low detection confidence
+            try DetectedFace(
+                boundingBox: try makeRect(x: 0.25, y: 0.25, width: 0.45, height: 0.45),
+                confidence: 0.50
+            ),
+            // Extreme yaw pose (~31 degrees)
+            try DetectedFace(
+                boundingBox: try makeRect(x: 0.25, y: 0.25, width: 0.45, height: 0.45),
+                confidence: 0.95,
+                pose: try FacePoseObservation(yawRadians: 0.55, rollRadians: 0.0)
+            ),
+        ]
+
+        for badFace in lowQualityFaces {
+            let yuNet = RecordingYuNetDetector(.values([candidate]))
+            let embedding = RecordingEmbeddingInferrer(.success(try makeEmbedding()))
+            let pipeline = makePipeline(
+                vision: RecordingVisionDetector(.values([badFace])),
+                yuNet: yuNet,
+                embedding: embedding
+            )
+
+            #expect(try await pipeline.enrollmentEmbedding(for: frame) == nil)
+            #expect(await yuNet.callCount == 0)
+            #expect(await embedding.callCount == 0)
+        }
+    }
+
+    @Test("masked face reports .maskedFace on presence probe and skips YuNet and SFace")
+    func maskedFaceSkipsPresenceAndEmbedding() async throws {
+        let (vision, candidate) = try makePair()
+        let yuNet = RecordingYuNetDetector(.values([candidate]))
+        let embedding = RecordingEmbeddingInferrer(.success(try makeEmbedding()))
+        let pipeline = SFaceFrameEmbeddingPipeline(
+            visionDetector: RecordingVisionDetector(.values([vision])),
+            yuNetDetector: yuNet,
+            sFaceInference: embedding,
+            faceMaskClassifier: FixedMaskClassifier(.probability(0.95))
+        )
+        let frame = try makeFrame()
+
+        #expect(try await pipeline.probePresenceFace(in: frame) == .maskedFace)
+        #expect(try await pipeline.hasSingleFace(in: frame) == false)
+        #expect(try await pipeline.embedding(for: frame) == nil)
+        #expect(await yuNet.callCount == 0)
+        #expect(await embedding.callCount == 0)
+    }
+
+    @Test("unmasked face or mask-classifier error fails open to usable face")
+    func unmaskedFaceAndClassifierFailureAllowRecognition() async throws {
+        let (vision, candidate) = try makePair()
+        let expected = try makeEmbedding()
+        let frame = try makeFrame()
+
+        let unmaskedPipeline = SFaceFrameEmbeddingPipeline(
+            visionDetector: RecordingVisionDetector(.values([vision])),
+            yuNetDetector: RecordingYuNetDetector(.values([candidate])),
+            sFaceInference: RecordingEmbeddingInferrer(.success(expected)),
+            faceMaskClassifier: FixedMaskClassifier(.probability(0.12))
+        )
+        #expect(try await unmaskedPipeline.probePresenceFace(in: frame) == .usableFace)
+        #expect(try await unmaskedPipeline.embedding(for: frame) == expected)
+
+        let failingMaskPipeline = SFaceFrameEmbeddingPipeline(
+            visionDetector: RecordingVisionDetector(.values([vision])),
+            yuNetDetector: RecordingYuNetDetector(.values([candidate])),
+            sFaceInference: RecordingEmbeddingInferrer(.success(expected)),
+            faceMaskClassifier: FixedMaskClassifier(.failure)
+        )
+        #expect(try await failingMaskPipeline.probePresenceFace(in: frame) == .usableFace)
+        #expect(try await failingMaskPipeline.embedding(for: frame) == expected)
+    }
+
     @Test("Vision failure is redacted and prevents later stages")
     func redactsVisionFailure() async throws {
         let diagnostics = SFacePipelineDiagnosticRecorder()
@@ -410,9 +561,7 @@ struct SFaceFrameEmbeddingPipelineTests {
         return (vision, candidate)
     }
 
-    private func makeFrame() throws -> CameraFrame {
-        let width = 160
-        let height = 120
+    private func makeFrame(width: Int = 160, height: Int = 120) throws -> CameraFrame {
         let bytesPerRow = width * 4 + 8
         var bytes = Array(repeating: UInt8.zero, count: bytesPerRow * height)
         for y in 0..<height {
@@ -485,7 +634,7 @@ struct SFaceFrameEmbeddingPipelineTests {
     private func makeEmbedding() throws -> FaceEmbedding {
         try FaceEmbedding(
             modelVersion: SFaceCoreMLInference.modelVersion,
-            components: [1] + Array(repeating: Float.zero, count: 127)
+            components: [1] + Array(repeating: Float.zero, count: SFaceEmbeddingRecordCodec.componentCount - 1)
         )
     }
 }
@@ -534,6 +683,29 @@ private final class SFacePipelineDiagnosticRecorder: @unchecked Sendable {
 
 private enum FakeStageError: Error, Sendable {
     case failed
+}
+
+private struct FixedMaskClassifier: FaceMaskClassifying {
+    enum Outcome: Sendable {
+        case probability(Double)
+        case failure
+    }
+
+    let outcome: Outcome
+
+    init(_ outcome: Outcome) {
+        self.outcome = outcome
+    }
+
+    func maskProbability(in frame: CameraFrame, face: DetectedFace) async throws -> Double {
+        _ = (frame, face)
+        switch outcome {
+        case .probability(let value):
+            return value
+        case .failure:
+            throw FakeStageError.failed
+        }
+    }
 }
 
 private enum DetectorOutcome: Sendable {

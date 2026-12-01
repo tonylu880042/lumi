@@ -5,6 +5,22 @@ import Testing
 
 @Suite("Member arrival voice context")
 struct MemberArrivalEncouragementTests {
+    @Test("a short same-day revisit includes the unchanged weekly count")
+    func sameDayRevisitAnnouncesCount() {
+        let now = Date(timeIntervalSince1970: 1_790_902_800)
+        let event = MemberMemoryEvent(
+            eventID: "first", interactionID: "first", kind: .meeting,
+            source: .lumiObserved, recordedAt: now, exerciseDisclosure: nil
+        )
+        let revisit = now.addingTimeInterval(60)
+        let context = VoiceMemberMemoryContext(
+            snapshot: MemberInteractionMemoryPolicy().snapshot(from: [event], at: revisit),
+            encounterAt: revisit
+        )
+        #expect(context.arrivalWeeklyMeetingDayCount == 1)
+        #expect(context.departureWeeklyMeetingDayCount == nil)
+        #expect(context.hasPersonalizedOpening)
+    }
     private let now = ISO8601DateFormatter().date(from: "2026-10-06T09:00:00+08:00")!
 
     @Test("first arrival maps the current ordinal and remains a personalized opener")

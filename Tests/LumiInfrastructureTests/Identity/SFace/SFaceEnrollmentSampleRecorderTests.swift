@@ -254,7 +254,7 @@ struct SFaceEnrollmentSampleRecorderTests {
     }
 
     private func makeEmbedding(axis: Int) throws -> FaceEmbedding {
-        var components = Array(repeating: Float.zero, count: 128)
+        var components = Array(repeating: Float.zero, count: SFaceEmbeddingRecordCodec.componentCount)
         components[axis] = 1
         return try FaceEmbedding(
             modelVersion: SFaceEmbeddingRecordCodec.modelVersion,

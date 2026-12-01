@@ -25,6 +25,7 @@ public enum OpenAIConversationPrompts {
         includesWeeklySummaryTool: Bool = true
     ) -> String {
         let hasCountOpening = memoryContext?.departureWeeklyMeetingDayCount != nil
+            || memoryContext?.midVisitBufferWeeklyMeetingDayCount != nil
             || memoryContext?.arrivalWeeklyMeetingDayCount != nil
         let openingInstruction = !hasCountOpening
             ? "1. 開場問候階段（預錄迎賓尚未完成且會員還沒有開口時）：只做自然、簡短的問候；若使用稱呼，只使用上述已確認稱呼。問候說完留白，不要求會員回應，也不要主動追問；避免重複開場或稱呼；嚴禁呼叫資料工具。"
@@ -44,6 +45,8 @@ public enum OpenAIConversationPrompts {
         if let memoryContext {
             if let count = memoryContext.departureWeeklyMeetingDayCount {
                 prompt += "\n" + departureEncouragementInstruction(count: count)
+            } else if let count = memoryContext.midVisitBufferWeeklyMeetingDayCount {
+                prompt += "\n" + midVisitBufferEncouragementInstruction(count: count)
             } else if let count = memoryContext.arrivalWeeklyMeetingDayCount {
                 prompt += "\n" + arrivalEncouragementInstruction(count: count)
             } else if let highlight = memoryContext.highlight {
@@ -62,7 +65,9 @@ public enum OpenAIConversationPrompts {
             if let disclosure = memoryContext.currentExerciseDisclosure {
                 prompt += "\n" + currentExerciseDisclosureInstruction(disclosure)
             }
-            prompt += "\n" + memberMemoryDisclosurePolicy
+            if memoryContext.exerciseMemoryEnabled {
+                prompt += "\n" + memberMemoryDisclosurePolicy
+            }
         }
         return prompt
     }
@@ -78,6 +83,7 @@ public enum OpenAIConversationPrompts {
         includesWeeklySummaryTool: Bool
     ) -> String {
         let hasCountOpening = memoryContext?.departureWeeklyMeetingDayCount != nil
+            || memoryContext?.midVisitBufferWeeklyMeetingDayCount != nil
             || memoryContext?.arrivalWeeklyMeetingDayCount != nil
         var prompt = !hasCountOpening
             ? anonymousReturningMember
@@ -91,6 +97,8 @@ public enum OpenAIConversationPrompts {
         if let memoryContext {
             if let count = memoryContext.departureWeeklyMeetingDayCount {
                 prompt += "\n" + departureEncouragementInstruction(count: count)
+            } else if let count = memoryContext.midVisitBufferWeeklyMeetingDayCount {
+                prompt += "\n" + midVisitBufferEncouragementInstruction(count: count)
             } else if let count = memoryContext.arrivalWeeklyMeetingDayCount {
                 prompt += "\n" + arrivalEncouragementInstruction(count: count)
             } else if let highlight = memoryContext.highlight {
@@ -109,7 +117,9 @@ public enum OpenAIConversationPrompts {
             if let disclosure = memoryContext.currentExerciseDisclosure {
                 prompt += "\n" + currentExerciseDisclosureInstruction(disclosure)
             }
-            prompt += "\n" + memberMemoryDisclosurePolicy
+            if memoryContext.exerciseMemoryEnabled {
+                prompt += "\n" + memberMemoryDisclosurePolicy
+            }
         }
         return prompt
     }
@@ -118,16 +128,28 @@ public enum OpenAIConversationPrompts {
         let sentence: String
         switch count {
         case 1:
-            sentence = "這週第一次見到你，很開心見到你"
+            sentence = "這週已經來 1 次，很開心見到你"
         case 2:
-            sentence = "這週第二次見到你，你很認真"
+            sentence = "這週已經來 2 次，你很認真，繼續加油喔"
         default:
-            sentence = "這週已經見到你 \(count) 次，你很努力，達成三次來店目標，繼續保持喔"
+            sentence = "這週已經來 \(count) 次，你很努力，達成三次來店目標，繼續保持喔"
         }
         return """
         這次開場改為本週見面鼓勵，取代前述一般迎賓或歷史問候：只說一句「\(sentence)」，有已確認稱呼時可自然加入；不再加其他開場、近況問題或資料工具查詢。
         次數來源為 Lumi 觀察到的本週不同來店日，包含今天這次見面，同日最多一次；不是正式完成運動紀錄，不要說已完成運動，也不宣稱首次來店。這次只是進店見面，不是離店。
+        每次新互動都必須報出「這週已經來 \(count) 次」及鼓勵，即使今天已經見過也不能省略次數；同日再次辨識不增加次數。
         說完留白，不要求會員回應，不主動追問，不呼叫 end_conversation；不要自己增加、計算或更改次數。
+        """
+    }
+
+    private static func midVisitBufferEncouragementInstruction(count: Int) -> String {
+        let encouragement = count < 3
+            ? "簡短肯定今天有來，鼓勵繼續加油。"
+            : "肯定已達成每週三次的來店目標，鼓勵繼續保持。"
+        return """
+        這次開場改為中性緩衝鼓勵，取代前述一般迎賓：會員稍早來過但尚未確定是要開始運動還是要離店；請用中性包容語氣（例如「無論剛要開始還是要回家，今天都很棒喔！」）搭配「這週已經來 \(count) 次」給予簡短鼓勵，切勿假設她正在離店或說「今天辛苦囉」「回家休息」。\(encouragement)
+        次數來源為 Lumi 觀察到的本週不同來店日，包含今天，同日最多一次；不是正式完成運動紀錄，不要自行增加一次。
+        說完留白，不要求會員回應，不提問、不邀請聊天、不自行呼叫 end_conversation。
         """
     }
 

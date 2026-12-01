@@ -199,6 +199,35 @@ struct VisionYuNetCandidatePairerTests {
         acceptsSendable(VisionYuNetCandidatePairer())
     }
 
+    @Test("pairs the unique overlapping YuNet candidate even when a distant bystander candidate exists")
+    func pairsUniqueMatchIgnoringDistantBystanderCandidate() throws {
+        let vision = try makeFace(
+            rect: try makeRect(x: 0.2, y: 0.2, width: 0.5, height: 0.5),
+            confidence: 0.85,
+            landmarks: try makeLandmarks(seed: 0)
+        )
+        let foregroundLandmarks = try makeLandmarks(seed: 0.01)
+        let foregroundCandidate = try makeFace(
+            rect: try makeRect(x: 0.25, y: 0.25, width: 0.4, height: 0.4),
+            confidence: 0.95,
+            landmarks: foregroundLandmarks
+        )
+        let bystanderCandidate = try makeFace(
+            rect: try makeRect(x: 0.82, y: 0.78, width: 0.1, height: 0.1),
+            confidence: 0.99,
+            landmarks: try makeLandmarks(seed: 0.03)
+        )
+
+        let paired = VisionYuNetCandidatePairer().pair(
+            visionFaces: [vision],
+            yuNetCandidates: [bystanderCandidate, foregroundCandidate]
+        )
+
+        #expect(paired?.boundingBox == vision.boundingBox)
+        #expect(paired?.confidence == vision.confidence)
+        #expect(paired?.alignmentLandmarks == foregroundLandmarks)
+    }
+
     private func makeFace(
         rect: NormalizedRect,
         confidence: Double,

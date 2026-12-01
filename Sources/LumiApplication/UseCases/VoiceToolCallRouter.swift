@@ -101,7 +101,12 @@ public actor VoiceToolCallRouter {
                     // session-only states. It is accepted in the current
                     // session and must still reach the provider context;
                     // only the SQLite persistence write is skipped.
-                    await memoryContextDidChange?(disclosure, recordedAt)
+                    let state = await memorySession.currentExerciseMemoryState(at: recordedAt)
+                    try Task.checkCancellation()
+                    await memoryContextDidChange?(
+                        state.disclosure,
+                        state.recordedAt ?? recordedAt
+                    )
                     payload = .exerciseDisclosureRecorded(disclosure)
                 case .rejected:
                     payload = .failure(.memberMemoryUnavailable)

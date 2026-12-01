@@ -1,4 +1,4 @@
-#if DEBUG
+#if DEBUG || LUMI_LIVE
 
 import Foundation
 import LumiApplication
@@ -209,8 +209,22 @@ actor AppVisitorPresenceMonitoringPortProxy: VisitorPresenceMonitoringPort {
         try await loadPort().waitForVisitor()
     }
 
+    func waitForVisitor(
+        onGuidanceChange: @escaping @Sendable (VisitorPresenceGuidance) async -> Void
+    ) async throws {
+        try await loadPort().waitForVisitor(onGuidanceChange: onGuidanceChange)
+    }
+
     func waitForDeparture() async throws {
         try await loadPort().waitForDeparture()
+    }
+
+    func waitForDeparture(
+        allowsPersonChangeDetection: @escaping @Sendable () async -> Bool
+    ) async throws {
+        try await loadPort().waitForDeparture(
+            allowsPersonChangeDetection: allowsPersonChangeDetection
+        )
     }
 
     func stop() async {
@@ -348,13 +362,28 @@ extension AppCoreMLIdentityServiceLoader: MemberMemoryProfileDirectory {
     }
 }
 
+extension AppCoreMLIdentityServiceLoader: LocalMemberIdentityManagementPort {
+    func updateSpokenLabel(
+        for memberID: MemberID,
+        address: VoiceMemberAddress
+    ) async throws {
+        try await load().updateSpokenLabel(for: memberID, address: address)
+    }
+
+    func deleteEnrolledMember(for memberID: MemberID) async throws {
+        try await load().deleteEnrolledMember(for: memberID)
+    }
+}
+
 /// App-only composition for the DEBUG calibration graph.
 enum AppIdentityCalibrationComposition {
     static let databaseDirectoryName = "Lumi"
     static let databaseFileName = "IdentityCalibration.sqlite"
+    static let cloudKitSyncStateFileName = "CloudKitAutoBackupState.json"
     static let memberMemoryDirectoryName = "MemberInteractionMemory"
     static let memberMemoryDatabaseFileName = "MemberInteractionMemory.sqlite"
 
+#if DEBUG
     @MainActor
     static func makeModel(
         loader: @escaping AppIdentityCalibrationPortProxy.Loader
@@ -370,6 +399,7 @@ enum AppIdentityCalibrationComposition {
     static func makeModel() -> DebugIdentityCalibrationModel {
         makeModel(loader: productionLoader)
     }
+#endif
 
     /// Pure path derivation used by the loader and by App tests.  It does not
     /// create directories or touch the filesystem.
@@ -377,6 +407,12 @@ enum AppIdentityCalibrationComposition {
         applicationSupportURL
             .appendingPathComponent(databaseDirectoryName, isDirectory: true)
             .appendingPathComponent(databaseFileName, isDirectory: false)
+    }
+
+    static func cloudKitSyncStateURL(applicationSupportURL: URL) -> URL {
+        applicationSupportURL
+            .appendingPathComponent(databaseDirectoryName, isDirectory: true)
+            .appendingPathComponent(cloudKitSyncStateFileName, isDirectory: false)
     }
 
     /// Pure path derivation for the independent interaction-memory store.
@@ -463,7 +499,8 @@ enum AppIdentityCalibrationComposition {
     /// Builds the single concrete DEBUG identity graph used by either the
     /// calibration tool or the 44B session pilot. Callers keep this lazy.
     static func loadProductionService(
-        cameraStopGracePeriod: Duration = .zero
+        cameraStopGracePeriod: Duration = .zero,
+        identityMutationObserver: (@Sendable (MemberID, BackupMutationKind) async -> Void)? = nil
     ) async throws
         -> CoreMLIdentityCalibrationService
     {
@@ -483,12 +520,17 @@ enum AppIdentityCalibrationComposition {
             fileManager: .default
         )
 
-        return try await CoreMLIdentityCalibrationFactory.load(
+        let service = try await CoreMLIdentityCalibrationFactory.load(
             sFaceModelURL: resources.sFaceModelURL,
             yuNetModelURL: resources.yuNetModelURL,
+            faceMaskModelURL: resources.faceMaskModelURL,
             databaseURL: derivedDatabaseURL,
             cameraStopGracePeriod: cameraStopGracePeriod
         )
+        if let identityMutationObserver {
+            await service.setIdentityMutationObserver(identityMutationObserver)
+        }
+        return service
     }
 
     private static let productionLoader:
@@ -497,8 +539,9 @@ enum AppIdentityCalibrationComposition {
         }
 }
 
-/// DEBUG-only session composition for the owner-approved 44B pilot.
+/// Session composition for live on-device identity recognition.
 enum AppPilotIdentityRecognitionComposition {
+#if DEBUG
     private static let validationLogger = Logger(
         subsystem: "com.curves.lumi", category: "recognition-v2-validation"
     )
@@ -648,9 +691,10 @@ enum AppPilotIdentityRecognitionComposition {
             return raw.replacingOccurrences(of: ",", with: "-")
         }
     }
+#endif
 
-    /// Owner-approved DEBUG-Live bridge: a safe enrollment identifier may be
-    /// spoken as a temporary address until the member system supplies a name.
+    /// Live bridge: a safe enrollment identifier may be spoken as a temporary
+    /// address until the member system supplies a name.
     /// Invalid/free-form identifiers remain anonymous.
     static func voiceMemberAddress(
         for memberID: MemberID
@@ -664,6 +708,7 @@ enum AppPilotIdentityRecognitionComposition {
         AppPilotIdentityRecognitionPortProxy(loader: loader)
     }
 
+#if DEBUG
     static func makePort() -> any IdentityRecognitionPort {
         let shadowEvaluator = makeShadowEvaluator()
         return makePort {
@@ -675,6 +720,7 @@ enum AppPilotIdentityRecognitionComposition {
             )
         }
     }
+#endif
 }
 
 #endif

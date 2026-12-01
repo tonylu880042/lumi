@@ -1,7 +1,8 @@
 import Foundation
 import LumiDomain
 
-/// Independent consent for the local interaction-memory feature.
+/// Independent consent for optional member-reported exercise-state memory.
+/// Lumi-observed encounters do not require this operator enable setting.
 public enum MemberMemoryConsentStatus: Equatable, Sendable {
     case disabled
     case enabled(consentedAt: Date)
@@ -82,21 +83,36 @@ public protocol MemberMemoryProfileDirectory: Sendable {
     func memberMemoryProfiles() async throws -> [MemberMemoryProfile]
 }
 
+/// Operator management boundary for updating or removing locally enrolled
+/// face-identity profiles. Keeps SQLite, Core ML, and CloudKit details inside
+/// Infrastructure while giving Presentation/Application a narrow port.
+public protocol LocalMemberIdentityManagementPort: Sendable {
+    func updateSpokenLabel(
+        for memberID: MemberID,
+        address: VoiceMemberAddress
+    ) async throws
+
+    func deleteEnrolledMember(for memberID: MemberID) async throws
+}
+
 /// The minimum member directory data needed by the local management surface.
 /// The opaque ID remains local and is never sent to the voice provider.
 public struct MemberMemoryManagementProfile: Equatable, Sendable {
     public let memberID: MemberID
     public let spokenLabel: String
     public let consent: MemberMemoryConsentStatus
+    public let weeklyMeetingDayCount: Int
 
     public init(
         memberID: MemberID,
         spokenLabel: String,
-        consent: MemberMemoryConsentStatus
+        consent: MemberMemoryConsentStatus,
+        weeklyMeetingDayCount: Int = 0
     ) {
         self.memberID = memberID
         self.spokenLabel = spokenLabel
         self.consent = consent
+        self.weeklyMeetingDayCount = max(0, weeklyMeetingDayCount)
     }
 }
 
@@ -104,11 +120,13 @@ public struct MemberMemoryManagementProfile: Equatable, Sendable {
 public protocol MemberInteractionMemoryStore: Sendable {
     func consentStatus(for memberID: MemberID) async throws -> MemberMemoryConsentStatus
 
+    /// Always loads observed meetings; exercise facts require enabled consent.
     func loadBatch(
         for memberID: MemberID,
         at now: Date
     ) async throws -> MemberMemoryEventBatch
 
+    /// Observed meeting writes are always enabled; exercise writes require consent.
     /// Returns a new revision on both successful and duplicate writes. A
     /// rejected write carries the current revision when it is available.
     func append(
@@ -134,6 +152,10 @@ public protocol MemberInteractionMemoryStore: Sendable {
     /// Clears only interaction-memory records and leaves identity records intact.
     func clearMemory(for memberID: MemberID) async throws
 
+    /// Permanently removes all interaction-memory records and consent rows for
+    /// a member whose enrolled identity is being deleted.
+    func deleteMemory(for memberID: MemberID) async throws
+
     /// Startup maintenance prunes expired structured events for every member
     /// and advances affected revisions. Implementations that do not persist
     /// memory may use the default no-op.
@@ -141,6 +163,10 @@ public protocol MemberInteractionMemoryStore: Sendable {
 }
 
 public extension MemberInteractionMemoryStore {
+    func deleteMemory(for memberID: MemberID) async throws {
+        try await clearMemory(for: memberID)
+    }
+
     func correctExerciseDisclosure(
         for _: MemberID,
         at _: Date,

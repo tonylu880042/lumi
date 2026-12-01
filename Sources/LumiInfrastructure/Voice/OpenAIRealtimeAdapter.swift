@@ -7,6 +7,7 @@ public enum OpenAIRealtimeAdapterError: Error, Equatable, Sendable {
     case startInProgress
     case alreadyActive
     case connectionEndedBeforeReady
+    case startTimedOut
     case recordedGreetingUnavailable
     case toolTransportUnavailable
     case toolResultSendFailed
@@ -157,6 +158,28 @@ public actor OpenAIRealtimeAdapter: VoiceSessionPort, VoiceToolCallPort {
         memberAddress: VoiceMemberAddress?,
         memoryContext: VoiceMemberMemoryContext?
     ) async throws {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                try await self.startWithoutTimeout(
+                    context: context, direction: direction,
+                    memberAddress: memberAddress, memoryContext: memoryContext
+                )
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(3))
+                throw OpenAIRealtimeAdapterError.startTimedOut
+            }
+            defer { group.cancelAll() }
+            _ = try await group.next()
+        }
+    }
+
+    private func startWithoutTimeout(
+        context: VoiceContext,
+        direction: VoiceConversationDirection,
+        memberAddress: VoiceMemberAddress?,
+        memoryContext: VoiceMemberMemoryContext?
+    ) async throws {
         guard !localGreetingTeardownInProgress else {
             throw OpenAIRealtimeAdapterError.startInProgress
         }
@@ -190,7 +213,7 @@ public actor OpenAIRealtimeAdapter: VoiceSessionPort, VoiceToolCallPort {
         memberMemoryToolEnabledForSession =
             supportsMemberMemoryTool
                 && context == .returningMember
-                && effectiveMemoryContext != nil
+                && effectiveMemoryContext?.exerciseMemoryEnabled == true
         let sessionConfiguration = configuration(
             for: context,
             direction: direction,
@@ -726,14 +749,30 @@ public actor OpenAIRealtimeAdapter: VoiceSessionPort, VoiceToolCallPort {
 
             currentTransport = transport
             Self.logStartup(.transportConnecting)
-            try await transport.connect(
-                clientSecret: secret,
-                configuration: sessionConfiguration,
-                purpose: purpose,
-                enablesWeeklySummaryTool: weeklySummaryToolEnabledForSession,
-                enablesVisitorEnrollmentTools: visitorEnrollmentToolsEnabledForSession,
-                enablesMemberMemoryTool: memberMemoryToolEnabledForSession
-            )
+            do {
+                try await transport.connect(
+                    clientSecret: secret,
+                    configuration: sessionConfiguration,
+                    purpose: purpose,
+                    enablesWeeklySummaryTool: weeklySummaryToolEnabledForSession,
+                    enablesVisitorEnrollmentTools: visitorEnrollmentToolsEnabledForSession,
+                    enablesMemberMemoryTool: memberMemoryToolEnabledForSession
+                )
+            } catch {
+                guard acceptedGeneration == generation, !Task.isCancelled else {
+                    await transport.close()
+                    return .stopped
+                }
+                if let rejected = error as? OpenAIWebRTCTransportError,
+                   rejected == .signalingRejected(statusCode: 401) {
+                    await clientSecretSource.rejectClientSecret(secret)
+                    guard acceptedGeneration == generation, !Task.isCancelled else {
+                        await transport.close()
+                        return .stopped
+                    }
+                }
+                throw error
+            }
             guard acceptedGeneration == generation, !Task.isCancelled else {
                 await transport.close()
                 return .stopped
@@ -785,6 +824,9 @@ public actor OpenAIRealtimeAdapter: VoiceSessionPort, VoiceToolCallPort {
                 {
                     try? await transport.send(update)
                 }
+                guard acceptedGeneration == generation, !Task.isCancelled else {
+                    return .stopped
+                }
                 processedProviderEventCount &+= 1
 
                 // An accepted goodbye is terminal for this generation. Ignore
@@ -820,7 +862,11 @@ public actor OpenAIRealtimeAdapter: VoiceSessionPort, VoiceToolCallPort {
                     }
                 }
 
-                for mappedEvent in await mapper.map(providerEvent) {
+                let mappedEvents = await mapper.map(providerEvent)
+                guard acceptedGeneration == generation, !Task.isCancelled else {
+                    return .stopped
+                }
+                for mappedEvent in mappedEvents {
                     switch mappedEvent {
                     case .ready:
                         Self.logStartup(.providerReady)

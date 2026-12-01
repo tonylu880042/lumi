@@ -4,14 +4,36 @@ import Testing
 
 @Suite("Recorded voice playback")
 struct RecordedVoicePlaybackTests {
-    @Test("catalog exposes exactly the eight validated clips")
+    @Test("catalog selects the canonical bundled resources across all configurations")
+    func selectsCanonicalRecordedVoiceResources() {
+        for clip in RecordedVoiceClip.allCases {
+            #expect(clip.resource.name == clip.rawValue)
+            #expect(clip.resource.url() != nil)
+        }
+    }
+    @Test("catalog exposes all 23 validated clips including visitor enrollment invite and weekly counts")
     func catalogContainsValidatedClips() throws {
-        #expect(RecordedVoiceClip.allCases.count == 8)
+        #expect(RecordedVoiceClip.allCases.count == 23)
         #expect(RecordedVoiceClip.allCases.map(\.rawValue) == [
             "01-welcome", "02-welcome", "03-welcome",
+            "visitor-enroll-invite",
             "04-returning", "05-returning", "06-returning",
             "07-goodbye", "08-goodbye",
+            "weekly-arrival-1", "weekly-arrival-2", "weekly-arrival-3",
+            "weekly-arrival-4", "weekly-arrival-5", "weekly-arrival-6",
+            "weekly-arrival-7",
+            "weekly-departure-1", "weekly-departure-2", "weekly-departure-3",
+            "weekly-departure-4", "weekly-departure-5", "weekly-departure-6",
+            "weekly-departure-7",
         ])
+        #expect(RecordedVoiceClip.weeklyArrival(count: 1) == .weeklyArrival1)
+        #expect(RecordedVoiceClip.weeklyArrival(count: 7) == .weeklyArrival7)
+        #expect(RecordedVoiceClip.weeklyArrival(count: 0) == nil)
+        #expect(RecordedVoiceClip.weeklyArrival(count: 8) == nil)
+        #expect(RecordedVoiceClip.weeklyDeparture(count: 1) == .weeklyDeparture1)
+        #expect(RecordedVoiceClip.weeklyDeparture(count: 7) == .weeklyDeparture7)
+        #expect(RecordedVoiceClip.weeklyDeparture(count: 0) == nil)
+        #expect(RecordedVoiceClip.weeklyDeparture(count: 8) == nil)
     }
 
     @Test("every catalog clip resolves to a bundled WAV")

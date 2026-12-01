@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 import LumiApplication
 import LumiDomain
 import LumiInfrastructure
@@ -17,7 +20,9 @@ enum AppCompositionDestination {
     case live(
         setupModel: DeviceSetupModel,
         simulationModel: SessionSimulationModel,
-        memberMemoryManagementModel: MemberMemoryManagementModel?
+        memberMemoryManagementModel: MemberMemoryManagementModel?,
+        calendarAutomationModel: CalendarAutomationModel?,
+        diagnosticLogExportModel: DiagnosticLogExportModel
     )
     case unavailable(message: String)
 }
@@ -67,7 +72,7 @@ struct AppCompositionFactory {
             )
         }
 
-#if DEBUG && LUMI_LIVE
+#if LUMI_LIVE
         return VoiceToolCapabilities(
             enablesWeeklySummaryTool: false,
             enablesVisitorEnrollmentTools: true,
@@ -107,6 +112,7 @@ struct AppCompositionFactory {
             return makeMockDestination()
         case let .live(environment, brokerEndpoint):
             return makeLiveDestination(
+                environment: environment,
                 brokerEndpoint: brokerEndpoint,
                 keychainService: AppRuntimeConfiguration.keychainService(for: environment)
             )
@@ -134,6 +140,7 @@ struct AppCompositionFactory {
     }
 
     private static func makeLiveDestination(
+        environment: AppRuntimeEnvironment,
         brokerEndpoint: URL,
         keychainService: String
     ) -> AppCompositionDestination {
@@ -143,20 +150,85 @@ struct AppCompositionFactory {
             let store = try KeychainDeviceAuthorizationStore(service: keychainService)
             let controller = DeviceAuthorizationController(store: store)
             let setupModel = DeviceSetupModel(controller: controller)
-            let source = VercelOpenAIRealtimeClientSecretSource(
-                endpointURL: brokerEndpoint,
+            guard let geminiEndpoint = VercelGeminiEphemeralTokenSource.endpointURL(
+                fromBrokerEndpoint: brokerEndpoint
+            ) else {
+                return .unavailable(
+                    message: AppRuntimeConfiguration.liveUnavailableMessage
+                )
+            }
+            let geminiTokenSource = VercelGeminiEphemeralTokenSource(
+                endpointURL: geminiEndpoint,
                 store: store
             )
+            let personalizedVoiceCache: PersonalizedGreetingVoiceCache?
+            if let ttsEndpoint = VercelGeminiTTSSource.endpointURL(
+                fromBrokerEndpoint: brokerEndpoint
+            ),
+               let appSupportDir = FileManager.default.urls(
+                   for: .applicationSupportDirectory,
+                   in: .userDomainMask
+               ).first
+            {
+                let voiceCacheDir = appSupportDir.appendingPathComponent(
+                    "LumiVoiceCache",
+                    isDirectory: true
+                )
+                let ttsSource = VercelGeminiTTSSource(
+                    endpointURL: ttsEndpoint,
+                    store: store
+                )
+                personalizedVoiceCache = PersonalizedGreetingVoiceCache(
+                    directoryURL: voiceCacheDir,
+                    ttsSource: ttsSource
+                )
+            } else {
+                personalizedVoiceCache = nil
+            }
             let storeArrivalVitalityService = StoreArrivalVitalityService()
+            let audioPipeline = VoiceProcessingAudioPipeline()
+            let recordedVoicePlayback = RecordedVoicePlayback(
+                player: AVFoundationRecordedVoicePlayer(pipeline: audioPipeline)
+            )
             let recordedGreeting = RecordedGreetingCoordinator(
-                playback: RecordedVoicePlayback(
-                    player: AVFoundationRecordedVoicePlayer()
-                ),
+                playback: recordedVoicePlayback,
                 vitalityProvider: {
                     await storeArrivalVitalityService.currentVitality()
-                }
+                },
+                personalizedVoiceCache: personalizedVoiceCache
             )
-            let voiceConfiguration: OpenAIRealtimeConfiguration
+            let calendarDispatcher: StoreCalendarDispatcher?
+            if let appSupportDir = FileManager.default.urls(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask
+            ).first {
+                let calendarDir = appSupportDir.appendingPathComponent(
+                    "LumiCalendar",
+                    isDirectory: true
+                )
+                let calendarSource = EventKitStoreCalendarAdapter()
+                let calendarCache = FileStoreCalendarCacheStore(directoryURL: calendarDir)
+                let calendarLog = FileStoreCalendarExecutionLogStore(directoryURL: calendarDir)
+                let calendarBroadcastPlayer: (any StoreCalendarBroadcastPlayer)? =
+                    personalizedVoiceCache.map { cache in
+                        CalendarLedaBroadcastPlayer(
+                            cache: cache,
+                            playback: recordedVoicePlayback
+                        )
+                    }
+                calendarDispatcher = StoreCalendarDispatcher(
+                    source: calendarSource,
+                    cacheStore: calendarCache,
+                    executionLogStore: calendarLog,
+                    broadcastPlayer: calendarBroadcastPlayer
+                )
+            } else {
+                calendarDispatcher = nil
+            }
+            let voiceConfiguration = GeminiLiveConfiguration(
+                usesExternalGreeting: true,
+                allowsConversationClosing: true
+            )
             let voiceToolCallConfiguration: VoiceToolCallSessionConfiguration?
             let visitorEnrollmentToolCallConfiguration:
                 VisitorEnrollmentToolCallSessionConfiguration?
@@ -166,71 +238,18 @@ struct AppCompositionFactory {
                     brokerEndpoint: brokerEndpoint
                 )
             )
-#if DEBUG
-            let identityServiceLoader = AppCoreMLIdentityServiceLoader()
-#if !LUMI_LIVE
-            let repository = try DebugMemberFixture.makeRepository()
-#endif
-            voiceConfiguration = OpenAIRealtimeConfiguration(
-                usesExternalGreeting: true,
-                allowsConversationClosing: true
-            )
-#else
-            voiceConfiguration = OpenAIRealtimeConfiguration(
-                usesExternalGreeting: true,
-                allowsConversationClosing: true
-            )
-#endif
-            let voice = OpenAIRealtimeAdapter(
-                configuration: voiceConfiguration,
-                clientSecretSource: source,
-                transportFactory: OpenAIWebRTCTransportFactory(),
-                enablesWeeklySummaryTool:
-                    voiceToolCapabilities.enablesWeeklySummaryTool,
-                enablesVisitorEnrollmentTools:
-                    voiceToolCapabilities.enablesVisitorEnrollmentTools,
-                enablesMemberMemoryTool:
-                    voiceToolCapabilities.enablesMemberMemoryTool,
-                recordedGreeting: recordedGreeting
-            )
-
-#if DEBUG && !LUMI_LIVE
-            voiceToolCallConfiguration = VoiceToolCallSessionConfiguration(
-                port: voice,
-                weeklySummaryUseCase: GetMemberWeeklySummaryUseCase(
-                    repository: repository
-                )
-            )
-#elseif DEBUG && LUMI_LIVE
-            // The memory runner remains installed, but its weekly-summary
-            // dependency is intentionally absent in the Debug-Live pilot.
-            voiceToolCallConfiguration = VoiceToolCallSessionConfiguration(
-                port: voice
-            )
-#else
-            voiceToolCallConfiguration = nil
-#endif
-
-#if DEBUG
-            let visitorEnrollment = AppVisitorEnrollmentPortProxy {
-                try await identityServiceLoader.load()
-            }
-            visitorEnrollmentToolCallConfiguration =
-                VisitorEnrollmentToolCallSessionConfiguration(
-                    port: voice,
-                    enrollmentPort: visitorEnrollment
-                )
-#else
-            visitorEnrollmentToolCallConfiguration = nil
-#endif
-
-#if DEBUG && LUMI_LIVE
+#if LUMI_LIVE
             guard let applicationSupportURL = FileManager.default.urls(
                 for: .applicationSupportDirectory,
                 in: .userDomainMask
             ).first else {
                 throw IdentityCalibrationError.failed
             }
+            let identityDatabaseURL = try AppIdentityCalibrationComposition
+                .prepareDatabaseURL(
+                    applicationSupportURL: applicationSupportURL,
+                    fileManager: .default
+                )
             let memberMemoryDatabaseURL = try AppIdentityCalibrationComposition
                 .prepareMemberMemoryDatabaseURL(
                     applicationSupportURL: applicationSupportURL,
@@ -246,15 +265,107 @@ struct AppCompositionFactory {
             let memberMemoryConfiguration:
                 MemberInteractionMemorySessionConfiguration? =
                 MemberInteractionMemorySessionConfiguration(store: memberMemoryStore)
+            let simulationRefreshBox = LiveSimulationRefreshBox()
+#if canImport(CloudKit)
+            let cloudKitSyncStateURL = AppIdentityCalibrationComposition
+                .cloudKitSyncStateURL(applicationSupportURL: applicationSupportURL)
+            let cloudKitBackupCoordinator = try? CloudKitAutoBackupCoordinator
+                .makeLiveCoordinator(
+                    identityDatabaseURL: identityDatabaseURL,
+                    memoryStore: memberMemoryStore,
+                    stateFileURL: cloudKitSyncStateURL,
+                    client: AppleCloudKitZoneSyncClient(),
+                    onIdentityGalleryChanged: {
+                        await simulationRefreshBox.refreshEnrolledMemberCount()
+                    }
+                )
+#else
+            let cloudKitBackupCoordinator: CloudKitAutoBackupCoordinator? = nil
+#endif
             Task {
                 try? await memberMemoryStore.pruneExpired(at: Date())
+                if let cloudKitBackupCoordinator {
+                    await memberMemoryStore.setMutationObserver { memberID, kind in
+                        await cloudKitBackupCoordinator.recordMemoryMutation(
+                            for: memberID,
+                            kind: kind
+                        )
+                    }
+                    _ = await cloudKitBackupCoordinator.syncNow()
+#if canImport(UIKit)
+                    for await _ in NotificationCenter.default.notifications(
+                        named: UIApplication.didBecomeActiveNotification
+                    ) {
+                        _ = await cloudKitBackupCoordinator.syncNow()
+                    }
+#endif
+                }
+            }
+            let identityServiceLoader = AppCoreMLIdentityServiceLoader {
+                try await AppIdentityCalibrationComposition.loadProductionService(
+                    cameraStopGracePeriod: .seconds(2),
+                    identityMutationObserver: cloudKitBackupCoordinator.map { coordinator in
+                        { @Sendable memberID, kind in
+                            await coordinator.recordIdentityMutation(
+                                for: memberID,
+                                kind: kind
+                            )
+                        }
+                    }
+                )
             }
 #elseif DEBUG
+            let identityServiceLoader = AppCoreMLIdentityServiceLoader()
+            let repository = try DebugMemberFixture.makeRepository()
             let memberMemoryConfiguration:
                 MemberInteractionMemorySessionConfiguration? = nil
 #endif
+            let voice = GeminiLiveAdapter(
+                configuration: voiceConfiguration,
+                tokenSource: geminiTokenSource,
+                audioPipeline: audioPipeline,
+                enablesWeeklySummaryTool:
+                    voiceToolCapabilities.enablesWeeklySummaryTool,
+                enablesVisitorEnrollmentTools:
+                    voiceToolCapabilities.enablesVisitorEnrollmentTools,
+                enablesMemberMemoryTool:
+                    voiceToolCapabilities.enablesMemberMemoryTool,
+                recordedGreeting: recordedGreeting,
+                personalizedVoiceCache: personalizedVoiceCache
+            )
+
+#if DEBUG && !LUMI_LIVE
+            voiceToolCallConfiguration = VoiceToolCallSessionConfiguration(
+                port: voice,
+                weeklySummaryUseCase: GetMemberWeeklySummaryUseCase(
+                    repository: repository
+                )
+            )
+#elseif LUMI_LIVE
+            // The memory runner remains installed, but its weekly-summary
+            // dependency is intentionally absent in the Live pilot.
+            voiceToolCallConfiguration = VoiceToolCallSessionConfiguration(
+                port: voice
+            )
+#else
+            voiceToolCallConfiguration = nil
+#endif
+
+#if DEBUG || LUMI_LIVE
+            let visitorEnrollment = AppVisitorEnrollmentPortProxy {
+                try await identityServiceLoader.load()
+            }
+            visitorEnrollmentToolCallConfiguration =
+                VisitorEnrollmentToolCallSessionConfiguration(
+                    port: voice,
+                    enrollmentPort: visitorEnrollment
+                )
+#else
+            visitorEnrollmentToolCallConfiguration = nil
+#endif
 
             let hardware = MockHardwareControlPort()
+#if DEBUG || LUMI_LIVE
 #if DEBUG
             let validationTrial = AppPilotIdentityRecognitionComposition
                 .validationTrial(environment: ProcessInfo.processInfo.environment)
@@ -280,12 +391,21 @@ struct AppCompositionFactory {
                 let service = try await identityServiceLoader.load()
                 return PilotVisitorPresenceMonitor(
                     source: service,
-                    departureAbsenceDuration: .seconds(3),
                     onConfirmedDeparture: liveQueryCapture.map { capture in
                         { @Sendable in await capture.confirmDeparture() }
                     }
                 )
             }
+#else
+            let identity = AppPilotIdentityRecognitionComposition.makePort {
+                let service = try await identityServiceLoader.load()
+                return PilotIdentityRecognitionAdapter(source: service)
+            }
+            let visitorPresence = AppVisitorPresenceMonitoringPortProxy {
+                let service = try await identityServiceLoader.load()
+                return PilotVisitorPresenceMonitor(source: service)
+            }
+#endif
             let memberAddressResolver:
                 @Sendable (MemberID) async -> VoiceMemberAddress? = { memberID in
                     if let storedAddress = try? await visitorEnrollment.address(
@@ -296,6 +416,35 @@ struct AppCompositionFactory {
                     return AppPilotIdentityRecognitionComposition
                         .voiceMemberAddress(for: memberID)
                 }
+            let memberDirectoryProvider:
+                @Sendable () async -> [(id: MemberID, spokenLabel: String)] = {
+                    guard let profiles = try? await identityServiceLoader.memberMemoryProfiles() else {
+                        return []
+                    }
+                    return profiles.map { (id: $0.memberID, spokenLabel: $0.spokenLabel) }
+                }
+            let calendarIdleBox = LiveCalendarIdleBox()
+            let calendarAutomationModel: CalendarAutomationModel? = calendarDispatcher.map { dispatcher in
+                CalendarAutomationModel(
+                    dispatcher: dispatcher,
+                    memberDirectoryProvider: memberDirectoryProvider,
+                    isAssistantIdleProvider: {
+                        calendarIdleBox.isAssistantIdle()
+                    }
+                )
+            }
+            let calendarVisitResolver:
+                (@Sendable (MemberID?, MemberVisitGreetingStage) async -> StoreCalendarVisitResolution)? =
+                calendarDispatcher.map { dispatcher in
+                    { @Sendable memberID, stage in
+                        let directory = await memberDirectoryProvider()
+                        return await dispatcher.resolveVisit(
+                            memberID: memberID,
+                            visitStage: stage,
+                            enrolledDirectory: directory
+                        )
+                    }
+                }
             let coordinator = AssistantSessionCoordinator(
                 hardware: hardware,
                 identity: identity,
@@ -304,7 +453,8 @@ struct AppCompositionFactory {
                 voiceToolCallConfiguration: voiceToolCallConfiguration,
                 visitorEnrollmentToolCallConfiguration:
                     visitorEnrollmentToolCallConfiguration,
-                memberMemoryConfiguration: memberMemoryConfiguration
+                memberMemoryConfiguration: memberMemoryConfiguration,
+                calendarVisitResolver: calendarVisitResolver
             )
             let simulationModel = SessionSimulationModel(
                 coordinator: coordinator,
@@ -314,11 +464,16 @@ struct AppCompositionFactory {
                 visitorPresenceMonitor: visitorPresence,
                 storeArrivalVitalityService: storeArrivalVitalityService,
                 identityEnrollmentSummary: identityServiceLoader,
+                calendarAutomationModel: calendarAutomationModel,
                 onAuthorizationRequired: {
                     setupModel.authorizationInvalidated()
                 }
             )
+            calendarIdleBox.attach(simulationModel)
 #if LUMI_LIVE
+            simulationRefreshBox.attach(simulationModel)
+#endif
+#if DEBUG && LUMI_LIVE
             let memberMemoryManagementModel: MemberMemoryManagementModel? =
                 MemberMemoryManagementModel(
                     store: memberMemoryStore,
@@ -329,11 +484,23 @@ struct AppCompositionFactory {
                     clearUseCase: ClearMemberMemoryUseCase(
                         store: memberMemoryStore
                     ),
+                    renameUseCase: RenameEnrolledMemberUseCase(
+                        identityManagement: identityServiceLoader
+                    ),
+                    deleteUseCase: DeleteEnrolledMemberUseCase(
+                        identityManagement: identityServiceLoader,
+                        memoryStore: memberMemoryStore
+                    ),
                     onBeforeMemoryMutation: {
                         await simulationModel.prepareForMemberMemoryMutation()
                     },
                     onAfterMemoryMutation: {
-                        await simulationModel.restartContinuousExperience()
+                        // Keep the continuous camera loop paused while the
+                        // unified Settings sheet remains open; ContentView
+                        // resumes on sheet dismissal when awake.
+                    },
+                    onIdentityGalleryChanged: {
+                        await simulationModel.refreshEnrollmentSummary()
                     }
                 )
 #else
@@ -358,11 +525,17 @@ struct AppCompositionFactory {
                 }
             )
             let memberMemoryManagementModel: MemberMemoryManagementModel? = nil
+            let calendarAutomationModel: CalendarAutomationModel? = nil
 #endif
+            let diagnosticLogExportModel = makeDiagnosticLogExportModel(
+                environment: environment
+            )
             return .live(
                 setupModel: setupModel,
                 simulationModel: simulationModel,
-                memberMemoryManagementModel: memberMemoryManagementModel
+                memberMemoryManagementModel: memberMemoryManagementModel,
+                calendarAutomationModel: calendarAutomationModel,
+                diagnosticLogExportModel: diagnosticLogExportModel
             )
         } catch {
             // A validated plan should always contain one of the approved
@@ -372,6 +545,26 @@ struct AppCompositionFactory {
                 message: AppRuntimeConfiguration.liveUnavailableMessage
             )
         }
+    }
+
+    private static func makeDiagnosticLogExportModel(
+        environment: AppRuntimeEnvironment
+    ) -> DiagnosticLogExportModel {
+        let appVersion = Bundle.main.object(
+            forInfoDictionaryKey: "CFBundleShortVersionString"
+        ) as? String ?? "unknown"
+        let buildNumber = Bundle.main.object(
+            forInfoDictionaryKey: "CFBundleVersion"
+        ) as? String ?? "unknown"
+        let useCase = ExportDiagnosticLogUseCase(
+            port: OSLogDiagnosticLogExporter(),
+            metadata: DiagnosticLogExportMetadata(
+                appVersion: appVersion,
+                buildNumber: buildNumber,
+                environment: environment.rawValue
+            )
+        )
+        return DiagnosticLogExportModel(useCase: useCase)
     }
 }
 
@@ -397,17 +590,53 @@ struct LumiAppApp: App {
         switch destination {
         case let .mock(simulationModel):
             MockCompositionRootView(simulationModel: simulationModel)
-        case let .live(setupModel, simulationModel, memberMemoryManagementModel):
+        case let .live(
+            setupModel,
+            simulationModel,
+            memberMemoryManagementModel,
+            calendarAutomationModel,
+            diagnosticLogExportModel
+        ):
             LiveCompositionRootView(
                 setupModel: setupModel,
                 simulationModel: simulationModel,
-                memberMemoryManagementModel: memberMemoryManagementModel
+                memberMemoryManagementModel: memberMemoryManagementModel,
+                calendarAutomationModel: calendarAutomationModel,
+                diagnosticLogExportModel: diagnosticLogExportModel
             )
         case let .unavailable(message):
             AppCompositionUnavailableView(message: message)
         }
     }
 }
+
+@MainActor
+private final class LiveCalendarIdleBox: Sendable {
+    private weak var simulationModel: SessionSimulationModel?
+
+    func attach(_ model: SessionSimulationModel) {
+        simulationModel = model
+    }
+
+    func isAssistantIdle() -> Bool {
+        simulationModel?.assistantState == .idle
+    }
+}
+
+#if LUMI_LIVE
+@MainActor
+private final class LiveSimulationRefreshBox: Sendable {
+    private weak var simulationModel: SessionSimulationModel?
+
+    func attach(_ model: SessionSimulationModel) {
+        simulationModel = model
+    }
+
+    func refreshEnrolledMemberCount() async {
+        await simulationModel?.refreshEnrollmentSummary()
+    }
+}
+#endif
 
 /// Mock owns its session model directly and deliberately never enters setup
 /// routing or loads device authorization.
@@ -449,6 +678,8 @@ private struct LiveCompositionRootView: View {
     @State private var setupModel: DeviceSetupModel
     @StateObject private var simulationModel: SessionSimulationModel
     private let memberMemoryManagementModel: MemberMemoryManagementModel?
+    private let calendarAutomationModel: CalendarAutomationModel?
+    private let diagnosticLogExportModel: DiagnosticLogExportModel
     @State private var hasStartedSetupLoad = false
 #if DEBUG
     @State private var calibrationModel: DebugIdentityCalibrationModel
@@ -457,11 +688,15 @@ private struct LiveCompositionRootView: View {
     init(
         setupModel: DeviceSetupModel,
         simulationModel: SessionSimulationModel,
-        memberMemoryManagementModel: MemberMemoryManagementModel?
+        memberMemoryManagementModel: MemberMemoryManagementModel?,
+        calendarAutomationModel: CalendarAutomationModel?,
+        diagnosticLogExportModel: DiagnosticLogExportModel
     ) {
         _setupModel = State(initialValue: setupModel)
         _simulationModel = StateObject(wrappedValue: simulationModel)
         self.memberMemoryManagementModel = memberMemoryManagementModel
+        self.calendarAutomationModel = calendarAutomationModel
+        self.diagnosticLogExportModel = diagnosticLogExportModel
 #if DEBUG
         _calibrationModel = State(
             initialValue: AppIdentityCalibrationComposition.makeModel()
@@ -470,20 +705,31 @@ private struct LiveCompositionRootView: View {
     }
 
     var body: some View {
-        AppRootView(setupModel: setupModel) {
+        AppRootView(
+            setupModel: setupModel,
+            showsFloatingResetButton: !simulationModel.supportsContinuousExperience
+        ) {
 #if DEBUG
             ContentView(
                 simulationModel: simulationModel,
                 calibrationModel: calibrationModel,
-                memberMemoryManagementModel: memberMemoryManagementModel
+                memberMemoryManagementModel: memberMemoryManagementModel,
+                calendarAutomationModel: calendarAutomationModel,
+                diagnosticLogExportModel: diagnosticLogExportModel,
+                onConfirmDeviceReset: {
+                    await setupModel.confirmReset()
+                }
             )
 #else
             ContentView(
                 simulationModel: simulationModel,
-                memberMemoryManagementModel: memberMemoryManagementModel
+                memberMemoryManagementModel: memberMemoryManagementModel,
+                calendarAutomationModel: calendarAutomationModel,
+                diagnosticLogExportModel: diagnosticLogExportModel
             )
 #endif
         }
+        .preferredColorScheme(.light)
         .task {
             guard !hasStartedSetupLoad else { return }
             hasStartedSetupLoad = true

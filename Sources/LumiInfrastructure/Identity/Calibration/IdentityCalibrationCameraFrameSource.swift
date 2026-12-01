@@ -1,5 +1,3 @@
-#if DEBUG
-
 import Foundation
 import LumiApplication
 
@@ -247,5 +245,3 @@ private actor IdentityCalibrationStreamCursor {
         pending = nil
     }
 }
-
-#endif

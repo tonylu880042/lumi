@@ -184,6 +184,9 @@ struct AppRootRoutingTests {
             AppOverlayLayout.deviceSetupControl
                 != AppOverlayLayout.sessionControls
         )
+        #expect(AppOverlayLayout.memberMemoryControl != AppOverlayLayout.deviceSetupControl)
+        #expect(AppOverlayLayout.memberMemoryControl != AppOverlayLayout.sessionControls)
+        #expect(AppOverlayLayout.memberMemoryControl != AppOverlayLayout.identityCalibrationControl)
 
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

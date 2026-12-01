@@ -32,9 +32,9 @@ protocol SFaceCoreMLInferenceDriver: Sendable {
     func predict(values: [Float]) async throws -> [Float]
 }
 
-/// Packs an aligned BGRA face, invokes SFace, and returns a normalized vector.
+/// Packs an aligned BGRA face, invokes AdaFace IR-18, and returns a normalized 512D vector.
 struct SFaceCoreMLInference: Sendable {
-    static let modelVersion = "sface-opencv-zoo-4.10.0-fp32"
+    static let modelVersion = "adaface-ir18-webface4m-fp16"
 
     private let driver: any SFaceCoreMLInferenceDriver
 
@@ -58,7 +58,7 @@ struct SFaceCoreMLInference: Sendable {
         try Task.checkCancellation()
 
         do {
-            let values = try Self.rgbNCHWValues(from: face)
+            let values = try Self.normalizedBGRNCHWValues(from: face)
             try Task.checkCancellation()
             let rawValues = try await driver.predict(values: values)
             try Task.checkCancellation()
@@ -81,7 +81,7 @@ struct SFaceCoreMLInference: Sendable {
         }
     }
 
-    private static func rgbNCHWValues(
+    private static func normalizedBGRNCHWValues(
         from face: SFaceAlignedFace
     ) throws(SFaceCoreMLInferenceError) -> [Float] {
         let width = SFaceAlignedFace.outputWidth
@@ -106,17 +106,21 @@ struct SFaceCoreMLInference: Sendable {
                 }
 #if canImport(Accelerate)
                 let length = vDSP_Length(planeSize)
-                // Camera/SFaceAlignedFace bytes are BGRA; SFace's official
-                // OpenCV path sends RGB after swapRB=true.
-                vDSP_vfltu8(sourceBase.advanced(by: 2), 4, destinationBase, 1, length)
+                // Camera/SFaceAlignedFace bytes are BGRA; AdaFace expects BGR
+                // normalized via (x - 127.5) / 127.5 = x * (1 / 127.5) - 1.0.
+                vDSP_vfltu8(sourceBase, 4, destinationBase, 1, length)
                 vDSP_vfltu8(sourceBase.advanced(by: 1), 4, destinationBase.advanced(by: planeSize), 1, length)
-                vDSP_vfltu8(sourceBase, 4, destinationBase.advanced(by: planeSize * 2), 1, length)
+                vDSP_vfltu8(sourceBase.advanced(by: 2), 4, destinationBase.advanced(by: planeSize * 2), 1, length)
+                var scale: Float = 1.0 / 127.5
+                var bias: Float = -1.0
+                vDSP_vsmsa(destinationBase, 1, &scale, &bias, destinationBase, 1, vDSP_Length(totalCount))
 #else
+                let invStd: Float = 1.0 / 127.5
                 for index in 0..<planeSize {
                     let pixelOffset = index * 4
-                    destinationBase[index] = Float(sourceBase[pixelOffset + 2])
-                    destinationBase[planeSize + index] = Float(sourceBase[pixelOffset + 1])
-                    destinationBase[planeSize * 2 + index] = Float(sourceBase[pixelOffset])
+                    destinationBase[index] = Float(sourceBase[pixelOffset]) * invStd - 1.0
+                    destinationBase[planeSize + index] = Float(sourceBase[pixelOffset + 1]) * invStd - 1.0
+                    destinationBase[planeSize * 2 + index] = Float(sourceBase[pixelOffset + 2]) * invStd - 1.0
                 }
 #endif
                 initializedCount = totalCount
@@ -324,7 +328,7 @@ actor SFaceCoreMLModelDriver: SFaceCoreMLInferenceDriver {
 }
 
 private enum SFaceCoreMLInferenceContract {
-    static let inputName = "data"
+    static let inputName = "input"
     static let inputNames = Set([inputName])
     static let inputShape = [1, 3, 112, 112]
     static let inputCount = inputShape.reduce(1, *)
@@ -332,7 +336,7 @@ private enum SFaceCoreMLInferenceContract {
 
     static let outputName = "embedding"
     static let outputNames = Set([outputName])
-    static let outputShape = [1, 128]
+    static let outputShape = [1, 512]
     static let outputCount = outputShape.reduce(1, *)
 
     static func exactIntegers(_ values: [NSNumber]) -> [Int]? {

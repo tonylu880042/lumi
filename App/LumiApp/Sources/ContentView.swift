@@ -12,8 +12,10 @@ struct ContentView: View {
     @AppStorage(LumiHomeViewIntent.hintsStorageKey)
     private var showsApplicationHints = LumiHomeViewIntent.showsHintsByDefault
     @State private var isHomeSettingsPresented = false
-    @State private var isMemberMemoryManagementPresented = false
     private let memberMemoryManagementModel: MemberMemoryManagementModel?
+    private let calendarAutomationModel: CalendarAutomationModel?
+    private let diagnosticLogExportModel: DiagnosticLogExportModel?
+    private let onConfirmDeviceReset: (@MainActor () async -> Void)?
 
 #if DEBUG
     private let calibrationModel: DebugIdentityCalibrationModel?
@@ -39,10 +41,16 @@ struct ContentView: View {
 
     init(
         simulationModel: SessionSimulationModel,
-        memberMemoryManagementModel: MemberMemoryManagementModel? = nil
+        memberMemoryManagementModel: MemberMemoryManagementModel? = nil,
+        calendarAutomationModel: CalendarAutomationModel? = nil,
+        diagnosticLogExportModel: DiagnosticLogExportModel? = nil,
+        onConfirmDeviceReset: (@MainActor () async -> Void)? = nil
     ) {
         self._simulationModel = ObservedObject(wrappedValue: simulationModel)
         self.memberMemoryManagementModel = memberMemoryManagementModel
+        self.calendarAutomationModel = calendarAutomationModel
+        self.diagnosticLogExportModel = diagnosticLogExportModel
+        self.onConfirmDeviceReset = onConfirmDeviceReset
 #if DEBUG
         self.calibrationModel = nil
 #endif
@@ -52,11 +60,17 @@ struct ContentView: View {
     init(
         simulationModel: SessionSimulationModel,
         calibrationModel: DebugIdentityCalibrationModel,
-        memberMemoryManagementModel: MemberMemoryManagementModel? = nil
+        memberMemoryManagementModel: MemberMemoryManagementModel? = nil,
+        calendarAutomationModel: CalendarAutomationModel? = nil,
+        diagnosticLogExportModel: DiagnosticLogExportModel? = nil,
+        onConfirmDeviceReset: (@MainActor () async -> Void)? = nil
     ) {
         self._simulationModel = ObservedObject(wrappedValue: simulationModel)
         self.calibrationModel = calibrationModel
         self.memberMemoryManagementModel = memberMemoryManagementModel
+        self.calendarAutomationModel = calendarAutomationModel
+        self.diagnosticLogExportModel = diagnosticLogExportModel
+        self.onConfirmDeviceReset = onConfirmDeviceReset
     }
 
     static func shouldShowCalibrationEntry(
@@ -120,6 +134,8 @@ struct ContentView: View {
                     Task {
                         await simulationModel.wakeUp()
                     }
+                } else if simulationModel.isAwake {
+                    simulationModel.rearmContinuousExperience()
                 }
             }
             .overlay(alignment: AppOverlayLayout.sessionControls.alignment) {
@@ -146,8 +162,11 @@ struct ContentView: View {
                     status: simulationModel.recognitionDisplayStatus,
                     greeting: simulationModel.visitorGreeting,
                     enrolledMemberCount: simulationModel.enrolledMemberCount,
+                    presenceGuidance: simulationModel.visitorPresenceGuidance,
                     showsApplicationHints: showsApplicationHints,
+                    calendarAutomationModel: calendarAutomationModel,
                     openSettings: {
+                        simulationModel.stopContinuousExperience()
                         isHomeSettingsPresented = true
                     }
                 )
@@ -219,37 +238,34 @@ struct ContentView: View {
                 .frame(
                     maxWidth: .infinity,
                     maxHeight: .infinity,
-                    alignment: .bottomLeading
+                    alignment: AppOverlayLayout.identityCalibrationControl.alignment
                 )
                 .accessibilityLabel("DEBUG 身份校準")
                 .accessibilityIdentifier("debug-identity-calibration")
             }
 #endif
-            if Self.shouldShowMemberMemoryManagementEntry(
-                hasManagementModel: memberMemoryManagementModel != nil,
-                supportsContinuousExperience: simulationModel.supportsContinuousExperience
-            ) {
-                Button {
-                    isMemberMemoryManagementPresented = true
-                } label: {
-                    Image(systemName: "person.crop.circle.badge.clock")
-                }
-                .buttonStyle(.bordered)
-                .padding(16)
-                .frame(
-                    maxWidth: .infinity,
-                    maxHeight: .infinity,
-                    alignment: .topLeading
-                )
-                .accessibilityLabel("會員互動記憶")
-                .accessibilityIdentifier("member-memory-management-entry")
-            }
         }
-        .sheet(isPresented: $isHomeSettingsPresented) {
+        .sheet(
+            isPresented: $isHomeSettingsPresented,
+            onDismiss: {
+                Task {
+                    await simulationModel.refreshEnrollmentSummary()
+                    await simulationModel.resumeContinuousExperienceIfAwake()
+                }
+            }
+        ) {
             LumiHomeSettingsView(
-                showsApplicationHints: $showsApplicationHints
+                showsApplicationHints: $showsApplicationHints,
+                enrolledMemberCount: simulationModel.enrolledMemberCount,
+                memberMemoryManagementModel: Self.shouldShowMemberMemoryManagementEntry(
+                    hasManagementModel: memberMemoryManagementModel != nil,
+                    supportsContinuousExperience: simulationModel.supportsContinuousExperience
+                ) ? memberMemoryManagementModel : nil,
+                calendarAutomationModel: calendarAutomationModel,
+                diagnosticLogExportModel: diagnosticLogExportModel,
+                onConfirmDeviceReset: onConfirmDeviceReset
             )
-            .presentationDetents([.medium])
+            .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
 #if DEBUG
@@ -259,24 +275,12 @@ struct ContentView: View {
             }
         }
 #endif
-        .sheet(
-            isPresented: $isMemberMemoryManagementPresented,
-            onDismiss: {
-                // A reload happens in the management model after each
-                // successful mutation; dismissing leaves the model ready for
-                // the next Debug-Live operator visit.
-            }
-        ) {
-            if let memberMemoryManagementModel {
-                MemberMemoryManagementView(model: memberMemoryManagementModel)
-            }
-        }
         .task {
-            if !simulationModel.supportsContinuousExperience {
-                simulationModel.startContinuousExperience()
-            }
+            calendarAutomationModel?.startMonitoring()
+            await simulationModel.resumeContinuousExperienceIfAwake()
         }
         .onDisappear {
+            calendarAutomationModel?.stopMonitoring()
             simulationModel.stopContinuousExperience()
         }
         .onChange(of: rawAmplitude) { _, newValue in

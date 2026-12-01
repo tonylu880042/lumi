@@ -123,8 +123,20 @@ struct AppCompositionTests {
         let first = AppCompositionFactory().make(plan: plan)
         let second = AppCompositionFactory().make(plan: plan)
 
-        guard case let .live(firstSetup, firstSimulation, firstMemoryManagement) = first,
-              case let .live(secondSetup, secondSimulation, secondMemoryManagement) = second
+        guard case let .live(
+            firstSetup,
+            firstSimulation,
+            firstMemoryManagement,
+            _,
+            firstDiagnosticLogExport
+        ) = first,
+              case let .live(
+                  secondSetup,
+                  secondSimulation,
+                  secondMemoryManagement,
+                  _,
+                  secondDiagnosticLogExport
+              ) = second
         else {
             Issue.record("Production Live plan must build the Live destination")
             return
@@ -140,6 +152,9 @@ struct AppCompositionTests {
 #endif
         #expect(firstSetup !== secondSetup)
         #expect(firstSimulation !== secondSimulation)
+        #expect(firstDiagnosticLogExport !== secondDiagnosticLogExport)
+        #expect(firstDiagnosticLogExport.state == .idle)
+        #expect(secondDiagnosticLogExport.state == .idle)
         #expect(firstSetup.state == .loading)
         #expect(secondSetup.state == .loading)
 #if DEBUG && LUMI_LIVE
@@ -175,8 +190,9 @@ struct AppCompositionTests {
         )
         let capabilities = AppCompositionFactory.voiceToolCapabilities(for: plan)
 
-#if DEBUG && LUMI_LIVE
+#if LUMI_LIVE
         #expect(capabilities.enablesWeeklySummaryTool == false)
+        #expect(capabilities.enablesVisitorEnrollmentTools)
         #expect(capabilities.enablesMemberMemoryTool)
 #else
         #expect(capabilities.enablesMemberMemoryTool == false)
@@ -260,19 +276,19 @@ struct AppCompositionTests {
         )
     }
 
-    @Test("Release-Live remains disconnected from Preview and Production")
-    func releaseLiveBuildSettingRemainsUnconfigured() throws {
+    @Test("Release-Live points to Preview broker with TestFlight camera usage and team")
+    func releaseLiveBuildSettingTargetsTestFlightPreview() throws {
         let settings = try #require(appBuildSettings(named: "Release-Live"))
 
-        #expect(settings.contains("LUMI_BROKER_ENDPOINT = \"\";"))
-        #expect(settings.contains("LUMI_BROKER_ENVIRONMENT = production;"))
-        #expect(!settings.contains(deployedPreviewEndpoint))
+        #expect(settings.contains("LUMI_BROKER_ENDPOINT = \"\(deployedPreviewEndpoint)\";"))
+        #expect(settings.contains("LUMI_BROKER_ENVIRONMENT = preview;"))
+        #expect(settings.contains("DEVELOPMENT_TEAM = 85867ARTR8;"))
+        #expect(settings.contains("INFOPLIST_KEY_NSCameraUsageDescription"))
     }
 
     @Test("Compiled descriptor follows the selected build mode")
     func compiledDescriptorFollowsBuildMode() throws {
         #if LUMI_LIVE
-        #if DEBUG
         #expect(
             try AppRuntimeConfiguration.descriptor()
                 == .live(
@@ -280,11 +296,6 @@ struct AppCompositionTests {
                     brokerEndpoint: URL(string: deployedPreviewEndpoint)!
                 )
         )
-        #else
-        #expect(throws: AppRuntimeConfigurationError.missingBrokerEndpoint) {
-            try AppRuntimeConfiguration.descriptor()
-        }
-        #endif
         #else
         #expect(try AppRuntimeConfiguration.descriptor() == .mock)
         #endif
@@ -293,7 +304,6 @@ struct AppCompositionTests {
     @Test("Compiled composition plan follows the selected build mode")
     func compiledCompositionPlanFollowsBuildMode() {
         #if LUMI_LIVE
-        #if DEBUG
         #expect(
             AppRuntimeConfiguration.compositionPlan()
                 == .live(
@@ -301,14 +311,6 @@ struct AppCompositionTests {
                     brokerEndpoint: URL(string: deployedPreviewEndpoint)!
                 )
         )
-        #else
-        #expect(
-            AppRuntimeConfiguration.compositionPlan()
-                == .unavailable(
-                    message: AppRuntimeConfiguration.liveUnavailableMessage
-                )
-        )
-        #endif
         #else
         #expect(AppRuntimeConfiguration.compositionPlan() == .mock)
         #endif
@@ -515,6 +517,16 @@ private final class CompositionBuilderRecorder {
             let setupModel = DeviceSetupModel(
                 controller: DeviceAuthorizationController(store: InMemoryDeviceAuthorizationStore())
             )
+            let diagnosticLogExportModel = DiagnosticLogExportModel(
+                useCase: ExportDiagnosticLogUseCase(
+                    port: EmptyDiagnosticLogExportPort(),
+                    metadata: DiagnosticLogExportMetadata(
+                        appVersion: "1.0",
+                        buildNumber: "1",
+                        environment: "preview"
+                    )
+                )
+            )
             return .live(
                 setupModel: setupModel,
                 simulationModel: SessionSimulationModel(
@@ -522,7 +534,9 @@ private final class CompositionBuilderRecorder {
                     hardware: hardware,
                     identity: identity
                 ),
-                memberMemoryManagementModel: nil
+                memberMemoryManagementModel: nil,
+                calendarAutomationModel: nil,
+                diagnosticLogExportModel: diagnosticLogExportModel
             )
         case let .unavailable(message):
             return .unavailable(message: message)
@@ -534,4 +548,8 @@ private struct InMemoryDeviceAuthorizationStore: DeviceAuthorizationStore {
     func load() async throws -> DeviceAuthorizationToken? { nil }
     func save(_: DeviceAuthorizationToken) async throws {}
     func remove() async throws {}
+}
+
+private struct EmptyDiagnosticLogExportPort: DiagnosticLogExportPort {
+    func fetchRecentEntries(since: Date) async throws -> [DiagnosticLogEntry] { [] }
 }

@@ -52,6 +52,38 @@ struct PilotVisitorPresenceMonitorTests {
         #expect(await source.stopCount == 1)
     }
 
+    @Test("arrival skips masked faces, emits unmask guidance after 2 consecutive masked probes, and clears when unmasked")
+    func skipsMaskedVisitorAndEmitsGuidance() async throws {
+        let source = MaskAwarePresenceEvidenceSource(outcomes: [
+            .maskedFace, // 1st masked probe: no flicker yet
+            .absent,     // resets counter
+            .maskedFace, // 1st
+            .maskedFace, // 2nd -> emit .unmaskToRecognize
+            .maskedFace, // stays .unmaskToRecognize (no duplicate emission)
+            .absent,     // clears -> emit .none
+            .maskedFace, // 1st
+            .maskedFace, // 2nd -> emit .unmaskToRecognize
+            .usableFace, // unmasked! clears -> emit .none and returns
+        ])
+        let monitor = PilotVisitorPresenceMonitor(
+            source: source,
+            departureAbsenceDuration: .seconds(10)
+        )
+        let guidanceRecorder = GuidanceRecorder()
+
+        try await monitor.waitForVisitor { guidance in
+            await guidanceRecorder.record(guidance)
+        }
+
+        #expect(await guidanceRecorder.events == [
+            .unmaskToRecognize,
+            .none,
+            .unmaskToRecognize,
+            .none,
+        ])
+        #expect(await source.captureCount == 9)
+    }
+
     @Test("departure requires three continuous seconds without a usable face")
     func waitsForContinuousAbsence() async throws {
         let source = PresenceEvidenceSource(results: [
@@ -189,6 +221,131 @@ struct PilotVisitorPresenceMonitorTests {
         #expect(departureElapsed >= .milliseconds(50))
         #expect(await departureSource.captureCount == 3)
     }
+
+    @Test("departure returns after two consecutive different-person probes when quiet")
+    func confirmsPersonChangeWhenQuiet() async throws {
+        let departureCounter = DepartureCounter()
+        let source = IdentityProbingPresenceEvidenceSource(
+            faceResults: [true, true, true],
+            identityResults: [.differentPerson, .differentPerson]
+        )
+        let clock = SequencePresenceClock(values: [
+            .milliseconds(0),
+            .milliseconds(250),
+            .milliseconds(1250),
+        ])
+        let monitor = PilotVisitorPresenceMonitor(
+            source: source,
+            departureAbsenceDuration: .seconds(3),
+            clock: clock,
+            personChangeProbeInterval: .milliseconds(1250),
+            personChangeConfirmationCount: 2,
+            differentPersonSimilarityThreshold: 0.42,
+            onConfirmedDeparture: { await departureCounter.increment() }
+        )
+
+        try await monitor.waitForDeparture(allowsPersonChangeDetection: { true })
+
+        #expect(await source.identityProbeCount == 2)
+        #expect(await source.receivedThresholds == [0.42, 0.42])
+        #expect(await source.captureCount == 1)
+        #expect(await source.clearReferenceCount == 1)
+        #expect(await source.stopCount == 1)
+        #expect(await departureCounter.count == 1)
+    }
+
+    @Test("single different-person probe resets when followed by same person")
+    func resetsPersonChangeCountOnSamePerson() async throws {
+        let source = IdentityProbingPresenceEvidenceSource(
+            faceResults: [],
+            identityResults: [
+                .differentPerson,
+                .samePerson,
+                .differentPerson,
+                .differentPerson,
+            ]
+        )
+        let clock = SequencePresenceClock(values: [
+            .milliseconds(0),
+            .milliseconds(1250),
+            .milliseconds(2500),
+            .milliseconds(3750),
+        ])
+        let monitor = PilotVisitorPresenceMonitor(
+            source: source,
+            departureAbsenceDuration: .seconds(3),
+            clock: clock,
+            personChangeProbeInterval: .milliseconds(1250),
+            personChangeConfirmationCount: 2
+        )
+
+        try await monitor.waitForDeparture(allowsPersonChangeDetection: { true })
+
+        #expect(await source.identityProbeCount == 4)
+        #expect(await source.captureCount == 0)
+        #expect(await source.clearReferenceCount == 1)
+    }
+
+    @Test("person-change probes pause while assistant is speaking or thinking")
+    func pausesPersonChangeWhileAssistantIsBusy() async throws {
+        let allowGate = SequenceBoolGate(values: [false, false, true, true])
+        let source = IdentityProbingPresenceEvidenceSource(
+            faceResults: [true, true],
+            identityResults: [.differentPerson, .differentPerson]
+        )
+        let clock = SequencePresenceClock(values: [
+            .milliseconds(0),
+            .milliseconds(1500),
+            .milliseconds(3000),
+            .milliseconds(4250),
+        ])
+        let monitor = PilotVisitorPresenceMonitor(
+            source: source,
+            departureAbsenceDuration: .seconds(3),
+            clock: clock,
+            personChangeProbeInterval: .milliseconds(1250),
+            personChangeConfirmationCount: 2
+        )
+
+        try await monitor.waitForDeparture(allowsPersonChangeDetection: {
+            await allowGate.next()
+        })
+
+        #expect(await source.captureCount == 2)
+        #expect(await source.identityProbeCount == 2)
+        #expect(await source.clearReferenceCount == 1)
+    }
+
+    @Test("continuous absence still confirms departure when person-change detection is enabled")
+    func confirmsAbsenceWithPersonChangeEnabled() async throws {
+        let source = IdentityProbingPresenceEvidenceSource(
+            faceResults: [false, false],
+            identityResults: [.noUsableFace]
+        )
+        let clock = SequencePresenceClock(values: [
+            .seconds(0),
+            .seconds(1),
+            .seconds(3),
+        ])
+        let monitor = PilotVisitorPresenceMonitor(
+            source: source,
+            departureAbsenceDuration: .seconds(3),
+            clock: clock,
+            personChangeProbeInterval: .milliseconds(1250),
+            personChangeConfirmationCount: 2
+        )
+
+        try await monitor.waitForDeparture(allowsPersonChangeDetection: { true })
+
+        #expect(await source.identityProbeCount == 1)
+        #expect(await source.captureCount == 2)
+        #expect(await source.clearReferenceCount == 1)
+    }
+
+    @Test("default departure absence threshold is 1.5 seconds")
+    func defaultDepartureAbsenceDurationIsOnePointFiveSeconds() {
+        #expect(PilotVisitorPresenceMonitor.defaultDepartureAbsenceDuration == .milliseconds(1500))
+    }
 }
 
 private actor StalledPresenceEvidenceSource: PilotVisitorPresenceEvidenceSource {
@@ -315,6 +472,91 @@ private enum PresenceTestError: Error {
 private actor DepartureCounter {
     private(set) var count = 0
     func increment() { count += 1 }
+}
+
+private actor SequenceBoolGate {
+    private var values: [Bool]
+
+    init(values: [Bool]) {
+        self.values = values
+    }
+
+    func next() -> Bool {
+        guard !values.isEmpty else { return true }
+        return values.removeFirst()
+    }
+}
+
+private actor IdentityProbingPresenceEvidenceSource:
+    PilotVisitorPresenceEvidenceSource
+{
+    private var faceResults: [Bool]
+    private var identityResults: [VisitorIdentityProbeResult]
+    private(set) var captureCount = 0
+    private(set) var identityProbeCount = 0
+    private(set) var clearReferenceCount = 0
+    private(set) var stopCount = 0
+    private(set) var receivedThresholds: [Double] = []
+
+    init(
+        faceResults: [Bool],
+        identityResults: [VisitorIdentityProbeResult]
+    ) {
+        self.faceResults = faceResults
+        self.identityResults = identityResults
+    }
+
+    func startCamera() async throws {}
+    func stopCamera() async { stopCount += 1 }
+
+    func captureUsableFace() async throws -> Bool {
+        captureCount += 1
+        guard !faceResults.isEmpty else { throw PresenceTestError.injected }
+        return faceResults.removeFirst()
+    }
+
+    func probeActiveVisitorIdentity(
+        differentPersonThreshold: Double
+    ) async throws -> VisitorIdentityProbeResult {
+        identityProbeCount += 1
+        receivedThresholds.append(differentPersonThreshold)
+        guard !identityResults.isEmpty else { throw PresenceTestError.injected }
+        return identityResults.removeFirst()
+    }
+
+    func clearActiveVisitorReference() async {
+        clearReferenceCount += 1
+    }
+}
+
+private actor GuidanceRecorder {
+    private(set) var events: [VisitorPresenceGuidance] = []
+
+    func record(_ guidance: VisitorPresenceGuidance) {
+        events.append(guidance)
+    }
+}
+
+private actor MaskAwarePresenceEvidenceSource: PilotVisitorPresenceEvidenceSource {
+    private var outcomes: [PresenceFaceProbeOutcome]
+    private(set) var captureCount = 0
+
+    init(outcomes: [PresenceFaceProbeOutcome]) {
+        self.outcomes = outcomes
+    }
+
+    func startCamera() async throws {}
+    func stopCamera() async {}
+
+    func captureUsableFace() async throws -> Bool {
+        try await capturePresenceFaceStatus() == .usableFace
+    }
+
+    func capturePresenceFaceStatus() async throws -> PresenceFaceProbeOutcome {
+        captureCount += 1
+        guard !outcomes.isEmpty else { throw PresenceTestError.injected }
+        return outcomes.removeFirst()
+    }
 }
 
 #endif

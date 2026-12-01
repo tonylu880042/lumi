@@ -28,7 +28,7 @@ __pycache__/
 # after checksum/provenance review; generated packages elsewhere stay ignored.
 !App/LumiApp/Resources/
 !App/LumiApp/Resources/Models/
-!App/LumiApp/Resources/Models/SFace.mlpackage/
-!App/LumiApp/Resources/Models/SFace.mlpackage/**
+!App/LumiApp/Resources/Models/AdaFaceIR18.mlpackage/
+!App/LumiApp/Resources/Models/AdaFaceIR18.mlpackage/**
 !App/LumiApp/Resources/Models/YuNet.mlpackage/
 !App/LumiApp/Resources/Models/YuNet.mlpackage/**

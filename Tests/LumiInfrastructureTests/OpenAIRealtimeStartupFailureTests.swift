@@ -22,9 +22,29 @@ struct OpenAIRealtimeStartupFailureTests {
         #expect(OpenAIRealtimeStartupFailure(classifying:
             OpenAIWebRTCTransportError.peerFailure) == .peer)
         #expect(OpenAIRealtimeStartupFailure(classifying:
-            OpenAIWebRTCTransportError.signalingRejected(statusCode: 401)) == .signalingRejected)
+            OpenAIWebRTCTransportError.signalingRejected(statusCode: 401)) == .signalingAuthorizationRejected)
         #expect(OpenAIRealtimeStartupFailure(classifying:
             OpenAIRealtimeAdapterError.connectionEndedBeforeReady) == .endedBeforeReady)
+    }
+
+    @Test("SDP rejection diagnostics separate request, authorization, rate and provider failures")
+    func classifiesSignalingRejections() {
+        let cases: [(Int, OpenAIRealtimeStartupFailure)] = [
+            (400, .signalingInvalidRequest),
+            (401, .signalingAuthorizationRejected),
+            (403, .signalingForbidden),
+            (429, .signalingRateLimited),
+            (500, .signalingProviderFailure),
+            (503, .signalingProviderFailure),
+            (418, .signalingRejected),
+            (Int.max, .signalingRejected),
+        ]
+        for (status, expected) in cases {
+            let event = OpenAIRealtimeStartupFailure(classifying:
+                OpenAIWebRTCTransportError.signalingRejected(statusCode: status))
+            #expect(event == expected)
+            #expect(Mirror(reflecting: event).children.isEmpty)
+        }
     }
 
     @Test("Arbitrary errors and signaling payloads cannot enter diagnostics")

@@ -5,6 +5,20 @@ import Testing
 
 @Suite("Member interaction memory use cases")
 struct MemberInteractionMemoryUseCaseTests {
+    @Test("automatic encounters do not enable optional exercise disclosures")
+    func automaticEncounterSessionDoesNotEnableExercise() async throws {
+        let now = date("2026-10-08T11:00:00+08:00")
+        let store = MemoryStoreFake(consent: .disabled, events: [])
+        let session = MemberInteractionMemorySession(
+            memberID: try MemberID(rawValue: "mandatory-encounters"),
+            sessionID: "first", initialRevision: 7,
+            exerciseMemoryEnabled: false, store: store
+        )
+        #expect(try await session.recordMeeting(at: now).wasAccepted)
+        #expect(try await session.recordExerciseDisclosure(.preparing, at: now).outcome == .rejected)
+        #expect(await session.currentExerciseState(at: now) == nil)
+        #expect(await store.events.count == 1)
+    }
     @Test("loads a policy snapshot only when independent memory consent is enabled")
     func loadsConsentedSnapshot() async throws {
         let memberID = try MemberID(rawValue: "member-memory")
@@ -63,7 +77,7 @@ struct MemberInteractionMemoryUseCaseTests {
         #expect(context.snapshot.weeklyMeetingDayCount == 1)
     }
 
-    @Test("does not expose events when the member has not granted memory consent")
+    @Test("observed encounters load without optional exercise-memory consent")
     func refusesUnconsentedSnapshot() async throws {
         let memberID = try MemberID(rawValue: "member-memory")
         let store = MemoryStoreFake(consent: .disabled, events: [])
@@ -73,8 +87,12 @@ struct MemberInteractionMemoryUseCaseTests {
             at: date("2026-09-18T12:00:00+08:00")
         )
 
-        #expect(result == .disabled)
-        #expect(await store.loadedBatchCount == 0)
+        guard case let .available(context) = result else {
+            Issue.record("Expected mandatory encounter context")
+            return
+        }
+        #expect(context.snapshot.arrivalWeeklyMeetingDayCount == 1)
+        #expect(await store.loadedBatchCount == 1)
     }
 
     @Test("records only an explicit completed-today disclosure")
@@ -170,6 +188,108 @@ struct MemberInteractionMemoryUseCaseTests {
         #expect(exercise.revision == 9)
         #expect(await store.events.count == 2)
     }
+
+    @Test("management profiles include each member's weekly observed meeting count")
+    func managementProfilesIncludeWeeklyMeetingCount() async throws {
+        let memberID = try MemberID(rawValue: "member-weekly")
+        let monday = date("2026-10-05T09:00:00+08:00")
+        let wednesday = date("2026-10-07T09:00:00+08:00")
+        let now = date("2026-10-07T12:00:00+08:00")
+        let store = MemoryStoreFake(
+            consent: .disabled,
+            events: [
+                MemberMemoryEvent(
+                    eventID: "meeting:mon",
+                    interactionID: "mon",
+                    kind: .meeting,
+                    source: .lumiObserved,
+                    recordedAt: monday,
+                    exerciseDisclosure: nil
+                ),
+                MemberMemoryEvent(
+                    eventID: "meeting:wed",
+                    interactionID: "wed",
+                    kind: .meeting,
+                    source: .lumiObserved,
+                    recordedAt: wednesday,
+                    exerciseDisclosure: nil
+                )
+            ]
+        )
+        let directory = ProfileDirectoryFake(profiles: [
+            MemberMemoryProfile(memberID: memberID, spokenLabel: "小美")
+        ])
+
+        let profiles = try await LoadMemberMemoryManagementProfilesUseCase(
+            store: store,
+            directory: directory
+        ).execute(at: now)
+
+        #expect(profiles.count == 1)
+        #expect(profiles.first?.weeklyMeetingDayCount == 2)
+    }
+
+    @Test("renaming an enrolled member validates spoken label before calling port")
+    func renameEnrolledMemberValidatesAndUpdates() async throws {
+        let memberID = try MemberID(rawValue: "member-rename")
+        let port = IdentityManagementPortFake()
+        let useCase = RenameEnrolledMemberUseCase(identityManagement: port)
+
+        try await useCase.execute(for: memberID, spokenLabel: "阿美")
+        let renamed = await port.renamedCalls
+        #expect(renamed.count == 1)
+        #expect(renamed.first?.0 == memberID)
+        #expect(renamed.first?.1 == "阿美")
+
+        await #expect(throws: MemberMemoryUseCaseError.invalidSpokenLabel) {
+            try await useCase.execute(for: memberID, spokenLabel: "   ")
+        }
+        #expect(await port.renamedCalls.count == 1)
+    }
+
+    @Test("deleting an enrolled member removes both face identity and interaction memory")
+    func deleteEnrolledMemberRemovesIdentityAndMemory() async throws {
+        let memberID = try MemberID(rawValue: "member-delete")
+        let store = MemoryStoreFake(consent: .disabled, events: [])
+        let port = IdentityManagementPortFake()
+        let useCase = DeleteEnrolledMemberUseCase(
+            identityManagement: port,
+            memoryStore: store
+        )
+
+        try await useCase.execute(for: memberID)
+
+        #expect(await port.deletedMemberIDs == [memberID])
+        #expect(await store.deletedMemoryMemberIDs == [memberID])
+    }
+}
+
+private actor ProfileDirectoryFake: MemberMemoryProfileDirectory {
+    let profiles: [MemberMemoryProfile]
+
+    init(profiles: [MemberMemoryProfile]) {
+        self.profiles = profiles
+    }
+
+    func memberMemoryProfiles() async throws -> [MemberMemoryProfile] {
+        profiles
+    }
+}
+
+private actor IdentityManagementPortFake: LocalMemberIdentityManagementPort {
+    private(set) var renamedCalls: [(MemberID, String)] = []
+    private(set) var deletedMemberIDs: [MemberID] = []
+
+    func updateSpokenLabel(
+        for memberID: MemberID,
+        address: VoiceMemberAddress
+    ) async throws {
+        renamedCalls.append((memberID, address.spokenLabel))
+    }
+
+    func deleteEnrolledMember(for memberID: MemberID) async throws {
+        deletedMemberIDs.append(memberID)
+    }
 }
 
 private actor MemoryStoreFake: MemberInteractionMemoryStore {
@@ -178,6 +298,7 @@ private actor MemoryStoreFake: MemberInteractionMemoryStore {
     private(set) var revision: UInt64
     let acceptedRevisionOverride: UInt64?
     private(set) var loadedBatchCount = 0
+    private(set) var deletedMemoryMemberIDs: [MemberID] = []
 
     init(
         consent: MemberMemoryConsentStatus,
@@ -222,6 +343,10 @@ private actor MemoryStoreFake: MemberInteractionMemoryStore {
     ) async throws {}
 
     func clearMemory(for _: MemberID) async throws {}
+
+    func deleteMemory(for memberID: MemberID) async throws {
+        deletedMemoryMemberIDs.append(memberID)
+    }
 
     func managementProfiles() async throws -> [MemberMemoryManagementProfile] { [] }
 }

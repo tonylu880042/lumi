@@ -5,8 +5,8 @@ import Testing
 
 @Suite("SFace Core ML inference", .serialized)
 struct SFaceCoreMLInferenceTests {
-    @Test("converts BGRA pixels to exact RGB NCHW and ignores alpha")
-    func convertsBGRAtoRGBNCHWAndIgnoresAlpha() async throws {
+    @Test("converts BGRA pixels to exact normalized BGR NCHW in [-1, 1] and ignores alpha")
+    func convertsBGRAtoNormalizedBGRNCHWAndIgnoresAlpha() async throws {
         let first = try makeAlignedFace(alpha: { x, y in
             UInt8((x + y) & 0xFF)
         })
@@ -25,21 +25,23 @@ struct SFaceCoreMLInferenceTests {
         let secondValues = try #require(await secondDriver.receivedValues)
         #expect(firstValues == secondValues)
         #expect(firstValues.count == Self.inputCount)
-        #expect(firstValues == Self.expectedRGBValues)
+        for (actual, expected) in zip(firstValues, Self.expectedNormalizedBGRValues) {
+            #expect(abs(actual - expected) < 0.000_01)
+        }
     }
 
-    @Test("normalizes exactly 128 outputs and preserves the SFace model version")
+    @Test("normalizes exactly 512 outputs and preserves the AdaFace IR-18 model version")
     func normalizesOutputAndUsesPinnedModelVersion() async throws {
         let driver = RecordingDriver(
-            outputs: [3, 4] + Array(repeating: Float.zero, count: 126)
+            outputs: [3, 4] + Array(repeating: Float.zero, count: 510)
         )
         let inference = SFaceCoreMLInference(driver: driver)
 
         let embedding = try await inference.embedding(for: makeAlignedFace())
 
         #expect(embedding.modelVersion == SFaceCoreMLInference.modelVersion)
-        #expect(embedding.modelVersion == "sface-opencv-zoo-4.10.0-fp32")
-        #expect(embedding.components.count == 128)
+        #expect(embedding.modelVersion == "adaface-ir18-webface4m-fp16")
+        #expect(embedding.components.count == 512)
         #expect(abs(embedding.components[0] - 0.6) < 0.000_001)
         #expect(abs(embedding.components[1] - 0.8) < 0.000_001)
         #expect(embedding.components.dropFirst(2).allSatisfy { $0 == 0 })
@@ -48,9 +50,9 @@ struct SFaceCoreMLInferenceTests {
     @Test("rejects malformed, non-finite, and zero output vectors")
     func rejectsMalformedOutputs() async throws {
         let malformed: [[Float]] = [
-            Array(repeating: 1, count: 127),
-            [Float.nan] + Array(repeating: 1, count: 127),
-            Array(repeating: Float.zero, count: 128)
+            Array(repeating: 1, count: 511),
+            [Float.nan] + Array(repeating: 1, count: 511),
+            Array(repeating: Float.zero, count: 512)
         ]
 
         for output in malformed {
@@ -151,7 +153,7 @@ struct SFaceCoreMLInferenceTests {
             array: array
         )
 
-        #expect(values == (0..<128).map(Float.init))
+        #expect(values == (0..<512).map(Float.init))
     }
 
     @Test("keeps the facade, error, and embedding Sendable")
@@ -169,15 +171,43 @@ struct SFaceCoreMLInferenceTests {
         )
     }
 
+    @Test("compiles and executes the bundled AdaFaceIR18 Core ML package")
+    func executesBundledAdaFaceModelPackage() async throws {
+        let repositoryRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let packageURL = repositoryRoot
+            .appendingPathComponent("App/LumiApp/Resources/Models/AdaFaceIR18.mlpackage")
+        let compiledURL = try await MLModel.compileModel(at: packageURL)
+        defer { try? FileManager.default.removeItem(at: compiledURL) }
+        let model = try await MLModel.load(
+            contentsOf: compiledURL,
+            configuration: MLModelConfiguration()
+        )
+        let inference = try SFaceCoreMLInference(model: model)
+
+        let embedding = try await inference.embedding(for: makeAlignedFace())
+
+        #expect(embedding.modelVersion == "adaface-ir18-webface4m-fp16")
+        #expect(embedding.components.count == 512)
+        let allFinite = embedding.components.allSatisfy(\.isFinite)
+        #expect(allFinite)
+        let normSquared = embedding.components.reduce(Float.zero) { $0 + $1 * $1 }
+        #expect(abs(normSquared - 1.0) < 0.001)
+    }
+
     private static let inputPlaneSize = 112 * 112
     private static let inputCount = inputPlaneSize * 3
     private static let normalizedFixture = [
         Float(1), Float(0)
-    ] + Array(repeating: Float.zero, count: 126)
-    private static let expectedRGBValues =
-        Array(repeating: Float(33), count: inputPlaneSize)
-        + Array(repeating: Float(22), count: inputPlaneSize)
-        + Array(repeating: Float(11), count: inputPlaneSize)
+    ] + Array(repeating: Float.zero, count: 510)
+    private static let expectedNormalizedBGRValues =
+        Array(repeating: (Float(11) - 127.5) / 127.5, count: inputPlaneSize)
+        + Array(repeating: (Float(22) - 127.5) / 127.5, count: inputPlaneSize)
+        + Array(repeating: (Float(33) - 127.5) / 127.5, count: inputPlaneSize)
 
     private func makeAlignedFace(
         alpha: (Int, Int) -> UInt8 = { _, _ in 255 }
@@ -233,20 +263,20 @@ struct SFaceCoreMLInferenceTests {
     }
 
     private func makePaddedOutputArray() throws -> MLMultiArray {
-        let physicalCount = 256
+        let physicalCount = 1024
         let buffer = UnsafeMutablePointer<Float>.allocate(capacity: physicalCount)
         for index in 0..<physicalCount {
             buffer[index] = -999
         }
-        for index in 0..<128 {
+        for index in 0..<512 {
             buffer[index * 2] = Float(index)
         }
 
         return try MLMultiArray(
             dataPointer: UnsafeMutableRawPointer(buffer),
-            shape: [1, 128],
+            shape: [1, 512],
             dataType: .float32,
-            strides: [256, 2],
+            strides: [1024, 2],
             deallocator: { pointer in
                 pointer.assumingMemoryBound(to: Float.self).deallocate()
             }

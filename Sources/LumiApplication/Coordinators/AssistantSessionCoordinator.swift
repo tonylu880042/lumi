@@ -72,11 +72,18 @@ private enum PreparedVoiceToolCallRunner: Sendable {
     }
 }
 
+private struct IdentityRecognitionPreparation: Sendable {
+    let result: RecognitionResult
+    let memorySession: MemberInteractionMemorySession?
+    let memoryContext: VoiceMemberMemoryContext?
+}
+
 private struct VoiceStartPreparation: Sendable {
     let events: AsyncStream<VoiceSessionEvent>
     let toolRunner: PreparedVoiceToolCallRunner?
     let memorySession: MemberInteractionMemorySession?
     let memoryContext: VoiceMemberMemoryContext?
+    let calendarResolution: StoreCalendarVisitResolution
 }
 
 /// Owns the active Phase 1 assistant session state and coordinates orientation.
@@ -91,11 +98,14 @@ public actor AssistantSessionCoordinator {
         VisitorEnrollmentToolCallSessionConfiguration?
     private let memberMemoryConfiguration:
         MemberInteractionMemorySessionConfiguration?
+    private let calendarVisitResolver:
+        (@Sendable (MemberID?, MemberVisitGreetingStage) async -> StoreCalendarVisitResolution)?
     private let reducer: AssistantStateReducer
 
     public private(set) var state: AssistantState
     public private(set) var recognitionResult: RecognitionResult?
     public private(set) var voiceRequiresRetry: Bool
+    public private(set) var activeCalendarResolution: StoreCalendarVisitResolution = .standard
 
     private var nextSubscriberID: UInt64 = 0
     private var subscribers: [UInt64: AsyncStream<AssistantState>.Continuation] = [:]
@@ -119,7 +129,7 @@ public actor AssistantSessionCoordinator {
     private var ending = false
     private var orientationOperation: Task<Void, Error>?
     private var orientationOperationGeneration: UInt64?
-    private var identityOperation: Task<RecognitionResult, Error>?
+    private var identityOperation: Task<IdentityRecognitionPreparation, Error>?
     private var identityOperationGeneration: UInt64?
     private var voiceStartOperation: Task<VoiceStartPreparation, Error>?
     private var voiceStartOperationGeneration: UInt64?
@@ -130,8 +140,6 @@ public actor AssistantSessionCoordinator {
     private var assistantOutputIsActive = false
     private var memberMemorySession: MemberInteractionMemorySession?
     private var memberMemoryContext: VoiceMemberMemoryContext?
-    private var memberMemoryMeetingRecorded = false
-    private var memberMemoryMeetingWriteInFlight = false
     private var memberMemoryMutationInProgress = false
 
     public init(
@@ -143,7 +151,9 @@ public actor AssistantSessionCoordinator {
         voiceToolCallConfiguration: VoiceToolCallSessionConfiguration? = nil,
         visitorEnrollmentToolCallConfiguration:
             VisitorEnrollmentToolCallSessionConfiguration? = nil,
-        memberMemoryConfiguration: MemberInteractionMemorySessionConfiguration? = nil
+        memberMemoryConfiguration: MemberInteractionMemorySessionConfiguration? = nil,
+        calendarVisitResolver:
+            (@Sendable (MemberID?, MemberVisitGreetingStage) async -> StoreCalendarVisitResolution)? = nil
     ) {
         self.hardware = hardware
         self.identity = identity
@@ -153,10 +163,12 @@ public actor AssistantSessionCoordinator {
         self.visitorEnrollmentToolCallConfiguration =
             visitorEnrollmentToolCallConfiguration
         self.memberMemoryConfiguration = memberMemoryConfiguration
+        self.calendarVisitResolver = calendarVisitResolver
         self.reducer = AssistantStateReducer()
         self.state = .idle
         self.recognitionResult = nil
         self.voiceRequiresRetry = false
+        self.activeCalendarResolution = .standard
     }
 
     /// Returns an independent read-only stream that starts with the current state.
@@ -337,8 +349,13 @@ public actor AssistantSessionCoordinator {
 
         let generation = sessionGeneration
         let identity = identity
-        let operation = Task<RecognitionResult, Error> {
-            try await identity.recognizeCurrentVisitor()
+        let memoryConfiguration = memberMemoryConfiguration
+        let operation = Task<IdentityRecognitionPreparation, Error> {
+            let result = try await identity.recognizeCurrentVisitor()
+            try Task.checkCancellation()
+            return try await Self.prepareRecognizedMeeting(
+                result: result, configuration: memoryConfiguration
+            )
         }
         identityOperation = operation
         identityOperationGeneration = generation
@@ -346,7 +363,7 @@ public actor AssistantSessionCoordinator {
 
         do {
             try Task.checkCancellation()
-            let result = try await withTaskCancellationHandler(operation: {
+            let preparation = try await withTaskCancellationHandler(operation: {
                 try await operation.value
             }, onCancel: {
                 operation.cancel()
@@ -357,9 +374,11 @@ public actor AssistantSessionCoordinator {
             }
             try Task.checkCancellation()
 
-            _ = try transition(.identityResolved(result))
-            recognitionResult = result
-            return result
+            _ = try transition(.identityResolved(preparation.result))
+            recognitionResult = preparation.result
+            memberMemorySession = preparation.memorySession
+            memberMemoryContext = preparation.memoryContext
+            return preparation.result
         } catch {
             if generation != sessionGeneration || ending {
                 throw CancellationError()
@@ -367,6 +386,10 @@ public actor AssistantSessionCoordinator {
 
             if error is CancellationError || Task.isCancelled {
                 throw CancellationError()
+            }
+
+            if let error = error as? IdentityRecognitionError {
+                throw error
             }
 
             let fallback: RecognitionResult = .unknown
@@ -415,8 +438,6 @@ public actor AssistantSessionCoordinator {
             voiceSessionIsActive = false
             voiceWasStoppedForConversationEnd = false
             memberMemorySession = nil
-            memberMemoryMeetingRecorded = false
-            memberMemoryMeetingWriteInFlight = false
             return
         }
 
@@ -479,6 +500,9 @@ public actor AssistantSessionCoordinator {
         let toolConfiguration = voiceToolCallConfiguration
         let visitorToolConfiguration = visitorEnrollmentToolCallConfiguration
         let memoryConfiguration = memberMemoryConfiguration
+        let memorySession = memberMemorySession
+        let memoryContext = memberMemoryContext
+        let calendarVisitResolver = calendarVisitResolver
         let memoryNow: @Sendable () -> Date
         if let memoryConfiguration {
             memoryNow = memoryConfiguration.now
@@ -495,48 +519,43 @@ public actor AssistantSessionCoordinator {
                 memberAddress = nil
             }
 
-            var memorySession: MemberInteractionMemorySession?
-            var memoryContext: VoiceMemberMemoryContext?
-            if let memberID, let memoryConfiguration {
-                do {
-                    let now = memoryConfiguration.now()
-                    let loadResult = try await LoadMemberMemoryUseCase(
-                        store: memoryConfiguration.store
-                    ).execute(
-                        for: memberID,
-                        at: now
-                    )
-                    if case let .available(loaded) = loadResult {
-                        let initialExerciseDisclosureRecordedAt =
-                            loaded.snapshot.currentExerciseDisclosureRecordedAt
-                        let session = MemberInteractionMemorySession(
-                            memberID: memberID,
-                            sessionID: memoryConfiguration.sessionID(),
-                            initialRevision: loaded.revision,
-                            initialExerciseDisclosure:
-                                loaded.snapshot.currentExerciseDisclosure,
-                            initialExerciseDisclosureRecordedAt:
-                                initialExerciseDisclosureRecordedAt,
-                            store: memoryConfiguration.store
-                        )
-                        memorySession = session
-                        let exerciseState = await session.currentExerciseMemoryState(at: now)
-                        memoryContext = VoiceMemberMemoryContext(
-                            snapshot: loaded.snapshot,
-                            currentExerciseState: exerciseState,
-                            encounterAt: now
-                        )
-                    }
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    // Memory read failures degrade to the ordinary greeting;
-                    // the voice session itself remains available.
-                }
+            let visitStage: MemberVisitGreetingStage
+            if memoryContext?.departureWeeklyMeetingDayCount != nil {
+                visitStage = .departure
+            } else if memoryContext?.midVisitBufferWeeklyMeetingDayCount != nil {
+                visitStage = .midVisitBuffer
+            } else {
+                visitStage = .arrival
+            }
+
+            let calendarResolution: StoreCalendarVisitResolution
+            if let calendarVisitResolver {
+                calendarResolution = await calendarVisitResolver(memberID, visitStage)
+                try Task.checkCancellation()
+            } else {
+                calendarResolution = .standard
+            }
+
+            let effectiveVoiceMemoryContext: VoiceMemberMemoryContext?
+            if let memoryContext {
+                effectiveVoiceMemoryContext = memoryContext.withCalendarDirectives(
+                    calendarResolution.voiceDirectives
+                )
+            } else if calendarResolution.voiceDirectives.hasAnyOverride {
+                effectiveVoiceMemoryContext = VoiceMemberMemoryContext(
+                    highlight: nil,
+                    exerciseMemoryEnabled: false,
+                    calendarDirectives: calendarResolution.voiceDirectives
+                )
+            } else {
+                effectiveVoiceMemoryContext = nil
             }
 
             let events = await voice.eventUpdates()
             try Task.checkCancellation()
+            let suppressEnrollmentTools =
+                calendarResolution.voiceDirectives.isTrialDay
+                    || calendarResolution.voiceDirectives.isSilentMode
             let toolRunner: PreparedVoiceToolCallRunner?
             if let toolConfiguration, let memberID {
                 toolRunner = .returningMember(
@@ -544,7 +563,7 @@ public actor AssistantSessionCoordinator {
                         port: toolConfiguration.port,
                         memberID: memberID,
                         weeklySummaryUseCase: toolConfiguration.weeklySummaryUseCase,
-                        memorySession: memorySession,
+                        memorySession: memorySession?.exerciseMemoryEnabled == true ? memorySession : nil,
                         now: memoryNow,
                         memoryContextDidChange: { [weak self] disclosure, recordedAt in
                             await self?.applyMemberMemoryDisclosure(
@@ -555,7 +574,7 @@ public actor AssistantSessionCoordinator {
                         }
                     )
                 )
-            } else if context == .visitor, let visitorToolConfiguration {
+            } else if context == .visitor, !suppressEnrollmentTools, let visitorToolConfiguration {
                 toolRunner = .visitorEnrollment(
                     await VisitorEnrollmentToolCallSessionRunner.prepare(
                         port: visitorToolConfiguration.port,
@@ -570,13 +589,14 @@ public actor AssistantSessionCoordinator {
                 context: context,
                 direction: direction,
                 memberAddress: memberAddress,
-                memoryContext: memoryContext
+                memoryContext: effectiveVoiceMemoryContext
             )
             return VoiceStartPreparation(
                 events: events,
                 toolRunner: toolRunner,
                 memorySession: memorySession,
-                memoryContext: memoryContext
+                memoryContext: effectiveVoiceMemoryContext,
+                calendarResolution: calendarResolution
             )
         }
         voiceStartOperation = operation
@@ -598,8 +618,7 @@ public actor AssistantSessionCoordinator {
             voiceSessionIsActive = true
             memberMemorySession = preparation.memorySession
             memberMemoryContext = preparation.memoryContext
-            memberMemoryMeetingRecorded = false
-            memberMemoryMeetingWriteInFlight = false
+            activeCalendarResolution = preparation.calendarResolution
             voiceWasStoppedForConversationEnd = false
             assistantOutputHasStarted = false
             assistantOutputIsActive = false
@@ -716,8 +735,7 @@ public actor AssistantSessionCoordinator {
         recognitionResult = nil
         memberMemorySession = nil
         memberMemoryContext = nil
-        memberMemoryMeetingRecorded = false
-        memberMemoryMeetingWriteInFlight = false
+        activeCalendarResolution = .standard
         voiceRequiresRetry = false
         return state
     }
@@ -776,8 +794,13 @@ public actor AssistantSessionCoordinator {
         return pair.stream
     }
 
-    private var canEndWithoutTruncatingVoice: Bool {
+    /// Indicates whether Lumi is currently quiet and not in the middle of
+    /// active voice output, user speech, or response generation.
+    public var canEndWithoutTruncatingVoice: Bool {
         guard voiceSessionIsActive || voiceSessionStartInProgress else {
+            return true
+        }
+        if voiceRequiresRetry {
             return true
         }
         guard state == .speaking else { return false }
@@ -912,7 +935,7 @@ public actor AssistantSessionCoordinator {
             assistantOutputIsActive = false
             publishVoiceTurnCompletionReadiness()
         case .greetingCompleted:
-            await recordMemberMeetingIfNeeded(generation: generation)
+            break // Reliable recognition already recorded this encounter.
         case .conversationEndRequested:
             // Stop the provider before notifying App composition. This keeps
             // a provider close/retry from racing the return-home operation,
@@ -932,6 +955,7 @@ public actor AssistantSessionCoordinator {
             publishConversationEndRequest()
         case .failure:
             voiceRequiresRetry = true
+            publishVoiceTurnCompletionReadiness()
         case .authorizationRequired:
             publishAuthorizationRequired()
         case .assistantInterrupted:
@@ -951,32 +975,51 @@ public actor AssistantSessionCoordinator {
         }
     }
 
-    private func recordMemberMeetingIfNeeded(generation: UInt64) async {
-        guard generation == sessionGeneration,
-              !ending,
-              let memorySession = memberMemorySession,
-              memberMemoryContext != nil,
-              !memberMemoryMeetingRecorded,
-              !memberMemoryMeetingWriteInFlight
-        else { return }
-
-        memberMemoryMeetingWriteInFlight = true
-        defer { memberMemoryMeetingWriteInFlight = false }
-        let now = memberMemoryConfiguration?.now() ?? Date()
+    /// Save the reliable observation independently of provider startup or speech.
+    /// Keep the pre-write snapshot so today's count is included exactly once
+    /// and the first encounter cannot accidentally become a departure opener.
+    private static func prepareRecognizedMeeting(
+        result: RecognitionResult,
+        configuration: MemberInteractionMemorySessionConfiguration?
+    ) async throws -> IdentityRecognitionPreparation {
+        let fallback = IdentityRecognitionPreparation(
+            result: result, memorySession: nil, memoryContext: nil
+        )
+        guard case let .known(memberID, _) = result, let configuration else {
+            return fallback
+        }
         do {
-            let result = try await memorySession.recordMeeting(at: now)
-            guard generation == sessionGeneration, !ending else { return }
-            if result.wasAccepted {
-                memberMemoryMeetingRecorded = true
-            } else {
-                memberMemoryContext = nil
-                await voice.invalidateMemberMemoryContext()
-            }
+            let now = configuration.now()
+            let loadedResult = try await LoadMemberMemoryUseCase(store: configuration.store)
+                .execute(for: memberID, at: now)
+            guard case let .available(loaded) = loadedResult else { return fallback }
+            try Task.checkCancellation()
+            let session = MemberInteractionMemorySession(
+                memberID: memberID,
+                sessionID: configuration.sessionID(),
+                initialRevision: loaded.revision,
+                initialExerciseDisclosure: loaded.snapshot.currentExerciseDisclosure,
+                initialExerciseDisclosureRecordedAt: loaded.snapshot.currentExerciseDisclosureRecordedAt,
+                exerciseMemoryEnabled: loaded.exerciseMemoryEnabled,
+                store: configuration.store
+            )
+            let recorded = try await session.recordMeeting(at: now)
+            try Task.checkCancellation()
+            guard recorded.wasAccepted else { return fallback }
+            let exerciseState = await session.currentExerciseMemoryState(at: now)
+            return IdentityRecognitionPreparation(
+                result: result,
+                memorySession: session,
+                memoryContext: VoiceMemberMemoryContext(
+                    snapshot: loaded.snapshot, currentExerciseState: exerciseState,
+                    encounterAt: now, exerciseMemoryEnabled: loaded.exerciseMemoryEnabled
+                )
+            )
         } catch is CancellationError {
-            return
+            throw CancellationError()
         } catch {
-            // A failed memory write leaves the current conversation usable;
-            // it simply cannot claim that this meeting was remembered.
+            // Retain known identity on storage failure; do not invent a count.
+            return fallback
         }
     }
 

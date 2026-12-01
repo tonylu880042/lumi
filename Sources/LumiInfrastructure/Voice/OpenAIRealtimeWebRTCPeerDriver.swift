@@ -95,7 +95,10 @@ final class OpenAIRealtimeWebRTCPeerDriver:
     private var mediaIsEnabled = false
 
     private enum RemoteAudioPolicy {
-        static let gain = 2.0
+        // Matches the raw OpenAI marin stream (~-22.1 LUFS) to the bundled
+        // -18.0 LUFS RecordedVoice clips (+4.1 dB = 1.6x linear gain) inside
+        // the shared VoiceProcessingIO playout pipeline.
+        static let gain = 1.6
     }
 
     /// The factory is owned by this driver instance; no process-wide WebRTC

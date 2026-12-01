@@ -1,5 +1,16 @@
 # Lumi 會員互動記憶：見面紀錄與本人告知的運動狀態
 
+## Owner amendment — 2026-10-08
+
+Every reliably recognized enrolled member is recorded automatically before voice
+startup. Every new interaction announces the observed Monday–Sunday weekly count,
+including today once; same-date repeats never add a count. This supersedes the
+encounter consent gate, completed-greeting write timing and short-revisit count
+suppression below. Optional exercise-state memory keeps its independent consent.
+See [ADR-0021](decisions/ADR-0021-weekly-encounters-and-interview-reminders.md)
+for retention, clear/write races, departure priority and storage-failure handling.
+
+
 > 日期：2026-09-18
 > 狀態：產品規則已核准；Debug-Live 單機實作與自動化驗收已完成，真人中文口語與實機驗收待執行。
 > 核准日期：2026-09-18。使用者回覆「可以 但要此規則記錄在文件中」，確認本文件第 7 節的建議方案。

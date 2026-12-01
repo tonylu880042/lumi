@@ -213,6 +213,115 @@ struct CoreMLConversationalEnrollmentTests {
             try await departure.value
         }
     }
+
+    @Test("begin uses enrollment quality pipeline and spaces accepted samples without sleeping after rejections or final sample")
+    func beginUsesEnrollmentPipelineAndSpacesAcceptedSamples() async throws {
+        let embeddings = try [0, 1, 2].map(makeEmbedding)
+        let frameSource = EnrollmentFrameSource(frames: try makeFrames(count: 4))
+        let pipeline = QualityGatedEnrollmentEmbeddingPipeline(
+            enrollmentEmbeddings: [embeddings[0], nil, embeddings[1], embeddings[2]]
+        )
+        let store = RecordingConversationalEnrollmentStore()
+        let sleepRecorder = SleepDurationRecorder()
+        let service = CoreMLIdentityCalibrationService(
+            frameSource: frameSource,
+            embeddingPipeline: pipeline,
+            store: store,
+            visitorEnrollmentStore: store,
+            enrollmentSampleSpacing: .milliseconds(350),
+            enrollmentSampleSleeper: { duration in
+                await sleepRecorder.record(duration)
+            }
+        )
+
+        let result = try await service.begin(consentedAt: Date(timeIntervalSince1970: 100))
+
+        #expect(result == .samplesCaptured(3))
+        #expect(await pipeline.enrollmentRequestCount == 4)
+        #expect(await pipeline.standardRequestCount == 0)
+        #expect(await sleepRecorder.durations == [.milliseconds(350), .milliseconds(350)])
+    }
+
+    @Test("complete merges into existing member when pending centroid matches with high similarity and clear margin")
+    func completeMergesDuplicateIntoExistingMember() async throws {
+        let existingMember = try MemberID(rawValue: "existing-meiling")
+        let newAttemptMember = try MemberID(rawValue: "new-clone-uuid")
+        let existingEmbedding = try makeBlendedEmbedding(axisA: 0, weightA: 1.0, axisB: 1, weightB: 0.0)
+        // New samples under slightly different lighting/glasses (~0.92 cosine similarity to existing)
+        let pendingEmbeddings = [
+            try makeBlendedEmbedding(axisA: 0, weightA: 0.92, axisB: 1, weightB: 0.39),
+            try makeBlendedEmbedding(axisA: 0, weightA: 0.94, axisB: 2, weightB: 0.34),
+            try makeBlendedEmbedding(axisA: 0, weightA: 0.90, axisB: 3, weightB: 0.43),
+        ]
+        let frameSource = EnrollmentFrameSource(frames: try makeFrames(count: 3))
+        let pipeline = EnrollmentEmbeddingPipeline(embeddings: pendingEmbeddings)
+        let store = RecordingConversationalEnrollmentStore(
+            existingSamples: [
+                StoredFaceEmbeddingSample(memberID: existingMember, embedding: existingEmbedding)
+            ]
+        )
+        let service = CoreMLIdentityCalibrationService(
+            frameSource: frameSource,
+            embeddingPipeline: pipeline,
+            store: store,
+            visitorEnrollmentStore: store
+        )
+
+        #expect(try await service.begin(consentedAt: Date(timeIntervalSince1970: 100)) == .samplesCaptured(3))
+        try await service.complete(
+            memberID: newAttemptMember,
+            address: try VoiceMemberAddress(spokenLabel: "美玲"),
+            completedAt: Date(timeIntervalSince1970: 200)
+        )
+
+        #expect(await store.commits.isEmpty)
+        #expect(await store.merges.count == 1)
+        #expect(await store.merges.first?.existingMemberID == existingMember)
+        #expect(await store.merges.first?.embeddings == pendingEmbeddings)
+        #expect(await store.merges.first?.maxSamplesPerMember == 6)
+    }
+
+    @Test("complete creates a new member when existing candidates are ambiguous below merge margin")
+    func completeDoesNotMergeWhenCandidatesAreAmbiguous() async throws {
+        let memberA = try MemberID(rawValue: "member-a")
+        let memberB = try MemberID(rawValue: "member-b")
+        let newMember = try MemberID(rawValue: "new-member")
+        let pendingEmbeddings = [
+            try makeBlendedEmbedding(axisA: 0, weightA: 1.0, axisB: 1, weightB: 0.0),
+            try makeBlendedEmbedding(axisA: 0, weightA: 1.0, axisB: 2, weightB: 0.0),
+            try makeBlendedEmbedding(axisA: 0, weightA: 1.0, axisB: 3, weightB: 0.0),
+        ]
+        let store = RecordingConversationalEnrollmentStore(
+            existingSamples: [
+                // Member A: ~0.75 similarity; Member B: ~0.70 similarity (margin 0.05 < 0.12)
+                StoredFaceEmbeddingSample(
+                    memberID: memberA,
+                    embedding: try makeBlendedEmbedding(axisA: 0, weightA: 0.75, axisB: 4, weightB: 0.66)
+                ),
+                StoredFaceEmbeddingSample(
+                    memberID: memberB,
+                    embedding: try makeBlendedEmbedding(axisA: 0, weightA: 0.70, axisB: 5, weightB: 0.71)
+                ),
+            ]
+        )
+        let service = CoreMLIdentityCalibrationService(
+            frameSource: EnrollmentFrameSource(frames: try makeFrames(count: 3)),
+            embeddingPipeline: EnrollmentEmbeddingPipeline(embeddings: pendingEmbeddings),
+            store: store,
+            visitorEnrollmentStore: store
+        )
+
+        #expect(try await service.begin(consentedAt: Date(timeIntervalSince1970: 100)) == .samplesCaptured(3))
+        try await service.complete(
+            memberID: newMember,
+            address: try VoiceMemberAddress(spokenLabel: "小芸"),
+            completedAt: Date(timeIntervalSince1970: 200)
+        )
+
+        #expect(await store.merges.isEmpty)
+        #expect(await store.commits.count == 1)
+        #expect(await store.commits.first?.memberID == newMember)
+    }
 }
 
 private struct EnrollmentCommit: Equatable, Sendable {
@@ -223,15 +332,30 @@ private struct EnrollmentCommit: Equatable, Sendable {
     let embeddings: [FaceEmbedding]
 }
 
+private struct EnrollmentMerge: Equatable, Sendable {
+    let existingMemberID: MemberID
+    let fallbackAddress: VoiceMemberAddress
+    let consentedAt: Date
+    let completedAt: Date
+    let embeddings: [FaceEmbedding]
+    let maxSamplesPerMember: Int
+}
+
 private actor RecordingConversationalEnrollmentStore:
     IdentityCalibrationStore,
     VisitorEnrollmentStore
 {
     private let addresses: [MemberID: VoiceMemberAddress]
+    private let existingSamples: [StoredFaceEmbeddingSample]
     private(set) var commits: [EnrollmentCommit] = []
+    private(set) var merges: [EnrollmentMerge] = []
 
-    init(addresses: [MemberID: VoiceMemberAddress] = [:]) {
+    init(
+        addresses: [MemberID: VoiceMemberAddress] = [:],
+        existingSamples: [StoredFaceEmbeddingSample] = []
+    ) {
         self.addresses = addresses
+        self.existingSamples = existingSamples
     }
 
     func save(
@@ -240,11 +364,13 @@ private actor RecordingConversationalEnrollmentStore:
         createdAt: Date
     ) async throws {}
 
-    func sFaceSamples() async throws -> [StoredFaceEmbeddingSample] { [] }
+    func sFaceSamples() async throws -> [StoredFaceEmbeddingSample] { existingSamples }
 
     func sFaceSamples(
         for memberID: MemberID
-    ) async throws -> [StoredFaceEmbeddingSample] { [] }
+    ) async throws -> [StoredFaceEmbeddingSample] {
+        existingSamples.filter { $0.memberID == memberID }
+    }
 
     func deleteRecords(for memberID: MemberID) async throws {}
 
@@ -261,6 +387,24 @@ private actor RecordingConversationalEnrollmentStore:
             consentedAt: consentedAt,
             completedAt: completedAt,
             embeddings: embeddings
+        ))
+    }
+
+    func mergeVisitorEnrollmentSamples(
+        into existingMemberID: MemberID,
+        fallbackAddress: VoiceMemberAddress,
+        consentedAt: Date,
+        completedAt: Date,
+        embeddings: [FaceEmbedding],
+        maxSamplesPerMember: Int
+    ) async throws {
+        merges.append(EnrollmentMerge(
+            existingMemberID: existingMemberID,
+            fallbackAddress: fallbackAddress,
+            consentedAt: consentedAt,
+            completedAt: completedAt,
+            embeddings: embeddings,
+            maxSamplesPerMember: maxSamplesPerMember
         ))
     }
 
@@ -362,6 +506,35 @@ private actor EnrollmentEmbeddingPipeline: IdentityCalibrationEmbeddingProducing
     }
 }
 
+private actor QualityGatedEnrollmentEmbeddingPipeline: IdentityCalibrationEmbeddingProducing {
+    private var enrollmentEmbeddings: [FaceEmbedding?]
+    private(set) var standardRequestCount = 0
+    private(set) var enrollmentRequestCount = 0
+
+    init(enrollmentEmbeddings: [FaceEmbedding?]) {
+        self.enrollmentEmbeddings = enrollmentEmbeddings
+    }
+
+    func embedding(for frame: CameraFrame) async throws -> FaceEmbedding? {
+        standardRequestCount += 1
+        return nil
+    }
+
+    func enrollmentEmbedding(for frame: CameraFrame) async throws -> FaceEmbedding? {
+        enrollmentRequestCount += 1
+        guard !enrollmentEmbeddings.isEmpty else { throw IdentityCalibrationError.failed }
+        return enrollmentEmbeddings.removeFirst()
+    }
+}
+
+private actor SleepDurationRecorder {
+    private(set) var durations: [Duration] = []
+
+    func record(_ duration: Duration) {
+        durations.append(duration)
+    }
+}
+
 private func makeFrames(count: Int) throws -> [CameraFrame] {
     try (0..<count).map { marker in
         try CameraFrame(
@@ -385,8 +558,23 @@ private func makeFrame(byte: UInt8) throws -> CameraFrame {
 }
 
 private func makeEmbedding(axis: Int) throws -> FaceEmbedding {
-    var components = Array(repeating: Float.zero, count: 128)
+    var components = Array(repeating: Float.zero, count: SFaceEmbeddingRecordCodec.componentCount)
     components[axis] = 1
+    return try FaceEmbedding(
+        modelVersion: SFaceEmbeddingRecordCodec.modelVersion,
+        components: components
+    )
+}
+
+private func makeBlendedEmbedding(
+    axisA: Int,
+    weightA: Float,
+    axisB: Int,
+    weightB: Float
+) throws -> FaceEmbedding {
+    var components = Array(repeating: Float.zero, count: SFaceEmbeddingRecordCodec.componentCount)
+    components[axisA] = weightA
+    components[axisB] = weightB
     return try FaceEmbedding(
         modelVersion: SFaceEmbeddingRecordCodec.modelVersion,
         components: components

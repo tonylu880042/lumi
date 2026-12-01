@@ -6,6 +6,128 @@ import Testing
 
 @Suite("OpenAI Realtime adapter")
 struct OpenAIRealtimeAdapterTests {
+    @Test("stalled voice startup times out and permits a manual retry")
+    func stalledVoiceStartupCanBeRetried() async throws {
+        let source = TestClientSecretSource(secrets: [try makeSecret("first"), try makeSecret("second")])
+        let first = TestRealtimeTransport()
+        let second = TestRealtimeTransport()
+        let adapter = makeAdapter(source: source, factory: TestRealtimeTransportFactory(transports: [first, second]))
+        await #expect(throws: OpenAIRealtimeAdapterError.startTimedOut) {
+            try await adapter.start(context: .visitor)
+        }
+        let retry = Task { try await adapter.start(context: .visitor) }
+        try #require(await waitUntil(attempts: 4_096) { await second.connectCallCount == 1 })
+        await second.emit(.sessionCreated)
+        try await retry.value
+        await adapter.stop()
+    }
+    @Test("automatic weekly counts keep exercise-memory transport tools disabled")
+    func automaticCountKeepsExerciseToolsDisabled() async throws {
+        let now = Date()
+        let source = TestClientSecretSource(secrets: [try makeSecret("automatic-count")])
+        let transport = TestRealtimeTransport()
+        let adapter = makeAdapter(
+            source: source, factory: TestRealtimeTransportFactory(transports: [transport]),
+            enablesMemberMemoryTool: true, now: { now }
+        )
+        let start = Task {
+            try await adapter.start(
+                context: .returningMember, direction: .general, memberAddress: nil,
+                memoryContext: VoiceMemberMemoryContext(
+                    highlight: .seenToday, exerciseMemoryEnabled: false,
+                    arrivalWeeklyMeetingDayCount: 2, arrivalEncounterAt: now
+                )
+            )
+        }
+        try #require(await waitUntil(attempts: 4_096) { await transport.connectCallCount == 1 })
+        #expect(await transport.connectionMemberMemoryToolFlags == [false])
+        let configurations = await source.receivedConfigurations
+        #expect(configurations.first?.instructions.contains("這週已經來 2 次") == true)
+        #expect(configurations.first?.usesExternalGreeting == false)
+        await transport.emit(.sessionCreated)
+        try await start.value
+        await adapter.stop()
+    }
+    @Test("a rejected ephemeral credential is discarded for the next attempt only on HTTP 401", arguments: [401, 403, 429])
+    func rejectsUnauthorizedCredential(_ status: Int) async throws {
+        let rejected = try makeSecret("rejected-secret")
+        let source = TestClientSecretSource(secrets: [rejected, try makeSecret("new-secret")])
+        let failure = OpenAIWebRTCTransportError.signalingRejected(statusCode: status)
+        let first = TestRealtimeTransport(connectError: failure)
+        let second = TestRealtimeTransport()
+        let factory = TestRealtimeTransportFactory(transports: [first, second])
+        let adapter = makeAdapter(source: source, factory: factory)
+        await #expect(throws: failure) { try await adapter.start(context: .visitor) }
+        #expect(await source.rejectedSecrets == (status == 401 ? [rejected] : []))
+        #expect(await factory.makeCallCount == 1)
+
+        let retry = Task { try await adapter.start(context: .visitor) }
+        try #require(await waitUntil(attempts: 4_096) { await second.connectCallCount == 1 })
+        await second.emit(.sessionCreated)
+        try await retry.value
+        #expect(await source.callCount == 2)
+        await adapter.stop()
+    }
+
+    @Test("a delayed event from a stopped connection cannot affect the next visitor", arguments: [
+        OpenAIRealtimeProviderEvent.error,
+        .inputAudioSpeechStarted,
+        .sessionCreated,
+    ])
+    func delayedOldEventCannotAffectNextVisitor(_ oldEvent: OpenAIRealtimeProviderEvent) async throws {
+        let clock = TestClock(Date(timeIntervalSince1970: 1_800_000_000))
+        let first = TestRealtimeTransport(blockSendOn: 1, releasesSendOnClose: false)
+        let second = TestRealtimeTransport()
+        let adapter = makeAdapter(
+            source: TestClientSecretSource(secrets: [try makeSecret("old"), try makeSecret("new")]),
+            factory: TestRealtimeTransportFactory(transports: [first, second]),
+            enablesVisitorEnrollmentTools: true,
+            now: clock.now
+        )
+        let initial = Task {
+            try await adapter.start(
+                context: .returningMember, direction: .general, memberAddress: nil,
+                memoryContext: VoiceMemberMemoryContext(
+                    highlight: .frequentMeeting,
+                    currentExerciseDisclosure: .completedToday,
+                    currentExerciseDisclosureRecordedAt: clock.now()
+                )
+            )
+        }
+        try #require(await waitUntil(attempts: 4_096) { await first.connectCallCount == 1 })
+        await first.emit(.sessionCreated)
+        try await initial.value
+        clock.set(clock.now().addingTimeInterval(86_400))
+        await first.emit(oldEvent)
+        await first.waitUntilSendStarted()
+        // Join the old worker to test absence of late events deterministically,
+        // without exposing an additional production lifecycle API.
+        let oldWorker = try #require(
+            Mirror(reflecting: adapter).children.first { $0.label == "worker" }?.value
+                as? Task<Void, Never>
+        )
+        await adapter.stop()
+
+        let recorder = EventRecorder()
+        let observer = await observe(adapter: adapter, recorder: recorder)
+        let next = Task { try await adapter.start(context: .visitor) }
+        try #require(await waitUntil(attempts: 4_096) { await second.connectCallCount == 1 })
+        await second.emit(.sessionCreated)
+        try await next.value
+        await first.releaseSend()
+        await oldWorker.value
+
+        // Readiness still belongs to the new connection, including its tools.
+        try await adapter.sendToolResult(VoiceToolResult(
+            callID: "new-visitor-tool", payload: .failure(.invalidArguments)
+        ))
+        await second.emit(.outputAudioStarted)
+        try #require(await waitUntil(attempts: 4_096) { await recorder.events.contains(.assistantOutputStarted) })
+        #expect(await recorder.events == [.assistantOutputStarted])
+        await adapter.stop()
+        await observer.value
+    }
+
     @Test("start waits for readiness and broadcasts mapped voice events")
     func startWaitsForReadinessAndBroadcastsEvents() async throws {
         let source = TestClientSecretSource(secrets: [try makeSecret("ready-secret")])
@@ -1935,6 +2057,7 @@ private actor TestClientSecretSource: OpenAIRealtimeClientSecretSource {
     private var firstRequestContinuation: CheckedContinuation<Void, Never>?
     private var firstRequestReleased = false
     private(set) var callCount = 0
+    private(set) var rejectedSecrets: [OpenAIRealtimeClientSecret] = []
     private(set) var receivedConfigurations: [OpenAIRealtimeConfiguration] = []
 
     init(secrets: [OpenAIRealtimeClientSecret]) {
@@ -1950,6 +2073,10 @@ private actor TestClientSecretSource: OpenAIRealtimeClientSecretSource {
         firstRequestReleased = true
         firstRequestContinuation?.resume()
         firstRequestContinuation = nil
+    }
+
+    func rejectClientSecret(_ secret: OpenAIRealtimeClientSecret) async {
+        rejectedSecrets.append(secret)
     }
 
     func clientSecret(
@@ -2014,6 +2141,7 @@ private actor TestRealtimeTransport: OpenAIRealtimeTransport {
     private(set) var closeStarted = false
     private(set) var sentData: [Data] = []
     private let blockClose: Bool
+    private let releasesSendOnClose: Bool
     private var closeGateIsOpen = false
     private var closeWaiters: [CheckedContinuation<Void, Never>] = []
     private var continuation: AsyncStream<OpenAIRealtimeProviderEvent>.Continuation?
@@ -2026,13 +2154,15 @@ private actor TestRealtimeTransport: OpenAIRealtimeTransport {
         sendError: (any Error)? = nil,
         failSendOn: Int? = nil,
         blockSendOn: Int? = nil,
-        blockClose: Bool = false
+        blockClose: Bool = false,
+        releasesSendOnClose: Bool = true
     ) {
         self.connectError = connectError
         self.sendError = sendError
         self.failSendOn = failSendOn ?? (sendError == nil ? nil : 1)
         self.blockSendOn = blockSendOn
         self.blockClose = blockClose
+        self.releasesSendOnClose = releasesSendOnClose
     }
 
     func connect(
@@ -2167,8 +2297,10 @@ private actor TestRealtimeTransport: OpenAIRealtimeTransport {
         closeCallCount += 1
         continuation?.finish()
         usageContinuation?.finish()
-        pendingSend?.resume()
-        pendingSend = nil
+        if releasesSendOnClose {
+            pendingSend?.resume()
+            pendingSend = nil
+        }
         guard blockClose, !closeGateIsOpen else { return }
         closeStarted = true
         await withCheckedContinuation { continuation in
@@ -2357,9 +2489,10 @@ private func observe(
 }
 
 private func waitUntil(
+    attempts: Int = 256,
     _ condition: @escaping @Sendable () async -> Bool
 ) async -> Bool {
-    for _ in 0 ..< 256 {
+    for _ in 0 ..< attempts {
         if await condition() { return true }
         await Task.yield()
     }

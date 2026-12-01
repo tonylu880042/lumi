@@ -20,10 +20,13 @@ public enum VoiceMemberMemoryHighlight: String, Equatable, Sendable {
 
 public struct VoiceMemberMemoryContext: Equatable, Sendable {
     public let highlight: VoiceMemberMemoryHighlight?
-    /// The first arrival's observed weekly ordinal, including this encounter.
+    public let exerciseMemoryEnabled: Bool
+    /// The observed weekly count for this interaction, including today once.
     public let arrivalWeeklyMeetingDayCount: Int?
     private let arrivalEncounterAt: Date?
-    /// Only an eligible later encounter may disclose this observed weekly
+    /// Observed weekly count when the revisit falls in the 20–35 min neutral buffer.
+    public let midVisitBufferWeeklyMeetingDayCount: Int?
+    /// Only an eligible later encounter (`>= 35m`) may disclose this observed weekly
     /// count. Member identity and the first record's timestamp stay local.
     public let departureWeeklyMeetingDayCount: Int?
     private let departureFirstMeetingAt: Date?
@@ -31,28 +34,37 @@ public struct VoiceMemberMemoryContext: Equatable, Sendable {
     /// Local validity metadata. Prompt builders can only read the bounded enum;
     /// the source timestamp remains private and is never encoded for a provider.
     private let currentExerciseDisclosureRecordedAt: Date?
+    /// Bounded calendar automation directives active for this visit session.
+    public let calendarDirectives: VoiceCalendarDirectives
 
     public init(
         highlight: VoiceMemberMemoryHighlight?,
+        exerciseMemoryEnabled: Bool = true,
         currentExerciseDisclosure: MemberExerciseDisclosure? = nil,
         currentExerciseDisclosureRecordedAt: Date? = nil,
         departureWeeklyMeetingDayCount: Int? = nil,
         departureFirstMeetingAt: Date? = nil,
+        midVisitBufferWeeklyMeetingDayCount: Int? = nil,
         arrivalWeeklyMeetingDayCount: Int? = nil,
-        arrivalEncounterAt: Date? = nil
+        arrivalEncounterAt: Date? = nil,
+        calendarDirectives: VoiceCalendarDirectives = .none
     ) {
         self.highlight = highlight
+        self.exerciseMemoryEnabled = exerciseMemoryEnabled
         self.arrivalWeeklyMeetingDayCount = arrivalWeeklyMeetingDayCount
             .flatMap { (1...7).contains($0) ? $0 : nil }
         self.arrivalEncounterAt = arrivalEncounterAt
+        self.midVisitBufferWeeklyMeetingDayCount = midVisitBufferWeeklyMeetingDayCount
+            .flatMap { (1...7).contains($0) ? $0 : nil }
         self.departureWeeklyMeetingDayCount = departureWeeklyMeetingDayCount
             .flatMap { (1...7).contains($0) ? $0 : nil }
         self.departureFirstMeetingAt = departureFirstMeetingAt
-        self.currentExerciseDisclosure = currentExerciseDisclosure
+        self.currentExerciseDisclosure = exerciseMemoryEnabled ? currentExerciseDisclosure : nil
         self.currentExerciseDisclosureRecordedAt =
-            currentExerciseDisclosure == .completedToday
+            exerciseMemoryEnabled && currentExerciseDisclosure == .completedToday
                 ? currentExerciseDisclosureRecordedAt
                 : nil
+        self.calendarDirectives = calendarDirectives
     }
 
     public init(snapshot: MemberMemorySnapshot, encounterAt: Date? = nil) {
@@ -69,7 +81,8 @@ public struct VoiceMemberMemoryContext: Equatable, Sendable {
     init(
         snapshot: MemberMemorySnapshot,
         currentExerciseState: MemberExerciseDisclosureSessionState,
-        encounterAt: Date? = nil
+        encounterAt: Date? = nil,
+        exerciseMemoryEnabled: Bool = true
     ) {
         let mappedHighlight: VoiceMemberMemoryHighlight?
         switch snapshot.primaryHighlight {
@@ -82,15 +95,20 @@ public struct VoiceMemberMemoryContext: Equatable, Sendable {
         case nil:
             mappedHighlight = nil
         }
+        let hasLaterStage = snapshot.visitGreetingStage == .midVisitBuffer
+            || snapshot.visitGreetingStage == .departure
         self.init(
             highlight: mappedHighlight,
+            exerciseMemoryEnabled: exerciseMemoryEnabled,
             currentExerciseDisclosure: currentExerciseState.disclosure,
             currentExerciseDisclosureRecordedAt:
                 currentExerciseState.recordedAt,
-            departureWeeklyMeetingDayCount: snapshot.isDepartureEncouragementEligible
+            departureWeeklyMeetingDayCount: snapshot.visitGreetingStage == .departure
                 ? snapshot.weeklyMeetingDayCount : nil,
-            departureFirstMeetingAt: snapshot.isDepartureEncouragementEligible
+            departureFirstMeetingAt: hasLaterStage
                 ? snapshot.firstMeetingTodayAt : nil,
+            midVisitBufferWeeklyMeetingDayCount: snapshot.visitGreetingStage == .midVisitBuffer
+                ? snapshot.weeklyMeetingDayCount : nil,
             arrivalWeeklyMeetingDayCount: encounterAt == nil
                 ? nil : snapshot.arrivalWeeklyMeetingDayCount,
             arrivalEncounterAt: encounterAt
@@ -105,20 +123,25 @@ public struct VoiceMemberMemoryContext: Equatable, Sendable {
                 $0, recordedAt: currentExerciseDisclosureRecordedAt, at: now
             ) ? $0 : nil
         }
-        let departureIsValid = MemberInteractionMemoryPolicy.isDepartureEncouragementEligible(
+        let stage = MemberInteractionMemoryPolicy.visitGreetingStage(
             firstMeetingTodayAt: departureFirstMeetingAt, at: now
         )
+        let departureIsValid = stage == .departure
+        let midVisitBufferIsValid = stage == .midVisitBuffer
         let arrivalIsValid = MemberInteractionMemoryPolicy.isArrivalEncouragementActive(
             encounterAt: arrivalEncounterAt, at: now
         )
         return Self(
             highlight: highlight,
+            exerciseMemoryEnabled: exerciseMemoryEnabled,
             currentExerciseDisclosure: disclosure,
             currentExerciseDisclosureRecordedAt: currentExerciseDisclosureRecordedAt,
             departureWeeklyMeetingDayCount: departureIsValid ? departureWeeklyMeetingDayCount : nil,
-            departureFirstMeetingAt: departureIsValid ? departureFirstMeetingAt : nil,
+            departureFirstMeetingAt: (departureIsValid || midVisitBufferIsValid) ? departureFirstMeetingAt : nil,
+            midVisitBufferWeeklyMeetingDayCount: midVisitBufferIsValid ? midVisitBufferWeeklyMeetingDayCount : nil,
             arrivalWeeklyMeetingDayCount: arrivalIsValid ? arrivalWeeklyMeetingDayCount : nil,
-            arrivalEncounterAt: arrivalIsValid ? arrivalEncounterAt : nil
+            arrivalEncounterAt: arrivalIsValid ? arrivalEncounterAt : nil,
+            calendarDirectives: calendarDirectives
         )
     }
 
@@ -127,17 +150,37 @@ public struct VoiceMemberMemoryContext: Equatable, Sendable {
     ) -> Self {
         Self(
             highlight: highlight,
+            exerciseMemoryEnabled: exerciseMemoryEnabled,
             currentExerciseDisclosure: disclosure,
             currentExerciseDisclosureRecordedAt: recordedAt,
             departureWeeklyMeetingDayCount: departureWeeklyMeetingDayCount,
             departureFirstMeetingAt: departureFirstMeetingAt,
+            midVisitBufferWeeklyMeetingDayCount: midVisitBufferWeeklyMeetingDayCount,
             arrivalWeeklyMeetingDayCount: arrivalWeeklyMeetingDayCount,
-            arrivalEncounterAt: arrivalEncounterAt
+            arrivalEncounterAt: arrivalEncounterAt,
+            calendarDirectives: calendarDirectives
+        )
+    }
+
+    public func withCalendarDirectives(_ directives: VoiceCalendarDirectives) -> Self {
+        Self(
+            highlight: highlight,
+            exerciseMemoryEnabled: exerciseMemoryEnabled,
+            currentExerciseDisclosure: currentExerciseDisclosure,
+            currentExerciseDisclosureRecordedAt: currentExerciseDisclosureRecordedAt,
+            departureWeeklyMeetingDayCount: departureWeeklyMeetingDayCount,
+            departureFirstMeetingAt: departureFirstMeetingAt,
+            midVisitBufferWeeklyMeetingDayCount: midVisitBufferWeeklyMeetingDayCount,
+            arrivalWeeklyMeetingDayCount: arrivalWeeklyMeetingDayCount,
+            arrivalEncounterAt: arrivalEncounterAt,
+            calendarDirectives: directives
         )
     }
 
     public var hasPersonalizedOpening: Bool {
-        highlight != nil || departureWeeklyMeetingDayCount != nil
+        highlight != nil
+            || departureWeeklyMeetingDayCount != nil
+            || midVisitBufferWeeklyMeetingDayCount != nil
             || arrivalWeeklyMeetingDayCount != nil
     }
 }

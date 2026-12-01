@@ -115,6 +115,28 @@ generation, waits for the presence monitor's teardown and the prior loop task
 to finish, and only then begins the next visitor wait. This prevents a new
 arrival wait from overlapping the monitor operation that is still stopping.
 
+Review repair (2026-10-07): returning from device setup or authorization to the
+ready route resumes a previously awake loop only after pending teardown. A fresh
+launch still requires manual wake-up; a cancelled or superseded ready task cannot
+restart the loop. Ready-screen debug controls occupy separate corners: device
+setup at top leading, session controls at top trailing, identity calibration at
+bottom leading, and member memory at bottom trailing.
+
+The Realtime connection rechecks cancellation and generation after awaited
+context updates and provider-event mapping. A delayed event from a stopped
+connection cannot publish into the next visitor's stream or change its readiness.
+
+Credential recovery repair (2026-10-07): HTTP 401 during SDP connection setup
+invalidates only the exact rejected ephemeral credential in its source cache.
+The existing next connection attempt then mints a fresh credential even when
+the old credential's advertised expiry has not elapsed. HTTP 403, rate limits,
+and other errors retain their existing failure flow; 403 has its own fixed
+diagnostic code. Device authorization is neither removed nor reset, and no
+additional automatic connection retry is introduced. Generation checks bracket
+the invalidation await, and a different cached credential cannot be evicted by
+an older rejection. [OpenAI's client-secret contract](https://developers.openai.com/api/reference/resources/realtime/subresources/client_secrets/methods/create)
+permits reuse until expiry; valid cache reuse remains unchanged.
+
 The loop writes privacy-safe local Console diagnostics through an injectable
 App-local callback whose default sink is OSLog/Console. Lifecycle stage slugs
 remain `wait-for-arrival`, `welcome-identity-and-voice`,

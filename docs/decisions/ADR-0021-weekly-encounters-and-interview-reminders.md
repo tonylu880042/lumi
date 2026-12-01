@@ -1,5 +1,36 @@
 # ADR-0021 — Weekly Encounter Encouragement and Monthly Interview Reminders
 
+## Owner amendment — 2026-12-01: twenty-minute departure encouragement threshold
+
+The owner updated the same-day departure encouragement threshold from thirty
+minutes to twenty minutes (`departureMinimumElapsedSeconds = 20 * 60`), measured
+from today's earliest saved observed recognition on the current Asia/Taipei date.
+All other arrival, same-day deduplication, and three-second camera-absence rearm
+rules remain unchanged.
+
+## Owner amendment — 2026-10-08: automatic encounter records and mandatory weekly announcements
+
+The owner requires records for every reliably recognized enrolled member without
+an operator enable setting, and a weekly count in each new interaction, including
+same-day revisits within thirty minutes. The owner explicitly selected recording
+at reliable recognition, before voice startup; failed or interrupted speech does
+not remove that observed encounter. Count distinct Asia/Taipei dates in the
+Monday–Sunday week, at most once per member per date. Reconnects and continuous
+presence do not create a new opener. Keep thirty-minute departure encouragement
+priority, now measured from today's earliest saved recognition.
+
+This supersedes the independent consent gate for Lumi-observed encounters,
+completed-greeting write timing, and short-revisit count suppression below.
+Optional member-reported exercise-state memory retains its separate consent;
+automatic visits must not enable those tools or disclose those facts. Disabling
+that optional memory removes exercise disclosures while retaining encounter
+records. Clearing records invalidates old writes; later reliable recognition
+starts recording again. Keep ninety-day local retention and backup exclusion,
+and do not backfill missing history or claim verified workout completion.
+Known identity remains usable on storage failure, but unavailable counts must
+never be invented. Audible delivery still requires working audio/provider output.
+
+
 > Date: 2026-10-01
 > Status: Accepted product rules below; implementation and field acceptance pending
 > Decision owner: Curves Lumi Product Owner
@@ -145,3 +176,23 @@ Run the required Swift tests and unsigned Simulator build, then use the Live
 composition for physical acceptance of brief delivery, no obligatory reply,
 daily suppression, coach confirmation, and the next member's welcome. Automated
 checks alone do not establish these live behaviors.
+
+## Implementation validation — 2026-10-08
+
+The encounter loader and SQLite store support observed meetings independently
+of optional exercise-memory consent. The coordinator records at reliable identity
+resolution before provider startup, retains the pre-write opener snapshot, and
+reuses the revisioned session without recording again on greeting completion or
+voice retry. Every new same-day interaction receives the unchanged weekly count.
+Exercise tool capability is propagated separately through Application and Voice.
+
+RED: mandatory context, no-setting persistence, recognition-before-speech,
+same-day announcement, explicit count wording, and optional-tool isolation tests
+fail against the prior behavior. GREEN: 106 focused tests pass; full `swift test`
+passes 954 Swift Testing tests and four XCTest tests. The required unsigned
+LumiApp Simulator build and signed LumiApp-Live / Debug-Live phone build succeed.
+The built bundle was checked as `com.curves.lumi.live` and installation succeeded.
+Launch and audible weekly-count acceptance remain pending: the first launch's
+automatic permission review timed out, and the retry could not locate the phone.
+No face model, recognition threshold, enrolled identity or past attendance is
+changed or backfilled by this amendment.

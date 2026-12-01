@@ -12,6 +12,11 @@ enum OpenAIRealtimeStartupFailure: String, Sendable {
     case audioSession = "audio-session"
     case peer
     case signalingRejected = "signaling-rejected"
+    case signalingInvalidRequest = "signaling-invalid-request"
+    case signalingAuthorizationRejected = "signaling-authorization-rejected"
+    case signalingForbidden = "signaling-forbidden"
+    case signalingRateLimited = "signaling-rate-limited"
+    case signalingProviderFailure = "signaling-provider-failure"
     case signaling
     case transport
     case endedBeforeReady = "ended-before-ready"
@@ -32,7 +37,15 @@ enum OpenAIRealtimeStartupFailure: String, Sendable {
             case .microphonePermissionDenied: self = .microphoneDenied
             case .audioSessionFailure: self = .audioSession
             case .peerFailure: self = .peer
-            case .signalingRejected: self = .signalingRejected
+            case .signalingRejected(let statusCode):
+                switch statusCode {
+                case 400: self = .signalingInvalidRequest
+                case 401: self = .signalingAuthorizationRejected
+                case 403: self = .signalingForbidden
+                case 429: self = .signalingRateLimited
+                case 500...599: self = .signalingProviderFailure
+                default: self = .signalingRejected
+                }
             case .signalingFailure, .invalidRemoteDescription: self = .signaling
             case .expiredClientSecret: self = .brokerCredential
             case .dataChannelUnavailable, .transportFailure, .closed: self = .transport

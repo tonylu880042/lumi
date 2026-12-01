@@ -45,7 +45,7 @@ struct IdentityPerformanceProfileTests {
         }
 
         let yuNet = try YuNetCoreMLRawInference(model: await load("YuNet"))
-        let sFace = try SFaceCoreMLInference(model: await load("SFace"))
+        let sFace = try SFaceCoreMLInference(model: await load("AdaFaceIR18"))
         let frame = try CameraFrame(
             bytes: Data(repeating: 127, count: 640 * 480 * 4),
             width: 640, height: 480, bytesPerRow: 640 * 4, orientation: .upright
@@ -82,7 +82,7 @@ struct IdentityPerformanceProfileTests {
             let embedding = try await measure("sface.inference-wrapper.\(phase)") {
                 try await sFace.embedding(for: crop)
             }
-            #expect(embedding.components.count == 128)
+            #expect(embedding.components.count == 512)
         }
 
         let matcher = BruteForceCosineFaceMatcher()
@@ -152,7 +152,7 @@ struct IdentityPerformanceProfileTests {
 
     private func vector(seed: UInt64) throws -> FaceEmbedding {
         var state = seed
-        let values: [Float] = (0..<128).map { _ in
+        let values: [Float] = (0..<512).map { _ in
             state = state &* 6364136223846793005 &+ 1442695040888963407
             return Float(state >> 40) / Float(1 << 24) * 2 - 1
         }

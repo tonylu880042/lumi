@@ -217,6 +217,220 @@ actor SQLiteFaceEmbeddingStore {
         try step(statement, expecting: SQLITE_DONE)
     }
 
+    func deleteMemberIdentity(for memberID: MemberID) async throws(SQLiteFaceEmbeddingStoreError) {
+        try execute("BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            let deleteSamples = try prepare("DELETE FROM face_embeddings WHERE member_id = ?;")
+            defer { sqlite3_finalize(deleteSamples) }
+            try bind(memberID.rawValue, at: 1, in: deleteSamples)
+            try step(deleteSamples, expecting: SQLITE_DONE)
+
+            let deleteProfile = try prepare("DELETE FROM local_member_profiles WHERE member_id = ?;")
+            defer { sqlite3_finalize(deleteProfile) }
+            try bind(memberID.rawValue, at: 1, in: deleteProfile)
+            try step(deleteProfile, expecting: SQLITE_DONE)
+
+            try execute("COMMIT;")
+        } catch {
+            try? execute("ROLLBACK;")
+            throw error
+        }
+    }
+
+    func updateSpokenLabel(
+        for memberID: MemberID,
+        address: VoiceMemberAddress
+    ) async throws(SQLiteFaceEmbeddingStoreError) {
+        let now = Date().timeIntervalSince1970
+        let statement = try prepare(
+            "INSERT INTO local_member_profiles "
+                + "(member_id, spoken_label, consented_at, completed_at) "
+                + "VALUES (?, ?, ?, ?) "
+                + "ON CONFLICT(member_id) DO UPDATE SET spoken_label = excluded.spoken_label;"
+        )
+        defer { sqlite3_finalize(statement) }
+        try bind(memberID.rawValue, at: 1, in: statement)
+        try bind(address.spokenLabel, at: 2, in: statement)
+        guard sqlite3_bind_double(statement, 3, now) == SQLITE_OK,
+              sqlite3_bind_double(statement, 4, now) == SQLITE_OK else {
+            throw .operationFailed
+        }
+        try step(statement, expecting: SQLITE_DONE)
+    }
+
+    func exportIdentityBackup(
+        for memberID: MemberID
+    ) throws(SQLiteFaceEmbeddingStoreError) -> MemberIdentityBackupSnapshot? {
+        let profile = try profileRecord(for: memberID)
+        let storedRecords = try records(for: memberID)
+        guard profile != nil || !storedRecords.isEmpty else {
+            return nil
+        }
+        return MemberIdentityBackupSnapshot(
+            memberID: memberID.rawValue,
+            spokenLabel: profile?.spokenLabel,
+            consentedAt: profile?.consentedAt,
+            completedAt: profile?.completedAt,
+            samples: storedRecords.map {
+                FaceEmbeddingBackupSample(
+                    modelVersion: $0.modelVersion,
+                    embeddingData: $0.embedding,
+                    createdAt: $0.createdAt
+                )
+            }
+        )
+    }
+
+    func exportAllIdentityBackups() throws(SQLiteFaceEmbeddingStoreError) -> [MemberIdentityBackupSnapshot] {
+        let statement = try prepare(
+            "SELECT member_id FROM local_member_profiles "
+                + "UNION "
+                + "SELECT DISTINCT member_id FROM face_embeddings "
+                + "ORDER BY member_id ASC;"
+        )
+        defer { sqlite3_finalize(statement) }
+
+        var memberIDs: [MemberID] = []
+        while true {
+            switch sqlite3_step(statement) {
+            case SQLITE_ROW:
+                guard let raw = stringColumn(from: statement, at: 0),
+                      let memberID = try? MemberID(rawValue: raw) else {
+                    throw .invalidStoredRecord
+                }
+                memberIDs.append(memberID)
+            case SQLITE_DONE:
+                var snapshots: [MemberIdentityBackupSnapshot] = []
+                snapshots.reserveCapacity(memberIDs.count)
+                for memberID in memberIDs {
+                    if let snapshot = try exportIdentityBackup(for: memberID) {
+                        snapshots.append(snapshot)
+                    }
+                }
+                return snapshots
+            default:
+                throw .operationFailed
+            }
+        }
+    }
+
+    /// Idempotently merges a backed-up member snapshot into the local store.
+    /// Returns `true` when at least one profile or embedding row was inserted.
+    @discardableResult
+    func mergeIdentityBackup(
+        _ snapshot: MemberIdentityBackupSnapshot,
+        maxSamplesPerMember: Int = 6
+    ) throws(SQLiteFaceEmbeddingStoreError) -> Bool {
+        guard let memberID = try? MemberID(rawValue: snapshot.memberID),
+              maxSamplesPerMember > 0 else {
+            throw .invalidStoredRecord
+        }
+
+        let existingRecords = try records(for: memberID)
+        var existingKeys = Set(existingRecords.map { "\($0.modelVersion)|\($0.embedding.base64EncodedString())" })
+        var didChange = false
+        var touchedModelVersions = Set<String>()
+
+        try execute("BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            if let spokenLabel = snapshot.spokenLabel,
+               (try? VoiceMemberAddress(spokenLabel: spokenLabel)) != nil {
+                let existingProfile = try profileRecord(for: memberID)
+                let consentedAt = snapshot.consentedAt ?? snapshot.completedAt ?? Date(timeIntervalSince1970: 0)
+                let completedAt = snapshot.completedAt ?? consentedAt
+                let profileStatement = try prepare(
+                    "INSERT INTO local_member_profiles "
+                        + "(member_id, spoken_label, consented_at, completed_at) "
+                        + "VALUES (?, ?, ?, ?) "
+                        + "ON CONFLICT(member_id) DO UPDATE SET spoken_label = excluded.spoken_label;"
+                )
+                defer { sqlite3_finalize(profileStatement) }
+                try bind(memberID.rawValue, at: 1, in: profileStatement)
+                try bind(spokenLabel, at: 2, in: profileStatement)
+                guard sqlite3_bind_double(profileStatement, 3, consentedAt.timeIntervalSince1970) == SQLITE_OK,
+                      sqlite3_bind_double(profileStatement, 4, completedAt.timeIntervalSince1970) == SQLITE_OK else {
+                    throw SQLiteFaceEmbeddingStoreError.operationFailed
+                }
+                try step(profileStatement, expecting: SQLITE_DONE)
+                if existingProfile?.spokenLabel != spokenLabel {
+                    didChange = true
+                }
+            }
+
+            for sample in snapshot.samples {
+                let key = "\(sample.modelVersion)|\(sample.embeddingData.base64EncodedString())"
+                guard !existingKeys.contains(key) else { continue }
+                existingKeys.insert(key)
+                try save(FaceEmbeddingRecord(
+                    memberID: memberID,
+                    modelVersion: sample.modelVersion,
+                    embedding: sample.embeddingData,
+                    createdAt: sample.createdAt
+                ))
+                touchedModelVersions.insert(sample.modelVersion)
+                didChange = true
+            }
+
+            for modelVersion in touchedModelVersions {
+                let pruneStatement = try prepare(
+                    "DELETE FROM face_embeddings "
+                        + "WHERE member_id = ? AND model_version = ? "
+                        + "AND id NOT IN ("
+                        + "SELECT id FROM face_embeddings "
+                        + "WHERE member_id = ? AND model_version = ? "
+                        + "ORDER BY created_at DESC, id DESC LIMIT ?);"
+                )
+                defer { sqlite3_finalize(pruneStatement) }
+                try bind(memberID.rawValue, at: 1, in: pruneStatement)
+                try bind(modelVersion, at: 2, in: pruneStatement)
+                try bind(memberID.rawValue, at: 3, in: pruneStatement)
+                try bind(modelVersion, at: 4, in: pruneStatement)
+                guard sqlite3_bind_int64(pruneStatement, 5, Int64(maxSamplesPerMember)) == SQLITE_OK else {
+                    throw SQLiteFaceEmbeddingStoreError.operationFailed
+                }
+                try step(pruneStatement, expecting: SQLITE_DONE)
+            }
+
+            try execute("COMMIT;")
+            return didChange
+        } catch {
+            try? execute("ROLLBACK;")
+            if let error = error as? SQLiteFaceEmbeddingStoreError {
+                throw error
+            }
+            throw .operationFailed
+        }
+    }
+
+    private struct StoredLocalProfile {
+        let spokenLabel: String
+        let consentedAt: Date
+        let completedAt: Date
+    }
+
+    private func profileRecord(
+        for memberID: MemberID
+    ) throws(SQLiteFaceEmbeddingStoreError) -> StoredLocalProfile? {
+        let statement = try prepare(
+            "SELECT spoken_label, consented_at, completed_at "
+                + "FROM local_member_profiles WHERE member_id = ? LIMIT 1;"
+        )
+        defer { sqlite3_finalize(statement) }
+        try bind(memberID.rawValue, at: 1, in: statement)
+
+        let result = sqlite3_step(statement)
+        if result == SQLITE_DONE { return nil }
+        guard result == SQLITE_ROW,
+              let spokenLabel = stringColumn(from: statement, at: 0) else {
+            throw .invalidStoredRecord
+        }
+        return StoredLocalProfile(
+            spokenLabel: spokenLabel,
+            consentedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 1)),
+            completedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 2))
+        )
+    }
+
     func localMemberProfiles() async throws(SQLiteFaceEmbeddingStoreError) -> [MemberMemoryProfile] {
         let statement = try prepare(
             "SELECT member_id, spoken_label FROM local_member_profiles "
@@ -308,11 +522,103 @@ actor SQLiteFaceEmbeddingStore {
                 try save(record)
             }
             try execute("COMMIT;")
+        } catch let error as SQLiteFaceEmbeddingStoreError {
+            try? execute("ROLLBACK;")
+            throw error
         } catch {
             try? execute("ROLLBACK;")
-            if let error = error as? SQLiteFaceEmbeddingStoreError {
-                throw error
+            throw .operationFailed
+        }
+    }
+
+    func mergeVisitorEnrollmentSamples(
+        into existingMemberID: MemberID,
+        fallbackAddress: VoiceMemberAddress,
+        consentedAt: Date,
+        completedAt: Date,
+        embeddings: [FaceEmbedding],
+        maxSamplesPerMember: Int
+    ) throws(SQLiteFaceEmbeddingStoreError) {
+        guard
+            embeddings.count == VisitorEnrollmentToolCallRouter.requiredSampleCount,
+            maxSamplesPerMember >= embeddings.count,
+            consentedAt.timeIntervalSinceReferenceDate.isFinite,
+            completedAt.timeIntervalSinceReferenceDate.isFinite
+        else {
+            throw .invalidEmbedding
+        }
+
+        let records: [FaceEmbeddingRecord]
+        do {
+            records = try embeddings.map { embedding in
+                FaceEmbeddingRecord(
+                    memberID: existingMemberID,
+                    modelVersion: embedding.modelVersion,
+                    embedding: try SFaceEmbeddingRecordCodec.encode(embedding),
+                    createdAt: completedAt
+                )
             }
+        } catch {
+            throw .invalidEmbedding
+        }
+
+        let modelVersion = records[0].modelVersion
+        try execute("BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            // Preserve the existing member's spoken label if a profile already
+            // exists; only insert the fallback address when no profile row is present.
+            let profileStatement = try prepare(
+                "INSERT OR IGNORE INTO local_member_profiles "
+                    + "(member_id, spoken_label, consented_at, completed_at) "
+                    + "VALUES (?, ?, ?, ?);"
+            )
+            defer { sqlite3_finalize(profileStatement) }
+            try bind(existingMemberID.rawValue, at: 1, in: profileStatement)
+            try bind(fallbackAddress.spokenLabel, at: 2, in: profileStatement)
+            guard
+                sqlite3_bind_double(
+                    profileStatement,
+                    3,
+                    consentedAt.timeIntervalSince1970
+                ) == SQLITE_OK,
+                sqlite3_bind_double(
+                    profileStatement,
+                    4,
+                    completedAt.timeIntervalSince1970
+                ) == SQLITE_OK
+            else {
+                throw SQLiteFaceEmbeddingStoreError.operationFailed
+            }
+            try step(profileStatement, expecting: SQLITE_DONE)
+
+            for record in records {
+                try save(record)
+            }
+
+            let pruneStatement = try prepare(
+                "DELETE FROM face_embeddings "
+                    + "WHERE member_id = ? AND model_version = ? "
+                    + "AND id NOT IN ("
+                    + "SELECT id FROM face_embeddings "
+                    + "WHERE member_id = ? AND model_version = ? "
+                    + "ORDER BY created_at DESC, id DESC LIMIT ?);"
+            )
+            defer { sqlite3_finalize(pruneStatement) }
+            try bind(existingMemberID.rawValue, at: 1, in: pruneStatement)
+            try bind(modelVersion, at: 2, in: pruneStatement)
+            try bind(existingMemberID.rawValue, at: 3, in: pruneStatement)
+            try bind(modelVersion, at: 4, in: pruneStatement)
+            guard sqlite3_bind_int64(pruneStatement, 5, Int64(maxSamplesPerMember)) == SQLITE_OK else {
+                throw SQLiteFaceEmbeddingStoreError.operationFailed
+            }
+            try step(pruneStatement, expecting: SQLITE_DONE)
+
+            try execute("COMMIT;")
+        } catch let error as SQLiteFaceEmbeddingStoreError {
+            try? execute("ROLLBACK;")
+            throw error
+        } catch {
+            try? execute("ROLLBACK;")
             throw .operationFailed
         }
     }

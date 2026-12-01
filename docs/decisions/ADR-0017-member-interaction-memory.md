@@ -1,5 +1,16 @@
 # ADR-0017 — Local Member Interaction Memory
 
+## Owner amendment — 2026-10-08
+
+Every reliably recognized enrolled member is recorded automatically before voice
+startup. Every new interaction announces the observed Monday–Sunday weekly count,
+including today once; same-date repeats never add a count. This supersedes the
+encounter consent gate, completed-greeting write timing and short-revisit count
+suppression below. Optional exercise-state memory keeps its independent consent.
+See [ADR-0021](ADR-0021-weekly-encounters-and-interview-reminders.md)
+for retention, clear/write races, departure priority and storage-failure handling.
+
+
 > Status: Accepted; Debug-Live implementation and automated validation complete, live speech/device acceptance pending
 > Date: 2026-09-18
 > Decision owner: Curves Lumi Product Owner
@@ -136,3 +147,20 @@ generic iOS Simulator build succeeds. The App model suite passes all 32 tests,
 including release/cancellation after removing an implicit strong capture of the
 vitality service through the model. This maintenance change has not been
 reinstalled on the physical phone or measured for greeting latency.
+
+## Session consistency repair (2026-10-07)
+
+A rejected correction invalidates the bound session just like a rejected
+append; adopting the returned revision must not permit subsequent stale writes.
+Reasserting a deduplicated `completedToday` restores the current session context
+after a session-only `preparing` state, while retaining the original completion
+timestamp. The voice-context callback uses that retained timestamp as well.
+Deduplication neither appends another event nor extends evidence into another
+Taipei calendar day. A successful correction clears the retained completion.
+
+Validation: the stale-correction, repeated-completion and source-timestamp
+regressions failed before the fixes and pass afterward. Full `swift test` passes
+941 Swift Testing tests plus four XCTest tests. The App routing/model suites
+pass all 45 tests. Unsigned generic Simulator builds succeed for both LumiApp
+and Debug-Live LumiApp-Live. Physical-device testing has not been performed for
+this repair.

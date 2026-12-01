@@ -12,17 +12,22 @@ struct VisionYuNetCandidatePairer: Sendable {
         visionFaces: [DetectedFace],
         yuNetCandidates: [DetectedFace]
     ) -> DetectedFace? {
-        guard visionFaces.count == 1, yuNetCandidates.count == 1,
-              let vision = visionFaces.first,
-              let candidate = yuNetCandidates.first,
-              let yuNetLandmarks = candidate.alignmentLandmarks else {
+        guard visionFaces.count == 1,
+              let vision = visionFaces.first else {
             return nil
         }
 
         let visionCenter = center(of: vision.boundingBox)
-        let yuNetCenter = center(of: candidate.boundingBox)
-        guard strictlyContains(visionCenter, in: candidate.boundingBox),
-              strictlyContains(yuNetCenter, in: vision.boundingBox) else {
+        let matchingCandidates = yuNetCandidates.filter { candidate in
+            guard candidate.alignmentLandmarks != nil else { return false }
+            let yuNetCenter = center(of: candidate.boundingBox)
+            return strictlyContains(visionCenter, in: candidate.boundingBox)
+                && strictlyContains(yuNetCenter, in: vision.boundingBox)
+        }
+
+        guard matchingCandidates.count == 1,
+              let candidate = matchingCandidates.first,
+              let yuNetLandmarks = candidate.alignmentLandmarks else {
             return nil
         }
 

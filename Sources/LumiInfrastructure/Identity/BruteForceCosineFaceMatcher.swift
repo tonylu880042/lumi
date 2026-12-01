@@ -68,6 +68,57 @@ struct FaceEmbedding: Equatable, Sendable {
 #endif
         }
     }
+
+    func cosineSimilarity(with other: FaceEmbedding) -> Double? {
+        guard modelVersion == other.modelVersion,
+              components.count == other.components.count else {
+            return nil
+        }
+        let similarity: Double
+#if canImport(Accelerate)
+        var dotProduct: Float = 0
+        vDSP_dotpr(
+            components, 1,
+            other.components, 1,
+            &dotProduct,
+            vDSP_Length(components.count)
+        )
+        similarity = Double(dotProduct)
+#else
+        similarity = zip(components, other.components).reduce(Double.zero) {
+            partial, pair in
+            partial + Double(pair.0) * Double(pair.1)
+        }
+#endif
+        guard similarity.isFinite else { return nil }
+        return min(1, max(-1, similarity))
+    }
+
+    /// Computes the L2-normalized centroid of compatible embeddings.
+    /// Returns `nil` when empty, mismatched in modelVersion/dimension, or
+    /// canceling to zero magnitude.
+    static func normalizedCentroid(of embeddings: [FaceEmbedding]) -> FaceEmbedding? {
+        guard let first = embeddings.first else { return nil }
+        let modelVersion = first.modelVersion
+        let dimension = first.components.count
+        guard dimension > 0 else { return nil }
+
+        if embeddings.count == 1 {
+            return first
+        }
+
+        var sum = Array(repeating: Float.zero, count: dimension)
+        for embedding in embeddings {
+            guard embedding.modelVersion == modelVersion,
+                  embedding.components.count == dimension else {
+                return nil
+            }
+            for index in 0..<dimension {
+                sum[index] += embedding.components[index]
+            }
+        }
+        return try? FaceEmbedding(modelVersion: modelVersion, components: sum)
+    }
 }
 
 struct StoredFaceEmbeddingSample: Equatable, Sendable {
@@ -113,13 +164,43 @@ enum FaceMatcherError: Error, Equatable, Sendable {
 /// quality gates, and temporal confirmation remain the Domain confidence
 /// policy's responsibility and require store validation data.
 struct BruteForceCosineFaceMatcher: Sendable {
+    enum ScoringStrategy: Equatable, Sendable {
+        /// Ranks each member by their single highest-scoring sample.
+        case maxSample
+        /// Blends each member's L2-normalized centroid similarity with their
+        /// best individual sample so a single noisy sample cannot hijack top-1.
+        case hybridCentroid(centroidWeight: Double = 0.6)
+    }
+
+    private struct MemberAccumulator {
+        var maxSimilarity: Double
+        var sumDotProducts: Double
+        var sumComponents: [Float]
+        var sampleCount: Int
+    }
+
+    let scoringStrategy: ScoringStrategy
+
+    init(scoringStrategy: ScoringStrategy = .hybridCentroid()) {
+        self.scoringStrategy = scoringStrategy
+    }
+
     func evidence(
         for query: FaceEmbedding,
         against samples: [StoredFaceEmbeddingSample],
         trackingMemberID: MemberID? = nil,
         includeSampleSimilarities: Bool = false
     ) throws(FaceMatcherError) -> FaceMatchEvidence {
-        var bestByMember: [MemberID: Double] = [:]
+        let dimension = query.components.count
+        let usesCentroid: Bool
+        switch scoringStrategy {
+        case .maxSample:
+            usesCentroid = false
+        case .hybridCentroid:
+            usesCentroid = true
+        }
+
+        var accumulatorsByMember: [MemberID: MemberAccumulator] = [:]
         var sampleIndices: [MemberID: Int] = [:]
         var sampleSimilarities: [FaceMatchSampleSimilarity] = []
         if includeSampleSimilarities {
@@ -127,47 +208,73 @@ struct BruteForceCosineFaceMatcher: Sendable {
         }
 
         for sample in samples where sample.embedding.modelVersion == query.modelVersion {
-            guard sample.embedding.components.count == query.components.count else {
+            guard sample.embedding.components.count == dimension else {
                 throw .dimensionMismatch(
-                    expected: query.components.count,
+                    expected: dimension,
                     actual: sample.embedding.components.count
                 )
             }
 
-            let similarity: Double
+            let rawDot: Double
 #if canImport(Accelerate)
             var dotProduct: Float = 0
             vDSP_dotpr(
                 query.components, 1,
                 sample.embedding.components, 1,
                 &dotProduct,
-                vDSP_Length(query.components.count)
+                vDSP_Length(dimension)
             )
-            similarity = Double(dotProduct)
+            rawDot = Double(dotProduct)
 #else
-            similarity = zip(query.components, sample.embedding.components)
+            rawDot = zip(query.components, sample.embedding.components)
                 .reduce(Double.zero) { partial, pair in
                     partial + Double(pair.0) * Double(pair.1)
                 }
 #endif
-            bestByMember[sample.memberID] = max(
-                bestByMember[sample.memberID] ?? -1,
-                min(1, max(-1, similarity))
-            )
+            let clampedSimilarity = min(1, max(-1, rawDot))
+
+            if var existing = accumulatorsByMember[sample.memberID] {
+                existing.maxSimilarity = max(existing.maxSimilarity, clampedSimilarity)
+                existing.sampleCount += 1
+                if usesCentroid {
+                    existing.sumDotProducts += rawDot
+                    for index in 0..<dimension {
+                        existing.sumComponents[index] += sample.embedding.components[index]
+                    }
+                }
+                accumulatorsByMember[sample.memberID] = existing
+            } else {
+                accumulatorsByMember[sample.memberID] = MemberAccumulator(
+                    maxSimilarity: clampedSimilarity,
+                    sumDotProducts: rawDot,
+                    sumComponents: usesCentroid ? sample.embedding.components : [],
+                    sampleCount: 1
+                )
+            }
+
             if includeSampleSimilarities {
                 let index = sampleIndices[sample.memberID, default: 0] + 1
                 sampleIndices[sample.memberID] = index
                 sampleSimilarities.append(FaceMatchSampleSimilarity(
                     memberID: sample.memberID,
                     sampleIndex: index,
-                    similarity: min(1, max(-1, similarity))
+                    similarity: clampedSimilarity
                 ))
             }
         }
 
+        var scoreByMember: [MemberID: Double] = [:]
+        scoreByMember.reserveCapacity(accumulatorsByMember.count)
+        for (memberID, accumulator) in accumulatorsByMember {
+            scoreByMember[memberID] = Self.finalScore(
+                for: accumulator,
+                strategy: scoringStrategy
+            )
+        }
+
         var bestCandidate: FaceMatchCandidate?
         var secondCandidate: FaceMatchCandidate?
-        for (memberID, similarity) in bestByMember {
+        for (memberID, similarity) in scoreByMember {
             let candidate = FaceMatchCandidate(memberID: memberID, cosineSimilarity: similarity)
             if let currentBest = bestCandidate {
                 if Self.isHigherRanked(candidate, than: currentBest) {
@@ -188,9 +295,48 @@ struct BruteForceCosineFaceMatcher: Sendable {
         return FaceMatchEvidence(
             bestCandidate: bestCandidate,
             secondCandidate: secondCandidate,
-            trackedSimilarity: trackingMemberID.flatMap { bestByMember[$0] },
+            trackedSimilarity: trackingMemberID.flatMap { scoreByMember[$0] },
             sampleSimilarities: sampleSimilarities
         )
+    }
+
+    private static func finalScore(
+        for accumulator: MemberAccumulator,
+        strategy: ScoringStrategy
+    ) -> Double {
+        guard accumulator.sampleCount > 1 else {
+            return accumulator.maxSimilarity
+        }
+        switch strategy {
+        case .maxSample:
+            return accumulator.maxSimilarity
+        case let .hybridCentroid(centroidWeight):
+            let clampedWeight = min(1, max(0, centroidWeight))
+            let squaredNorm: Float
+#if canImport(Accelerate)
+            var sumOfSquares: Float = 0
+            vDSP_svesq(
+                accumulator.sumComponents, 1,
+                &sumOfSquares,
+                vDSP_Length(accumulator.sumComponents.count)
+            )
+            squaredNorm = sumOfSquares
+#else
+            squaredNorm = accumulator.sumComponents.reduce(Float.zero) { partial, value in
+                partial + value * value
+            }
+#endif
+            guard squaredNorm.isFinite, squaredNorm > 0 else {
+                return accumulator.maxSimilarity
+            }
+            let centroidSimilarity = min(
+                1,
+                max(-1, accumulator.sumDotProducts / Double(sqrt(squaredNorm)))
+            )
+            let hybrid = clampedWeight * centroidSimilarity
+                + (1 - clampedWeight) * accumulator.maxSimilarity
+            return min(1, max(-1, hybrid))
+        }
     }
 
     private static func isHigherRanked(

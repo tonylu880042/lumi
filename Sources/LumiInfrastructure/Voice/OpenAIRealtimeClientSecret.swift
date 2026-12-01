@@ -1,6 +1,6 @@
 import Foundation
 
-/// A short-lived credential issued for one OpenAI Realtime client session.
+/// A short-lived credential for OpenAI Realtime client connections.
 public struct OpenAIRealtimeClientSecret:
     Equatable,
     Sendable,
@@ -56,4 +56,13 @@ public protocol OpenAIRealtimeClientSecretSource: Sendable {
     func clientSecret(
         for configuration: OpenAIRealtimeConfiguration
     ) async throws -> OpenAIRealtimeClientSecret
+
+    /// Discards this exact credential after the provider rejects its validity.
+    /// A stale connection must not evict a different, newer cached credential.
+    func rejectClientSecret(_ secret: OpenAIRealtimeClientSecret) async
+}
+
+public extension OpenAIRealtimeClientSecretSource {
+    /// Sources without a cache have nothing to invalidate.
+    func rejectClientSecret(_: OpenAIRealtimeClientSecret) async {}
 }

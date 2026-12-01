@@ -5,6 +5,58 @@ import Testing
 
 @Suite("Member exercise disclosure voice tool")
 struct MemberExerciseDisclosureToolTests {
+    @Test("a rejected correction invalidates the session instead of adopting a fresh write revision")
+    func rejectedCorrectionCannotReviveStaleSession() async throws {
+        let memberID = try MemberID(rawValue: "member-memory")
+        let store = MemoryStoreFake()
+        let session = MemberInteractionMemorySession(
+            memberID: memberID, sessionID: "correction-first",
+            initialRevision: 7, store: store
+        )
+        let now = Date(timeIntervalSince1970: 1_789_000_000)
+        await store.advanceRevision()
+
+        let correction = try await session.correctExerciseDisclosure(at: now)
+        #expect(correction.outcome == .rejected)
+        #expect(await session.isValid() == false)
+        #expect(try await session.recordMeeting(at: now).outcome == .rejected)
+        #expect(try await session.recordExerciseDisclosure(.completedToday, at: now).outcome == .rejected)
+        #expect(await store.events.isEmpty)
+    }
+
+    @Test("reasserting a deduplicated completion updates current session state without another event")
+    func repeatedCompletionRestoresSessionState() async throws {
+        let memberID = try MemberID(rawValue: "member-memory")
+        let store = MemoryStoreFake()
+        let session = MemberInteractionMemorySession(
+            memberID: memberID, sessionID: "repeat-completion",
+            initialRevision: 7, store: store
+        )
+        let now = Date(timeIntervalSince1970: 1_789_000_000)
+        let originalTime = now.addingTimeInterval(-60)
+        let changes = DisclosureChangeRecorder()
+        let router = VoiceToolCallRouter(
+            memberID: memberID, memorySession: session, now: { now },
+            memoryContextDidChange: { disclosure, recordedAt in
+                await changes.record(disclosure, at: recordedAt)
+            }
+        )
+        _ = try await session.recordExerciseDisclosure(.completedToday, at: originalTime)
+        _ = try await router.result(for: VoiceToolCall(
+            callID: "preparing", kind: .recordExerciseDisclosure(.preparing)
+        ))
+        #expect(await session.currentExerciseState(at: now) == .preparing)
+
+        let result = try await router.result(for: VoiceToolCall(
+            callID: "completed-again", kind: .recordExerciseDisclosure(.completedToday)
+        ))
+        #expect(result.payload == .exerciseDisclosureRecorded(.completedToday))
+        #expect(await session.currentExerciseState(at: now) == .completedToday)
+        #expect(await store.events.count == 1)
+        #expect(await changes.values.last == .completedToday)
+        #expect(await changes.recordedAts.last == originalTime)
+    }
+
     @Test("records a bounded completed-today disclosure for the session member")
     func recordsCompletedToday() async throws {
         let memberID = try MemberID(rawValue: "member-memory")

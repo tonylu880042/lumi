@@ -8,7 +8,7 @@ enum OpenAIRealtimeAudioSessionCategory: Equatable, Sendable {
 }
 
 enum OpenAIRealtimeAudioSessionMode: Equatable, Sendable {
-    case voiceChat
+    case videoChat
 }
 
 struct OpenAIRealtimeAudioSessionOptions: OptionSet, Equatable, Sendable {
@@ -43,9 +43,9 @@ struct OpenAIRealtimeAudioSessionIntent: Equatable, Sendable {
         self.options = options
     }
 
-    static let voiceChat = Self(
+    static let videoChat = Self(
         category: .playAndRecord,
-        mode: .voiceChat,
+        mode: .videoChat,
         options: [.defaultToSpeaker, .allowBluetoothHFP]
     )
 }
@@ -142,8 +142,10 @@ actor OpenAIRealtimeAudioSession: OpenAIRealtimeAudioSessionController {
     }
 
     #if os(iOS)
-    init() {
-        self.backend = OpenAIRealtimeRTCAudioSessionBackend()
+    init(audioPipeline: VoiceProcessingAudioPipeline? = nil) {
+        self.backend = OpenAIRealtimeRTCAudioSessionBackend(
+            audioPipeline: audioPipeline
+        )
     }
     #endif
 
@@ -154,7 +156,7 @@ actor OpenAIRealtimeAudioSession: OpenAIRealtimeAudioSessionController {
         do {
             let intent = OpenAIRealtimeAudioSessionIntent(
                 category: .playAndRecord,
-                mode: .voiceChat,
+                mode: .videoChat,
                 options: OpenAIRealtimeWebRTCConfigurationPolicy.defaultRouteOptions()
             )
             await backend.configureWebRTCDefaults(
@@ -189,7 +191,7 @@ actor OpenAIRealtimeAudioSession: OpenAIRealtimeAudioSessionController {
     func prepareForStandby() async {
         let intent = OpenAIRealtimeAudioSessionIntent(
             category: .playAndRecord,
-            mode: .voiceChat,
+            mode: .videoChat,
             options: OpenAIRealtimeWebRTCConfigurationPolicy.defaultRouteOptions()
         )
         await backend.configureWebRTCDefaults(
@@ -229,16 +231,22 @@ import WebRTC
 /// iOS-only RTCAudioSession adapter.
 ///
 /// The WebRTC framework singleton is accessed only here. Every operation that
-/// requires configuration uses one synchronous lock/set/unlock scope, and no
+/// requires configuration uses one synchronous lock/set/unlock scope (category,
+/// mode and options are applied atomically in a single call), and no
 /// speaker override is used: `defaultToSpeaker` expresses the preferred route
 /// only when an external route is absent while HFP remains available.
 private actor OpenAIRealtimeRTCAudioSessionBackend:
     OpenAIRealtimeAudioSessionBackend
 {
     private let audioSession: RTCAudioSession
+    private let audioPipeline: VoiceProcessingAudioPipeline?
 
-    init(audioSession: RTCAudioSession = RTCAudioSession.sharedInstance()) {
+    init(
+        audioSession: RTCAudioSession = RTCAudioSession.sharedInstance(),
+        audioPipeline: VoiceProcessingAudioPipeline? = nil
+    ) {
         self.audioSession = audioSession
+        self.audioPipeline = audioPipeline
     }
 
     func activate(
@@ -247,19 +255,17 @@ private actor OpenAIRealtimeRTCAudioSessionBackend:
         audioSession.lockForConfiguration()
         defer { audioSession.unlockForConfiguration() }
 
+        // Category, mode and options must be applied in one atomic call.
+        // Applying them in separate steps left categoryOptions at 0, which
+        // routed the output to the receiver instead of the speaker.
         do {
             try audioSession.setCategory(
                 avCategory(for: intent.category),
-                with: avOptions(for: intent.options)
+                mode: avMode(for: intent.mode),
+                options: avOptions(for: intent.options)
             )
         } catch {
             throw OpenAIRealtimeAudioSessionBackendError.category
-        }
-
-        do {
-            try audioSession.setMode(avMode(for: intent.mode))
-        } catch {
-            throw OpenAIRealtimeAudioSessionBackendError.mode
         }
 
         configureDirectionalInput(on: audioSession.session)
@@ -302,6 +308,7 @@ private actor OpenAIRealtimeRTCAudioSessionBackend:
         options: OpenAIRealtimeAudioSessionOptions
     ) async {
         let configuration = RTCAudioSessionConfiguration.webRTC()
+        configuration.mode = AVAudioSession.Mode.videoChat.rawValue
         configuration.categoryOptions.insert(avOptions(for: options))
         RTCAudioSessionConfiguration.setWebRTC(configuration)
 
@@ -309,17 +316,20 @@ private actor OpenAIRealtimeRTCAudioSessionBackend:
         defer { audioSession.unlockForConfiguration() }
         audioSession.useManualAudio = true
         audioSession.isAudioEnabled = false
+        audioPipeline?.setSessionAudioEnabled(false)
     }
 
     func setWebRTCAudioEnabled(_ enabled: Bool) async {
         audioSession.lockForConfiguration()
         defer { audioSession.unlockForConfiguration() }
         audioSession.isAudioEnabled = enabled
+        audioPipeline?.setSessionAudioEnabled(enabled)
     }
 
     func deactivate() async {
         audioSession.lockForConfiguration()
         defer { audioSession.unlockForConfiguration() }
+        audioPipeline?.setSessionAudioEnabled(false)
         try? audioSession.setActive(false)
     }
 
@@ -336,8 +346,8 @@ private actor OpenAIRealtimeRTCAudioSessionBackend:
         for mode: OpenAIRealtimeAudioSessionMode
     ) -> AVAudioSession.Mode {
         switch mode {
-        case .voiceChat:
-            return .voiceChat
+        case .videoChat:
+            return .videoChat
         }
     }
 

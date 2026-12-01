@@ -977,7 +977,8 @@ struct CoreMLIdentityCalibrationServiceTests {
                 memberID: memberB,
                 embedding: try FaceEmbedding(
                     modelVersion: SFaceEmbeddingRecordCodec.modelVersion,
-                    components: [0.8, 0.6] + Array(repeating: 0, count: 126)
+                    components: [0.8, 0.6]
+                        + Array(repeating: 0, count: SFaceEmbeddingRecordCodec.componentCount - 2)
                 )
             )
         ])
@@ -1169,7 +1170,7 @@ struct CoreMLIdentityCalibrationServiceTests {
             at: root,
             withIntermediateDirectories: true
         )
-        let sFace = root.appendingPathComponent("SFace.mlmodelc", isDirectory: true)
+        let sFace = root.appendingPathComponent("AdaFaceIR18.mlmodelc", isDirectory: true)
         let yuNet = root.appendingPathComponent("YuNet.mlmodelc", isDirectory: true)
         try FileManager.default.createDirectory(
             at: sFace,
@@ -1182,7 +1183,7 @@ struct CoreMLIdentityCalibrationServiceTests {
 
         #expect(CoreMLIdentityCalibrationFactory.isCompiledModelURL(
             sFace,
-            expectedName: "SFace"
+            expectedName: "AdaFaceIR18"
         ))
         #expect(CoreMLIdentityCalibrationFactory.isCompiledModelURL(
             yuNet,
@@ -1190,8 +1191,65 @@ struct CoreMLIdentityCalibrationServiceTests {
         ))
         #expect(!CoreMLIdentityCalibrationFactory.isCompiledModelURL(
             root.appendingPathComponent("Other.mlmodelc", isDirectory: true),
-            expectedName: "SFace"
+            expectedName: "AdaFaceIR18"
         ))
+    }
+
+    @Test("active visitor identity probe compares against in-memory reference and clears cleanly")
+    func activeVisitorIdentityProbeComparesAndClears() async throws {
+        let personA = try makeEmbedding(axis: 0)
+        let personB = try makeEmbedding(axis: 1)
+        let pipeline = SequenceCalibrationEmbeddingPipeline(
+            embeddingResults: [
+                .success(personA), // captureReturnVisit sets reference
+                .success(personA), // probe: same person
+                .success(personB), // probe: different person
+                .noUsableFace,     // probe: no usable face
+            ],
+            hasSingleFaceResults: [true, false]
+        )
+        let service = CoreMLIdentityCalibrationService(
+            frameSource: ImmediateCalibrationFrameSource(frame: try makeFrame(byte: 3)),
+            embeddingPipeline: pipeline,
+            store: RecordingCalibrationStore()
+        )
+        try await service.startCamera()
+        defer { Task { await service.stopCamera() } }
+
+        // Even with an empty gallery, captureReturnVisit stores the active visitor reference.
+        let recognition = try await service.captureReturnVisit()
+        guard case .measured = recognition else {
+            Issue.record("expected measured return visit")
+            return
+        }
+
+        let same = try await service.probeActiveVisitorIdentity(
+            differentPersonThreshold: 0.42
+        )
+        let different = try await service.probeActiveVisitorIdentity(
+            differentPersonThreshold: 0.42
+        )
+        let absent = try await service.probeActiveVisitorIdentity(
+            differentPersonThreshold: 0.42
+        )
+
+        #expect(same == .samePerson)
+        #expect(different == .differentPerson)
+        #expect(absent == .noUsableFace)
+
+        await service.clearActiveVisitorReference()
+
+        // Without an active reference, probe falls back to lightweight face presence.
+        let fallbackPresent = try await service.probeActiveVisitorIdentity(
+            differentPersonThreshold: 0.42
+        )
+        let fallbackAbsent = try await service.probeActiveVisitorIdentity(
+            differentPersonThreshold: 0.42
+        )
+        #expect(fallbackPresent == .samePerson)
+        #expect(fallbackAbsent == .noUsableFace)
+        #expect(await pipeline.embeddingCallCount == 4)
+        #expect(await pipeline.hasSingleFaceCallCount == 2)
     }
 
     private func makeFrame(byte: UInt8) throws -> CameraFrame {
@@ -1205,7 +1263,7 @@ struct CoreMLIdentityCalibrationServiceTests {
     }
 
     private func makeEmbedding(axis: Int) throws -> FaceEmbedding {
-        var components = Array(repeating: Float.zero, count: 128)
+        var components = Array(repeating: Float.zero, count: SFaceEmbeddingRecordCodec.componentCount)
         components[axis] = 1
         return try FaceEmbedding(
             modelVersion: SFaceEmbeddingRecordCodec.modelVersion,
@@ -1788,5 +1846,43 @@ private actor ImmediateCalibrationFrameSource: IdentityCalibrationFrameSource {
     func nextFrame() async throws -> CameraFrame {
         guard running else { throw IdentityCalibrationError.failed }
         return frame
+    }
+}
+
+private actor SequenceCalibrationEmbeddingPipeline:
+    IdentityCalibrationEmbeddingProducing
+{
+    private var embeddingResults: [CalibrationEmbeddingResult]
+    private var hasSingleFaceResults: [Bool]
+    private(set) var embeddingCallCount = 0
+    private(set) var hasSingleFaceCallCount = 0
+
+    init(
+        embeddingResults: [CalibrationEmbeddingResult],
+        hasSingleFaceResults: [Bool] = []
+    ) {
+        self.embeddingResults = embeddingResults
+        self.hasSingleFaceResults = hasSingleFaceResults
+    }
+
+    func embedding(for frame: CameraFrame) async throws -> FaceEmbedding? {
+        _ = frame
+        embeddingCallCount += 1
+        guard !embeddingResults.isEmpty else { return nil }
+        switch embeddingResults.removeFirst() {
+        case .noUsableFace:
+            return nil
+        case let .success(embedding):
+            return embedding
+        case .failure:
+            throw MarkerError.marker
+        }
+    }
+
+    func hasSingleFace(in frame: CameraFrame) async throws -> Bool {
+        _ = frame
+        hasSingleFaceCallCount += 1
+        guard !hasSingleFaceResults.isEmpty else { return false }
+        return hasSingleFaceResults.removeFirst()
     }
 }

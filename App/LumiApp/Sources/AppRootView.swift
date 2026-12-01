@@ -28,12 +28,12 @@ enum AppRootRouting {
     }
 }
 
-/// Reserves separate screen corners for the two DEBUG controls that remain
-/// visible over the ready Avatar. Keeping this contract in one place prevents
-/// the root device action from covering the session-controls affordance.
+/// Reserves separate screen corners for controls over the ready Avatar.
 enum AppOverlayCorner: Equatable {
     case topLeading
     case topTrailing
+    case bottomLeading
+    case bottomTrailing
 
     var alignment: Alignment {
         switch self {
@@ -41,6 +41,10 @@ enum AppOverlayCorner: Equatable {
             .topLeading
         case .topTrailing:
             .topTrailing
+        case .bottomLeading:
+            .bottomLeading
+        case .bottomTrailing:
+            .bottomTrailing
         }
     }
 }
@@ -48,6 +52,8 @@ enum AppOverlayCorner: Equatable {
 enum AppOverlayLayout {
     static let deviceSetupControl: AppOverlayCorner = .topLeading
     static let sessionControls: AppOverlayCorner = .topTrailing
+    static let identityCalibrationControl: AppOverlayCorner = .bottomLeading
+    static let memberMemoryControl: AppOverlayCorner = .bottomTrailing
 }
 
 /// Chooses setup/loading/failure or the already-composed session content.
@@ -58,13 +64,16 @@ enum AppOverlayLayout {
 @MainActor
 struct AppRootView<ReadyContent: View>: View {
     @Bindable private var setupModel: DeviceSetupModel
+    private let showsFloatingResetButton: Bool
     private let readyContent: ReadyContent
 
     init(
         setupModel: DeviceSetupModel,
+        showsFloatingResetButton: Bool = true,
         @ViewBuilder content: () -> ReadyContent
     ) {
         _setupModel = Bindable(setupModel)
+        self.showsFloatingResetButton = showsFloatingResetButton
         readyContent = content()
     }
 
@@ -84,15 +93,17 @@ struct AppRootView<ReadyContent: View>: View {
             readyContent
 
 #if DEBUG
-            Button {
-                setupModel.requestReset()
-            } label: {
-                Image(systemName: "gearshape")
+            if showsFloatingResetButton {
+                Button {
+                    setupModel.requestReset()
+                } label: {
+                    Image(systemName: "gearshape")
+                }
+                .buttonStyle(.bordered)
+                .padding(16)
+                .accessibilityLabel(DeviceSetupView.viewIntent.resetLabel)
+                .accessibilityIdentifier("device-setup-reset")
             }
-            .buttonStyle(.bordered)
-            .padding(16)
-            .accessibilityLabel(DeviceSetupView.viewIntent.resetLabel)
-            .accessibilityIdentifier("device-setup-reset")
 #endif
         }
 #if DEBUG

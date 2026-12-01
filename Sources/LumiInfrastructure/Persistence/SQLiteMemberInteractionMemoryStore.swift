@@ -16,13 +16,14 @@ public enum SQLiteMemberInteractionMemoryStoreError: Error, Equatable, Sendable 
     case memoryDisabled
 }
 
-/// Independent SQLite persistence for consented interaction memory.
+/// SQLite persistence for automatic encounters and optional exercise memory.
 ///
 /// This adapter owns a database that contains only memory consent and
 /// structured memory events. Member profiles, display names, visits, and face
 /// embeddings stay in their respective stores and are never joined here.
 public actor SQLiteMemberInteractionMemoryStore: MemberInteractionMemoryStore {
     private let connection: MemorySQLiteConnection
+    private var mutationObserver: (@Sendable (MemberID, BackupMutationKind) async -> Void)?
 
     public init(databaseURL: URL) throws(SQLiteMemberInteractionMemoryStoreError) {
         var handle: OpaquePointer?
@@ -46,6 +47,12 @@ public actor SQLiteMemberInteractionMemoryStore: MemberInteractionMemoryStore {
         connection = MemorySQLiteConnection(handle)
     }
 
+    public func setMutationObserver(
+        _ observer: (@Sendable (MemberID, BackupMutationKind) async -> Void)?
+    ) {
+        self.mutationObserver = observer
+    }
+
     public func consentStatus(
         for memberID: MemberID
     ) async throws -> MemberMemoryConsentStatus {
@@ -62,19 +69,15 @@ public actor SQLiteMemberInteractionMemoryStore: MemberInteractionMemoryStore {
         guard now.timeIntervalSinceReferenceDate.isFinite else {
             throw SQLiteMemberInteractionMemoryStoreError.invalidMemoryDate
         }
-        guard let state = try memoryConsentState(for: memberID), state.enabled else {
-            throw SQLiteMemberInteractionMemoryStoreError.memoryDisabled
-        }
-
         try pruneExpiredMemory(for: memberID, at: now)
 
-        guard let currentState = try memoryConsentState(for: memberID), currentState.enabled else {
-            throw SQLiteMemberInteractionMemoryStoreError.memoryDisabled
-        }
+        let currentState = try memoryConsentState(for: memberID)
         let statement = try prepare(
             "SELECT event_id, interaction_id, kind, source, recorded_at, "
                 + "exercise_disclosure FROM member_memory_events "
-                + "WHERE member_id = ? ORDER BY recorded_at ASC, id ASC;"
+                + "WHERE member_id = ? "
+                + (currentState?.enabled == true ? "" : "AND kind = 'meeting' ")
+                + "ORDER BY recorded_at ASC, id ASC;"
         )
         defer { sqlite3_finalize(statement) }
         try bind(memberID.rawValue, at: 1, in: statement)
@@ -87,7 +90,7 @@ public actor SQLiteMemberInteractionMemoryStore: MemberInteractionMemoryStore {
             case SQLITE_DONE:
                 return MemberMemoryEventBatch(
                     events: events,
-                    revision: currentState.revision
+                    revision: currentState?.revision ?? 0
                 )
             default:
                 throw SQLiteMemberInteractionMemoryStoreError.operationFailed
@@ -103,11 +106,14 @@ public actor SQLiteMemberInteractionMemoryStore: MemberInteractionMemoryStore {
         try validateMemoryEvent(event)
         try execute("BEGIN IMMEDIATE;")
         do {
+            if event.kind == .meeting {
+                try ensureMemoryConsentRow(for: memberID)
+            }
             guard let state = try memoryConsentState(for: memberID) else {
                 try execute("ROLLBACK;")
                 return MemberMemoryAppendResult(outcome: .rejected, revision: 0)
             }
-            guard state.enabled else {
+            guard state.enabled || event.kind == .meeting else {
                 try execute("ROLLBACK;")
                 return MemberMemoryAppendResult(
                     outcome: .rejected,
@@ -152,6 +158,7 @@ public actor SQLiteMemberInteractionMemoryStore: MemberInteractionMemoryStore {
             }
             try incrementMemoryRevision(for: memberID)
             try execute("COMMIT;")
+            notifyMutation(for: memberID, kind: .upsert)
             return MemberMemoryAppendResult(
                 outcome: .appended,
                 revision: state.revision &+ 1
@@ -275,13 +282,14 @@ public actor SQLiteMemberInteractionMemoryStore: MemberInteractionMemoryStore {
 
             if enabled == 0 {
                 let delete = try prepare(
-                    "DELETE FROM member_memory_events WHERE member_id = ?;"
+                    "DELETE FROM member_memory_events WHERE member_id = ? AND kind = 'exerciseDisclosure';"
                 )
                 defer { sqlite3_finalize(delete) }
                 try bind(memberID.rawValue, at: 1, in: delete)
                 try step(delete, expecting: SQLITE_DONE)
             }
             try execute("COMMIT;")
+            notifyMutation(for: memberID, kind: .upsert)
         } catch let error as SQLiteMemberInteractionMemoryStoreError {
             try? execute("ROLLBACK;")
             throw error
@@ -301,6 +309,7 @@ public actor SQLiteMemberInteractionMemoryStore: MemberInteractionMemoryStore {
             try step(delete, expecting: SQLITE_DONE)
             try incrementMemoryRevision(for: memberID)
             try execute("COMMIT;")
+            notifyMutation(for: memberID, kind: .upsert)
         } catch let error as SQLiteMemberInteractionMemoryStoreError {
             try? execute("ROLLBACK;")
             throw error
@@ -310,6 +319,11 @@ public actor SQLiteMemberInteractionMemoryStore: MemberInteractionMemoryStore {
         }
     }
 
+    public func deleteMemory(for memberID: MemberID) async throws {
+        try deleteMemoryBackup(for: memberID)
+        notifyMutation(for: memberID, kind: .delete)
+    }
+
     /// Performs retention maintenance for every member. Call this once during
     /// the Debug-Live composition startup before any session loads memory.
     public func pruneExpired(at now: Date) async throws {
@@ -317,6 +331,219 @@ public actor SQLiteMemberInteractionMemoryStore: MemberInteractionMemoryStore {
             throw SQLiteMemberInteractionMemoryStoreError.invalidMemoryDate
         }
         try pruneExpiredMemory(at: now)
+    }
+
+    public func exportMemoryBackup(
+        for memberID: MemberID
+    ) throws(SQLiteMemberInteractionMemoryStoreError) -> MemberMemoryBackupSnapshot? {
+        let consent = try memoryConsentState(for: memberID)
+        let statement = try prepare(
+            "SELECT event_id, interaction_id, kind, source, recorded_at, exercise_disclosure "
+                + "FROM member_memory_events WHERE member_id = ? "
+                + "ORDER BY recorded_at ASC, id ASC;"
+        )
+        defer { sqlite3_finalize(statement) }
+        try bind(memberID.rawValue, at: 1, in: statement)
+
+        var events: [MemberMemoryBackupEvent] = []
+        while true {
+            switch sqlite3_step(statement) {
+            case SQLITE_ROW:
+                guard let eventID = stringColumn(statement, at: 0),
+                      let interactionID = stringColumn(statement, at: 1),
+                      let kind = stringColumn(statement, at: 2),
+                      let source = stringColumn(statement, at: 3) else {
+                    throw .invalidStoredMemory
+                }
+                let recordedAt = Date(timeIntervalSince1970: sqlite3_column_double(statement, 4))
+                let disclosure = stringColumn(statement, at: 5)
+                events.append(MemberMemoryBackupEvent(
+                    eventID: eventID,
+                    interactionID: interactionID,
+                    kind: kind,
+                    source: source,
+                    recordedAt: recordedAt,
+                    exerciseDisclosure: disclosure
+                ))
+            case SQLITE_DONE:
+                guard consent != nil || !events.isEmpty else {
+                    return nil
+                }
+                return MemberMemoryBackupSnapshot(
+                    memberID: memberID.rawValue,
+                    consentEnabled: consent?.enabled ?? false,
+                    consentedAt: consent?.consentedAt,
+                    events: events
+                )
+            default:
+                throw .operationFailed
+            }
+        }
+    }
+
+    public func exportAllMemoryBackups() throws(SQLiteMemberInteractionMemoryStoreError) -> [MemberMemoryBackupSnapshot] {
+        let statement = try prepare(
+            "SELECT member_id FROM member_memory_consent "
+                + "UNION "
+                + "SELECT DISTINCT member_id FROM member_memory_events "
+                + "ORDER BY member_id ASC;"
+        )
+        defer { sqlite3_finalize(statement) }
+
+        var memberIDs: [MemberID] = []
+        while true {
+            switch sqlite3_step(statement) {
+            case SQLITE_ROW:
+                guard let raw = stringColumn(statement, at: 0),
+                      let memberID = try? MemberID(rawValue: raw) else {
+                    throw .invalidStoredMemory
+                }
+                memberIDs.append(memberID)
+            case SQLITE_DONE:
+                var snapshots: [MemberMemoryBackupSnapshot] = []
+                snapshots.reserveCapacity(memberIDs.count)
+                for memberID in memberIDs {
+                    if let snapshot = try exportMemoryBackup(for: memberID) {
+                        snapshots.append(snapshot)
+                    }
+                }
+                return snapshots
+            default:
+                throw .operationFailed
+            }
+        }
+    }
+
+    /// Idempotently merges a backed-up interaction-memory snapshot into the local
+    /// database. Returns `true` if consent or any event row changed.
+    @discardableResult
+    public func mergeMemoryBackup(
+        _ snapshot: MemberMemoryBackupSnapshot
+    ) throws(SQLiteMemberInteractionMemoryStoreError) -> Bool {
+        guard let memberID = try? MemberID(rawValue: snapshot.memberID) else {
+            throw .invalidStoredMemory
+        }
+        var didChange = false
+
+        try execute("BEGIN IMMEDIATE;")
+        do {
+            let existingConsent = try memoryConsentState(for: memberID)
+            if existingConsent == nil {
+                let statement = try prepare(
+                    "INSERT INTO member_memory_consent "
+                        + "(member_id, enabled, consented_at, revision) VALUES (?, ?, ?, 0);"
+                )
+                defer { sqlite3_finalize(statement) }
+                try bind(memberID.rawValue, at: 1, in: statement)
+                guard sqlite3_bind_int(statement, 2, snapshot.consentEnabled ? 1 : 0) == SQLITE_OK else {
+                    throw SQLiteMemberInteractionMemoryStoreError.operationFailed
+                }
+                if let consentedAt = snapshot.consentedAt, snapshot.consentEnabled {
+                    try bind(consentedAt.timeIntervalSince1970, at: 3, in: statement)
+                } else {
+                    guard sqlite3_bind_null(statement, 3) == SQLITE_OK else {
+                        throw SQLiteMemberInteractionMemoryStoreError.operationFailed
+                    }
+                }
+                try step(statement, expecting: SQLITE_DONE)
+                didChange = true
+            } else if let existingConsent, !existingConsent.enabled, snapshot.consentEnabled {
+                let statement = try prepare(
+                    "UPDATE member_memory_consent SET enabled = 1, consented_at = ?, "
+                        + "revision = revision + 1 WHERE member_id = ?;"
+                )
+                defer { sqlite3_finalize(statement) }
+                if let consentedAt = snapshot.consentedAt {
+                    try bind(consentedAt.timeIntervalSince1970, at: 1, in: statement)
+                } else {
+                    guard sqlite3_bind_null(statement, 1) == SQLITE_OK else {
+                        throw SQLiteMemberInteractionMemoryStoreError.operationFailed
+                    }
+                }
+                try bind(memberID.rawValue, at: 2, in: statement)
+                try step(statement, expecting: SQLITE_DONE)
+                didChange = true
+            }
+
+            var insertedEvents = 0
+            for event in snapshot.events {
+                let statement = try prepare(
+                    "INSERT OR IGNORE INTO member_memory_events "
+                        + "(member_id, event_id, interaction_id, kind, source, recorded_at, exercise_disclosure) "
+                        + "VALUES (?, ?, ?, ?, ?, ?, ?);"
+                )
+                defer { sqlite3_finalize(statement) }
+                try bind(memberID.rawValue, at: 1, in: statement)
+                try bind(event.eventID, at: 2, in: statement)
+                try bind(event.interactionID, at: 3, in: statement)
+                try bind(event.kind, at: 4, in: statement)
+                try bind(event.source, at: 5, in: statement)
+                try bind(event.recordedAt.timeIntervalSince1970, at: 6, in: statement)
+                if let disclosure = event.exerciseDisclosure {
+                    try bind(disclosure, at: 7, in: statement)
+                } else {
+                    guard sqlite3_bind_null(statement, 7) == SQLITE_OK else {
+                        throw SQLiteMemberInteractionMemoryStoreError.operationFailed
+                    }
+                }
+                try step(statement, expecting: SQLITE_DONE)
+                if sqlite3_changes(connection.pointer) > 0 {
+                    insertedEvents += 1
+                }
+            }
+
+            if insertedEvents > 0 {
+                try incrementMemoryRevision(for: memberID)
+                didChange = true
+            }
+
+            try execute("COMMIT;")
+            return didChange
+        } catch let error as SQLiteMemberInteractionMemoryStoreError {
+            try? execute("ROLLBACK;")
+            throw error
+        } catch {
+            try? execute("ROLLBACK;")
+            throw SQLiteMemberInteractionMemoryStoreError.operationFailed
+        }
+    }
+
+    public func deleteMemoryBackup(
+        for memberID: MemberID
+    ) throws(SQLiteMemberInteractionMemoryStoreError) {
+        try execute("BEGIN IMMEDIATE;")
+        do {
+            let deleteEvents = try prepare("DELETE FROM member_memory_events WHERE member_id = ?;")
+            defer { sqlite3_finalize(deleteEvents) }
+            try bind(memberID.rawValue, at: 1, in: deleteEvents)
+            try step(deleteEvents, expecting: SQLITE_DONE)
+
+            let deleteConsent = try prepare("DELETE FROM member_memory_consent WHERE member_id = ?;")
+            defer { sqlite3_finalize(deleteConsent) }
+            try bind(memberID.rawValue, at: 1, in: deleteConsent)
+            try step(deleteConsent, expecting: SQLITE_DONE)
+            try execute("COMMIT;")
+        } catch let error as SQLiteMemberInteractionMemoryStoreError {
+            try? execute("ROLLBACK;")
+            throw error
+        } catch {
+            try? execute("ROLLBACK;")
+            throw SQLiteMemberInteractionMemoryStoreError.operationFailed
+        }
+    }
+
+    private func notifyMutation(for memberID: MemberID, kind: BackupMutationKind) {
+        guard let observer = mutationObserver else { return }
+        Task {
+            await observer(memberID, kind)
+        }
+    }
+
+    private func stringColumn(_ statement: OpaquePointer, at index: Int32) -> String? {
+        guard let pointer = sqlite3_column_text(statement, index) else { return nil }
+        return pointer.withMemoryRebound(to: CChar.self, capacity: 1) {
+            String(validatingCString: $0)
+        }
     }
 
     private struct MemoryConsentState {

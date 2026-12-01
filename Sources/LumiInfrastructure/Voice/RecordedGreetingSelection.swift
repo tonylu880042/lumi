@@ -96,18 +96,57 @@ private extension StoreArrivalVitality {
     }
 }
 
+/// Selects which pre-recorded opening clip class should be played locally.
+public enum RecordedGreetingOpening: Equatable, Sendable {
+    case standard(VoiceContext)
+    case visitorEnrollInvite
+    case weeklyArrival(count: Int)
+    case weeklyMidVisitBuffer(count: Int)
+    case weeklyDeparture(count: Int)
+}
+
 /// Adapter-facing boundary for a selected prerecorded greeting.
 ///
 /// Implementations must preserve cancellation. The required stop hook ends
 /// active playback when the Realtime generation is stopped or lost.
 public protocol RecordedGreetingPlayer: Sendable {
     func play(context: VoiceContext) async throws
+    func play(opening: RecordedGreetingOpening) async throws
+    func play(opening: RecordedGreetingOpening, spokenLabel: String?) async throws
+    func play(
+        opening: RecordedGreetingOpening,
+        spokenLabel: String?,
+        calendarDirectives: VoiceCalendarDirectives
+    ) async throws
     /// Plays the generic, provider-independent conversational farewell.
     func playGoodbye() async throws
     func stop() async
 }
 
 public extension RecordedGreetingPlayer {
+    func play(opening: RecordedGreetingOpening) async throws {
+        switch opening {
+        case .standard(let context):
+            try await play(context: context)
+        case .visitorEnrollInvite:
+            try await play(context: .visitor)
+        case .weeklyArrival, .weeklyMidVisitBuffer, .weeklyDeparture:
+            try await play(context: .returningMember)
+        }
+    }
+
+    func play(opening: RecordedGreetingOpening, spokenLabel: String?) async throws {
+        try await play(opening: opening)
+    }
+
+    func play(
+        opening: RecordedGreetingOpening,
+        spokenLabel: String?,
+        calendarDirectives _: VoiceCalendarDirectives
+    ) async throws {
+        try await play(opening: opening, spokenLabel: spokenLabel)
+    }
+
     /// Legacy compositions without a dedicated farewell fail closed. The
     /// natural-closing tool is only advertised when the composition explicitly
     /// enables it with a player that implements this operation.
@@ -121,20 +160,92 @@ public extension RecordedGreetingPlayer {
 public actor RecordedGreetingCoordinator: RecordedGreetingPlayer {
     private let playback: RecordedVoicePlayback
     private let vitalityProvider: @Sendable () async -> StoreArrivalVitality
+    private let personalizedVoiceCache: PersonalizedGreetingVoiceCache?
     private var selector = RecordedGreetingSelector()
 
     public init(
         playback: RecordedVoicePlayback,
-        vitalityProvider: @escaping @Sendable () async -> StoreArrivalVitality
+        vitalityProvider: @escaping @Sendable () async -> StoreArrivalVitality,
+        personalizedVoiceCache: PersonalizedGreetingVoiceCache? = nil
     ) {
         self.playback = playback
         self.vitalityProvider = vitalityProvider
+        self.personalizedVoiceCache = personalizedVoiceCache
     }
 
     public func play(context: VoiceContext) async throws {
         let vitality = await vitalityProvider()
         let clip = selector.select(context: context, vitality: vitality)
         try await playback.play(clip)
+    }
+
+    public func play(opening: RecordedGreetingOpening) async throws {
+        switch opening {
+        case .standard(let context):
+            try await play(context: context)
+        case .visitorEnrollInvite:
+            if RecordedVoiceClip.visitorEnrollInvite.resource.url() != nil {
+                try await playback.play(.visitorEnrollInvite)
+            } else {
+                try await play(context: .visitor)
+            }
+        case .weeklyArrival(let count), .weeklyMidVisitBuffer(let count):
+            if let clip = RecordedVoiceClip.weeklyArrival(count: count) {
+                try await playback.play(clip)
+            } else {
+                try await play(context: .returningMember)
+            }
+        case .weeklyDeparture(let count):
+            if let clip = RecordedVoiceClip.weeklyDeparture(count: count) {
+                try await playback.play(clip)
+            } else {
+                try await play(context: .returningMember)
+            }
+        }
+    }
+
+    public func play(opening: RecordedGreetingOpening, spokenLabel: String?) async throws {
+        try await play(
+            opening: opening,
+            spokenLabel: spokenLabel,
+            calendarDirectives: .none
+        )
+    }
+
+    public func play(
+        opening: RecordedGreetingOpening,
+        spokenLabel: String?,
+        calendarDirectives: VoiceCalendarDirectives
+    ) async throws {
+        if calendarDirectives.isSilentMode {
+            return
+        }
+
+        if let personalizedVoiceCache,
+           let sequence = await personalizedVoiceCache.cachedPlaybackSequence(
+               for: opening,
+               spokenLabel: spokenLabel,
+               calendarDirectives: calendarDirectives
+           )
+        {
+            do {
+                try await playback.playSequence(urls: sequence)
+                return
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Fall back seamlessly to bundled full clip if a cached file is unreadable.
+            }
+        }
+
+        if let personalizedVoiceCache {
+            await personalizedVoiceCache.warmInBackground(for: opening, spokenLabel: spokenLabel)
+        }
+        if calendarDirectives.isTrialDay {
+            try await play(context: .visitor)
+            return
+        }
+        try await play(opening: opening)
     }
 
     /// Ends a conversation without assuming the visitor is leaving the store.

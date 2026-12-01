@@ -212,6 +212,8 @@ actor OpenAIWebRTCTransport: OpenAIRealtimeTransport {
         generation &+= 1
         let acceptedGeneration = generation
         lifecycle = .connecting
+        let startsWithLocalGreeting = configuration.usesExternalGreeting
+            && (purpose == .initial || purpose == .standby)
 
         do {
             try await validateCredential(
@@ -245,8 +247,6 @@ actor OpenAIWebRTCTransport: OpenAIRealtimeTransport {
             // setup is always closed on failure or cancellation. A local
             // opening keeps the microphone track disabled until playback has
             // finished; reconnects are already past the opening.
-            let startsWithLocalGreeting = configuration.usesExternalGreeting
-                && (purpose == .initial || purpose == .standby)
             peerWasStarted = true
             try await awaitCancellable {
                 try await self.peerDriver.prepare(
@@ -955,10 +955,14 @@ public struct OpenAIWebRTCTransportFactory: OpenAIRealtimeTransportFactory {
     /// Production iOS composition. Every invocation creates new collaborators
     /// and a new actor; no process-wide transport singleton is used.
     @available(iOS 17.0, *)
-    public init() {
+    public init(
+        audioPipeline: VoiceProcessingAudioPipeline = VoiceProcessingAudioPipeline()
+    ) {
         self.builder = {
             let peer = await MainActor.run {
-                OpenAIRealtimeWebRTCPeerDriver()
+                OpenAIRealtimeWebRTCPeerDriver(
+                    factory: audioPipeline.makePeerConnectionFactory()
+                )
             }
             let bargeInDetector = OpenAIRealtimeAdaptiveBargeInDetector(
                 levelSource: peer
@@ -966,7 +970,9 @@ public struct OpenAIWebRTCTransportFactory: OpenAIRealtimeTransportFactory {
             return OpenAIWebRTCTransport(
                 clock: OpenAIRealtimeSystemClock(),
                 permission: OpenAIRealtimeMicrophonePermission(),
-                audioSession: OpenAIRealtimeAudioSession(),
+                audioSession: OpenAIRealtimeAudioSession(
+                    audioPipeline: audioPipeline
+                ),
                 peerDriver: peer,
                 signaling: OpenAIRealtimeSDPSignalingClient(),
                 bargeInDetector: bargeInDetector

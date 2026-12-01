@@ -29,7 +29,7 @@ struct OpenAIRealtimeWebRTCPeerDriverTests {
         try await driver.prepare(mediaEnabled: true)
         driver.configureRemoteAudio(in: stream)
         #expect(track.isEnabled)
-        #expect(track.source.volume == 2.0)
+        #expect(track.source.volume == 1.6)
         await driver.close()
     }
 
@@ -56,7 +56,7 @@ struct OpenAIRealtimeWebRTCPeerDriverTests {
         try await driver.prepare(mediaEnabled: true)
         driver.configureRemoteAudioTrack(receiverTrack)
         #expect(track.isEnabled)
-        #expect(track.source.volume == 2.0)
+        #expect(track.source.volume == 1.6)
         await driver.close()
     }
 
