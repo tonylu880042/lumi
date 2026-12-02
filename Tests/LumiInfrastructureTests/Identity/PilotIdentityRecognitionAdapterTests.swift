@@ -79,7 +79,7 @@ struct PilotIdentityRecognitionAdapterTests {
     func emitsActualDecision() async throws {
         let member = try MemberID(rawValue: "member-a")
         let other = try MemberID(rawValue: "member-b")
-        let measurement = try evidence(best: member, score: 0.69, second: other, secondScore: 0.20)
+        let measurement = try evidence(best: member, score: 0.59, second: other, secondScore: 0.20)
         let source = RecordingPilotRecognitionSource(results: Array(repeating: .success(measurement), count: 3))
         let diagnostics = PilotDecisionDiagnosticRecorder()
         let adapter = PilotIdentityRecognitionAdapter(source: source, diagnosticSink: diagnostics.record)

@@ -79,12 +79,13 @@ public struct RecognitionConfidencePolicyConfiguration: Equatable, Sendable {
         self.requiredConfirmations = requiredConfirmations
     }
 
-    /// Owner-approved 44B physical-device pilot values.
+    /// Owner-approved physical-device pilot values (updated 2026-12-02 for
+    /// AdaFace IR-18 from 0.70 to 0.60 after real-device low-score diagnostics).
     ///
     /// These values are not a production validation claim. Release composition
     /// must not enable them until ADR-0004's dataset exit criteria are met.
     public static let pilot44B = RecognitionConfidencePolicyConfiguration(
-        validatedAcceptThreshold: 0.70,
+        validatedAcceptThreshold: 0.60,
         minimumMargin: 0.20,
         observationCount: 3,
         requiredConfirmations: 2

@@ -96,7 +96,7 @@ struct RecognitionValidationRecorderTests {
         #expect((row["session"] as? [String: Any])?["plannedEvents"] as? Int == 1)
         let session = try #require(row["session"] as? [String: Any])
         let configuration = try #require(session["configuration"] as? [String: Any])
-        #expect(configuration["v1AcceptThreshold"] as? Double == 0.70)
+        #expect(configuration["v1AcceptThreshold"] as? Double == 0.60)
         #expect(configuration["continuityRequiredObservationCount"] as? Int == 2)
     }
 }

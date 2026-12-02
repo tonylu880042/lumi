@@ -7,7 +7,7 @@ struct RecognitionConfidencePolicyTests {
     func pilotConfiguration() {
         let configuration = RecognitionConfidencePolicyConfiguration.pilot44B
 
-        #expect(configuration.acceptThreshold == 0.70)
+        #expect(configuration.acceptThreshold == 0.60)
         #expect(configuration.minimumMargin == 0.20)
         #expect(configuration.observationCount == 3)
         #expect(configuration.requiredConfirmations == 2)
@@ -63,13 +63,13 @@ struct RecognitionConfidencePolicyTests {
 
         let observation = try ranked(
             best: tony,
-            score: 0.70,
+            score: 0.60,
             second: ruby,
-            secondScore: 0.50
+            secondScore: 0.40
         )
         let decision = policy.decide(observations: [observation, observation, .noUsableFace])
 
-        let confidence = try RecognitionConfidence(value: 0.70)
+        let confidence = try RecognitionConfidence(value: 0.60)
         #expect(decision == .known(memberID: tony, confidence: confidence))
     }
 
@@ -80,7 +80,7 @@ struct RecognitionConfidencePolicyTests {
         let policy = RecognitionConfidencePolicy(configuration: .pilot44B)
         let low = try ranked(
             best: tony,
-            score: 0.70.nextDown,
+            score: 0.60.nextDown,
             second: ruby,
             secondScore: 0.10
         )
@@ -211,7 +211,7 @@ struct RecognitionConfidencePolicyTests {
         let tonyHigh = try ranked(best: tony, score: 0.85, second: ruby, secondScore: 0.30)
         let tonyPass = try ranked(best: tony, score: 0.76, second: ruby, secondScore: 0.40)
         let rubyPass = try ranked(best: ruby, score: 0.80, second: tony, secondScore: 0.30)
-        let lowScore = try ranked(best: tony, score: 0.65, second: ruby, secondScore: 0.20)
+        let lowScore = try ranked(best: tony, score: 0.55, second: ruby, secondScore: 0.20)
 
         // Single observation is never decisive for 2-of-3.
         #expect(policy.earlyDecision(partialObservations: [tonyHigh]) == nil)

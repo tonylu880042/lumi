@@ -46,7 +46,7 @@ Component byte counts and SHA-256 checksums are locked in `App/LumiApp/Resources
 
 - Old `SFace.mlpackage` and `SFace-Apache-2.0.txt` are removed from the App bundle.
 - SQLite retains its existing schema; `model_version = 'adaface-ir18-webface4m-fp16'` naturally isolates new 512D records from prior `sface-opencv-zoo-4.10.0-fp32` test rows without destructive schema migration.
-- Domain confidence policy thresholds remain at `pilot44B` (`0.70` Top-1, `0.20` Top-1/Top-2 margin, 2/3 confirmations) until physical-device calibration measures genuine and open-set impostor cosine distributions for AdaFace IR-18.
+- Domain confidence policy thresholds initially remained at `pilot44B` (`0.70` Top-1, `0.20` Top-1/Top-2 margin, 2/3 confirmations). On 2026-12-02, after physical-device diagnostics showed genuine Top-1 scores around `0.75–0.80` vs. impostor Top-2 scores around `0.15–0.20` (`0.55–0.60` margin) and repeated `low-score` false rejections under minor hair/pose variation, the owner approved lowering the `pilot44B` Top-1 acceptance threshold to `0.60` while keeping `0.20` margin and 2/3 confirmations pending full dataset calibration.
 
 ## Consequences
 
