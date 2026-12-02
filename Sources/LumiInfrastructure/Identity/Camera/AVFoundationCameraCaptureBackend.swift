@@ -375,6 +375,9 @@ private final class AVFoundationNativeCameraCaptureRun:
     ) throws {
         self.sessionQueue = sessionQueue
         self.session = AVCaptureSession()
+        #if os(iOS)
+        self.session.automaticallyConfiguresApplicationAudioSession = false
+        #endif
 
         guard plan.camera == .frontBuiltInWideAngle,
               plan.pixelFormat == .bgra32,

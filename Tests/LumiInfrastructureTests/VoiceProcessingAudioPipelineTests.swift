@@ -315,13 +315,13 @@ struct VoiceProcessingAudioPipelineTests {
         #expect(backend.stopCount == 1)
     }
 
-    @Test("prewarm and standalone local greeting playback stay in playbackOnly mode without activating microphone")
+    @Test("standalone local clip reuses prewarmed unit without restart and stops immediately after completion even with prewarm grace period")
     @MainActor
-    func standaloneLocalPlaybackNeverActivatesDuplexMicrophone() async throws {
+    func standaloneClipReusesPrewarmedUnitAndStopsImmediatelyOnCompletion() async throws {
         let backend = ManualVoiceProcessingUnitBackend(sampleRate: 48_000)
         let pipeline = VoiceProcessingAudioPipeline(
             backend: backend,
-            stopGracePeriod: .milliseconds(250)
+            stopGracePeriod: .seconds(12)
         )
         let player = AVFoundationRecordedVoicePlayer(pipeline: pipeline)
 
@@ -336,8 +336,8 @@ struct VoiceProcessingAudioPipelineTests {
             if backend.startCount >= 1 { break }
             try await Task.sleep(for: .milliseconds(5))
         }
-        #expect(backend.startedModes == [.playbackOnly])
-        #expect(backend.activeMode == .playbackOnly)
+        #expect(backend.startCount == 1)
+        #expect(backend.isRunning)
 
         let resource = RecordedVoiceResource(
             name: clipURL.deletingPathExtension().lastPathComponent,
@@ -351,17 +351,25 @@ struct VoiceProcessingAudioPipelineTests {
             )
         }
         await waitUntil { pipeline.hasActiveRecordedClip }
-        #expect(backend.startedModes == [.playbackOnly])
-        #expect(backend.activeMode == .playbackOnly)
+        #expect(backend.startCount == 1)
 
         _ = backend.pullPlayoutFrames(count: 240)
         try await playTask.value
-        #expect(backend.startedModes == [.playbackOnly])
+
+        // Once playback ends with no live session, the audio unit must stop
+        // immediately so the iOS microphone indicator does not linger.
+        for _ in 0 ..< 100 {
+            if !backend.isRunning { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(!backend.isRunning)
+        #expect(backend.startCount == 1)
+        #expect(backend.stopCount == 1)
     }
 
-    @Test("direct live streaming upgrades from playbackOnly to duplexVoiceProcessing and immediately stops duplex on close even with grace period")
+    @Test("direct live streaming shares prewarmed unit with zero restart and stops immediately on close even with grace period")
     @MainActor
-    func directLiveStreamingUpgradesAndReleasesDuplexImmediately() async throws {
+    func directLiveStreamingSharesWarmUnitAndStopsImmediatelyOnClose() async throws {
         let backend = ManualVoiceProcessingUnitBackend(sampleRate: 48_000)
         let pipeline = VoiceProcessingAudioPipeline(
             backend: backend,
@@ -373,17 +381,17 @@ struct VoiceProcessingAudioPipelineTests {
             if backend.startCount >= 1 { break }
             try await Task.sleep(for: .milliseconds(5))
         }
-        #expect(backend.activeMode == .playbackOnly)
+        #expect(backend.startCount == 1)
+        #expect(backend.isRunning)
 
         pipeline.setDirectLiveStreamingActive(true)
-        #expect(backend.activeMode == .duplexVoiceProcessing)
-        #expect(backend.startedModes == [.playbackOnly, .duplexVoiceProcessing])
+        #expect(backend.startCount == 1)
+        #expect(backend.stopCount == 0)
+        #expect(backend.isRunning)
 
-        // Closing live streaming must release duplex voice processing immediately
-        // instead of holding the microphone open for the 12-second grace period.
         pipeline.setDirectLiveStreamingActive(false)
         #expect(!backend.isRunning)
-        #expect(backend.activeMode == nil)
+        #expect(backend.stopCount == 1)
     }
 
     private func writeTemporaryWAV(sampleRate: UInt32, samples: [Int16]) throws -> URL {
@@ -433,8 +441,6 @@ private final class ManualVoiceProcessingUnitBackend: VoiceProcessingUnitBackend
     private(set) var startCount = 0
     private(set) var stopCount = 0
     private(set) var isRunning = false
-    private(set) var activeMode: VoiceProcessingAudioUnitMode?
-    private(set) var startedModes: [VoiceProcessingAudioUnitMode] = []
     private(set) var stopCalledInsideRenderCallback = false
     private var renderThread: Thread?
     let sampleRate: Double
@@ -448,16 +454,11 @@ private final class ManualVoiceProcessingUnitBackend: VoiceProcessingUnitBackend
         lock.withLock { self.renderHandler = handler }
     }
 
-    func start(mode: VoiceProcessingAudioUnitMode) -> Bool {
+    func start() -> Bool {
         lock.withLock {
-            if isRunning, activeMode == mode { return true }
-            if isRunning {
-                stopCount += 1
-            }
+            guard !isRunning else { return true }
             startCount += 1
             isRunning = true
-            activeMode = mode
-            startedModes.append(mode)
             return true
         }
     }
@@ -470,7 +471,6 @@ private final class ManualVoiceProcessingUnitBackend: VoiceProcessingUnitBackend
             guard isRunning else { return }
             stopCount += 1
             isRunning = false
-            activeMode = nil
         }
     }
 
