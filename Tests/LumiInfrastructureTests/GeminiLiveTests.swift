@@ -475,8 +475,14 @@ struct GeminiLiveTests {
         #expect(await greeting.playedOpenings == [.visitorEnrollInvite])
         #expect(await waitForCondition { await transport.lastConnectedInstructions != nil })
         let instructions = await transport.lastConnectedInstructions ?? ""
+        #expect(instructions.contains("小助手 Lumi"))
+        #expect(instructions.contains("提醒重要通知"))
+        #expect(instructions.contains("認識我做什麼"))
         #expect(instructions.contains("我可以跟妳認識嗎"))
         #expect(instructions.contains("begin_visitor_enrollment"))
+        #expect(instructions.contains("complete_visitor_enrollment"))
+        #expect(instructions.contains("太棒了"))
+        #expect(instructions.contains("我認識妳囉"))
 
         await greeting.finishPlay()
         #expect(await waitForCondition { await transport.microphoneHistory == [true] })
@@ -688,6 +694,54 @@ struct GeminiLiveTests {
         await transport.emit(.assistantOutputEnded)
         #expect(await waitForCondition { await transport.closeCount == 1 })
         #expect(await transport.microphoneHistory == [true, false])
+        await adapter.stop()
+    }
+
+    @Test("post-enrollment farewell extends closing timeout once assistant starts speaking so speech is not cut off")
+    func postEnrollmentFarewellExtendsTimeoutOnceAssistantStartsSpeaking() async throws {
+        let transport = MockGeminiLiveTransport(holdConnectUntilReleased: false)
+        let greeting = MockGeminiGreetingPlayer()
+        let adapter = GeminiLiveAdapter(
+            configuration: GeminiLiveConfiguration(
+                interactionPolicy: .enrollmentOnly,
+                initialSilenceTimeout: .seconds(10),
+                maxLiveConversationDuration: .seconds(30),
+                postEnrollmentClosingTimeout: .milliseconds(80)
+            ),
+            tokenSource: StubGeminiTokenSource(),
+            transportFactory: MockGeminiTransportFactory(transports: [transport]),
+            enablesVisitorEnrollmentTools: true,
+            recordedGreeting: greeting
+        )
+
+        try await adapter.start(context: .visitor)
+        await greeting.waitForPlay()
+        await greeting.finishPlay()
+        #expect(await waitForCondition { await transport.microphoneHistory == [true] })
+
+        let address = try VoiceMemberAddress(spokenLabel: "康妮")
+        let call = VoiceToolCall(
+            callID: "enroll-complete-farewell",
+            kind: .completeVisitorEnrollment(address)
+        )
+        await transport.emit(.toolCall(call, functionName: "complete_visitor_enrollment"))
+        try await adapter.sendToolResult(
+            VoiceToolResult(
+                callID: "enroll-complete-farewell",
+                payload: .enrollmentCompleted(address)
+            )
+        )
+
+        // Gemini starts speaking before the short pre-speech timeout expires
+        await transport.emit(.assistantOutputStarted)
+        try await Task.sleep(for: .milliseconds(160))
+
+        // Must NOT be cut off mid-sentence while still speaking
+        #expect(await transport.closeCount == 0)
+
+        // Closes cleanly once the farewell finishes playing
+        await transport.emit(.assistantOutputEnded)
+        #expect(await waitForCondition { await transport.closeCount == 1 })
         await adapter.stop()
     }
 

@@ -140,7 +140,7 @@ enum GeminiLiveWireEncoder {
             ])
             declarations.append([
                 "name": "complete_visitor_enrollment",
-                "description": "Commit the pending face enrollment after the visitor states how Lumi should address them.",
+                "description": "Commit the pending face enrollment after the visitor states how Lumi should address them. Once it succeeds, immediately speak a brief cheerful closing confirmation using spoken_label.",
                 "behavior": "BLOCKING",
                 "parameters": [
                     "type": "OBJECT",

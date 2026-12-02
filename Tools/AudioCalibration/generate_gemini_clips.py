@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.client
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -55,7 +57,7 @@ ALL_CLIPS: list[tuple[str, str]] = [
     ("02-welcome.wav", "嗨～歡迎來到 Curves！今天也很開心見到你喔！"),
     ("03-welcome.wav", "哈囉～歡迎光臨 Curves！有需要都可以跟我說喔！"),
     # Unknown visitor immediate enrollment invitation (0ms Scheme B)
-    ("visitor-enroll-invite.wav", "哈囉你好！歡迎來到 Curves～如果妳同意，Lumi 會記下三份臉部特徵方便下次認出妳，不會保存照片喔！我可以跟妳認識嗎？"),
+    ("visitor-enroll-invite.wav", "哈囉你好！我是 Curves 小助手 Lumi，可以幫妳打招呼和提醒重要通知喔！如果妳同意，我會記下三份臉部特徵方便下次認出妳，不存照片。我可以跟妳認識嗎？"),
     # Generic returning fallback (calm / happy / excited)
     ("04-returning.wav", "嗨～歡迎回來，很開心又見到你喔！"),
     ("05-returning.wav", "歡迎回來！今天也很棒喔，一起加油吧！"),
@@ -110,7 +112,11 @@ def _synthesize_wav(
                     ],
                 }
             ],
-            "response_format": {"type": "audio"},
+            "response_format": {
+                "type": "audio",
+                "mime_type": "audio/wav",
+                "sample_rate": audio_calibration.REQUIRED_SAMPLE_RATE,
+            },
             "generation_config": {
                 "speech_config": [{"voice": voice}],
             },
@@ -124,16 +130,43 @@ def _synthesize_wav(
         headers={
             "x-goog-api-key": api_key,
             "Content-Type": "application/json",
+            "Connection": "close",
         },
     )
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            body = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        detail = error.read().decode("utf-8", errors="replace").strip()
-        raise RuntimeError(
-            f"Gemini TTS request failed (HTTP {error.code}): {detail[:400]}"
-        ) from error
+    body: dict[str, Any] | None = None
+    last_error: Exception | None = None
+    for attempt in range(1, 5):
+        try:
+            with urllib.request.urlopen(request, timeout=90) as response:
+                body = json.loads(response.read().decode("utf-8"))
+                break
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", errors="replace").strip()
+            if error.code in (429, 500, 502, 503, 504) and attempt < 4:
+                print(f"  [retry {attempt}/3] HTTP {error.code}, waiting...", file=sys.stderr)
+                time.sleep(2 * attempt)
+                continue
+            raise RuntimeError(
+                f"Gemini TTS request failed (HTTP {error.code}): {detail[:400]}"
+            ) from error
+        except (
+            http.client.RemoteDisconnected,
+            http.client.HTTPException,
+            urllib.error.URLError,
+            TimeoutError,
+            OSError,
+        ) as error:
+            last_error = error
+            if attempt < 4:
+                print(f"  [retry {attempt}/3] {type(error).__name__}: {error}", file=sys.stderr)
+                time.sleep(2 * attempt)
+                continue
+            raise RuntimeError(
+                f"Gemini TTS request failed after 4 attempts: {error}"
+            ) from error
+
+    if body is None:
+        raise RuntimeError(f"Gemini TTS request failed: {last_error}")
 
     audio_b64: str | None = None
     for step in body.get("steps", []):
@@ -142,6 +175,8 @@ def _synthesize_wav(
         for block in step.get("content", []):
             if block.get("type") == "audio" and block.get("data"):
                 audio_b64 = block["data"]
+    if not audio_b64 and isinstance(body.get("output_audio"), dict):
+        audio_b64 = body["output_audio"].get("data")
 
     if not audio_b64:
         raise RuntimeError(

@@ -44,6 +44,10 @@ struct OpenAIRealtimeConfigurationTests {
         #expect(anonymousReturningPrompt.contains("沒有可使用的稱呼"))
         #expect(anonymousReturningPrompt.contains("單一句子當成固定開場"))
         let enrollmentPrompt = OpenAIConversationPrompts.enrollmentCapableVisitor
+        #expect(enrollmentPrompt.contains("小助手"))
+        #expect(enrollmentPrompt.contains("提醒"))
+        #expect(enrollmentPrompt.contains("通知"))
+        #expect(enrollmentPrompt.contains("認識我做什麼"))
         #expect(enrollmentPrompt.contains("我可以跟你認識嗎？"))
         #expect(enrollmentPrompt.contains("擷取三份臉部特徵樣本"))
         #expect(enrollmentPrompt.contains("不會保存照片"))
@@ -52,6 +56,9 @@ struct OpenAIRealtimeConfigurationTests {
         #expect(enrollmentPrompt.contains("begin_visitor_enrollment"))
         #expect(enrollmentPrompt.contains("工具成功回傳三份樣本後，再詢問"))
         #expect(enrollmentPrompt.contains("取得可用稱呼後才呼叫 complete_visitor_enrollment"))
+        #expect(enrollmentPrompt.contains("太棒了"))
+        #expect(enrollmentPrompt.contains("我認識妳囉"))
+        #expect(enrollmentPrompt.contains("不再提問"))
         #expect(OpenAIConversationPrompts.anonymousVisitor
             .contains("一般問候"))
         #expect(OpenAIConversationPrompts.preWorkoutReminder

@@ -68,8 +68,8 @@
     },
     {
       "file": "visitor-enroll-invite.wav",
-      "sha256": "c03c37f8ae7a86e41080a663ce6eb59673376d2ff4d679e1426bdb6e82c4510d",
-      "frames": 247827,
+      "sha256": "22f7f875cd4870b91fe2052747d6fe7d22bab1b53c32f1443da4c413842b469c",
+      "frames": 306451,
       "sample_rate": 24000,
       "channels": 1,
       "bytes_per_sample": 2

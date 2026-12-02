@@ -44,6 +44,7 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
     private let recordedGreeting: (any RecordedGreetingPlayer)?
     private let personalizedVoiceCache: PersonalizedGreetingVoiceCache?
     private let thinkingRecoveryTimeout: Duration
+    private let postEnrollmentPlaybackTimeout: Duration
     private let now: @Sendable () -> Date
 
     private var phase: Phase = .idle
@@ -122,6 +123,7 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
         recordedGreeting: (any RecordedGreetingPlayer)? = nil,
         personalizedVoiceCache: PersonalizedGreetingVoiceCache? = nil,
         thinkingRecoveryTimeout: Duration = .seconds(4),
+        postEnrollmentPlaybackTimeout: Duration = .seconds(12),
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.baseConfiguration = configuration
@@ -134,6 +136,7 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
         self.recordedGreeting = recordedGreeting
         self.personalizedVoiceCache = personalizedVoiceCache
         self.thinkingRecoveryTimeout = thinkingRecoveryTimeout
+        self.postEnrollmentPlaybackTimeout = postEnrollmentPlaybackTimeout
         self.now = now
     }
 
@@ -635,6 +638,12 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
                 case .assistantOutputStarted:
                     cancelInitialSilenceTimer()
                     cancelThinkingRecovery()
+                    if enrollmentCompletedAwaitingFarewell {
+                        armPostEnrollmentClose(
+                            generation: acceptedGeneration,
+                            timeout: postEnrollmentPlaybackTimeout
+                        )
+                    }
                     switch turnPhase {
                     case .listening:
                         publish(.userSpeechEnded)
@@ -917,7 +926,7 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
         if let localOpening {
             switch localOpening {
             case .visitorEnrollInvite:
-                instructions += "\n本機剛剛已經用你的聲音向這位新訪客打招呼、說明「如果妳同意，Lumi 會記下三份臉部特徵方便下次認出妳，不會保存照片喔！」，並已經問完「我可以跟妳認識嗎？」。現在正在等待對方回覆：絕對不要重複打招呼或重講隱私說明；只要對方明確同意（例如說「好」、「可以」、「沒問題」），就立刻呼叫 begin_visitor_enrollment，擷取成功後立刻簡短詢問「我該怎麼稱呼您呢？」，取得稱呼後呼叫 complete_visitor_enrollment。若對方婉拒或聊別的話題，自然回應即可不要勉強。"
+                instructions += "\n本機剛剛已經用你的聲音向這位新訪客自我介紹「我是 Curves 小助手 Lumi，可以幫妳打招呼和提醒重要通知喔！如果妳同意，我會記下三份臉部特徵方便下次認出妳，不存照片。」，並已經問完「我可以跟妳認識嗎？」。現在正在等待對方回覆：絕對不要重複打招呼或重講整段開場；若對方詢問「認識我做什麼？」或用途，簡短說明自己是店內小助手，下次來可以幫妳打招呼、提醒運動進度與轉達教練／門市重要通知，且只記特徵不存照片，說完再溫柔確認一次是否同意；只要對方明確同意（例如說「好」、「可以」、「沒問題」），就立刻呼叫 begin_visitor_enrollment，擷取成功後立刻簡短詢問「我該怎麼稱呼您呢？」，取得稱呼後呼叫 complete_visitor_enrollment；工具成功回傳後，務必立刻用對方剛說的稱呼開心地說一句簡短結束語（例如「太棒了，[稱呼]，我認識妳囉！下次來我就會認出妳，祝妳今天運動愉快！」），說完自然收尾不再提問。若對方婉拒或聊別的話題，自然回應即可不要勉強。"
             case .weeklyArrival(let count), .weeklyMidVisitBuffer(let count):
                 instructions += "\n" + OpenAIConversationPrompts.externalGreetingAlreadyPlayed
                 instructions += "\n本機剛剛已經用你的聲音向會員播報「這週已經來 \(count) 次」的進店鼓勵；絕對不要再重複打招呼或重報次數，靜待會員主動開口說話後再自然回應。"
@@ -1168,12 +1177,15 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
         }
     }
 
-    private func armPostEnrollmentClose(generation acceptedGeneration: UInt64) {
+    private func armPostEnrollmentClose(
+        generation acceptedGeneration: UInt64,
+        timeout: Duration? = nil
+    ) {
         postEnrollmentCloseTask?.cancel()
-        let timeout = baseConfiguration.postEnrollmentClosingTimeout
+        let effectiveTimeout = timeout ?? baseConfiguration.postEnrollmentClosingTimeout
         postEnrollmentCloseTask = Task { [weak self] in
             do {
-                try await Task.sleep(for: timeout)
+                try await Task.sleep(for: effectiveTimeout)
             } catch {
                 return
             }
