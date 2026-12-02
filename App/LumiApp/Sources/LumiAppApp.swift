@@ -48,11 +48,11 @@ struct AppCompositionFactory {
         self.builder = builder ?? Self.productionBuilder
     }
 
-    /// Member interaction memory is an explicitly bounded Debug-Live pilot
-    /// capability. Mock and Release compositions must not construct or expose
-    /// its operator surface.
+    /// Member interaction memory and profile management are enabled for Live
+    /// builds (`Debug-Live` and `Release-Live` / TestFlight) and remain absent
+    /// in Mock compositions.
     static func memberMemoryManagementEnabled(for plan: AppCompositionPlan) -> Bool {
-#if DEBUG && LUMI_LIVE
+#if LUMI_LIVE
         if case .live = plan { return true }
 #endif
         return false
@@ -417,17 +417,23 @@ struct AppCompositionFactory {
                         .voiceMemberAddress(for: memberID)
                 }
             let memberDirectoryProvider:
-                @Sendable () async -> [(id: MemberID, spokenLabel: String)] = {
+                @Sendable () async -> [StoreCalendarMemberEntry] = {
                     guard let profiles = try? await identityServiceLoader.memberMemoryProfiles() else {
                         return []
                     }
-                    return profiles.map { (id: $0.memberID, spokenLabel: $0.spokenLabel) }
+                    return profiles.map {
+                        StoreCalendarMemberEntry(
+                            id: $0.memberID,
+                            spokenLabel: $0.spokenLabel,
+                            memberNumber: $0.memberNumber
+                        )
+                    }
                 }
             let calendarIdleBox = LiveCalendarIdleBox()
             let calendarAutomationModel: CalendarAutomationModel? = calendarDispatcher.map { dispatcher in
                 CalendarAutomationModel(
                     dispatcher: dispatcher,
-                    memberDirectoryProvider: memberDirectoryProvider,
+                    memberEntryDirectoryProvider: memberDirectoryProvider,
                     isAssistantIdleProvider: {
                         calendarIdleBox.isAssistantIdle()
                     }
@@ -441,8 +447,15 @@ struct AppCompositionFactory {
                         return await dispatcher.resolveVisit(
                             memberID: memberID,
                             visitStage: stage,
-                            enrolledDirectory: directory
+                            memberDirectory: directory,
+                            commitsExecutionImmediately: false
                         )
+                    }
+                }
+            let calendarVisitExecutionCommitter: (@Sendable ([String]) async -> Void)? =
+                calendarDispatcher.map { dispatcher in
+                    { @Sendable keys in
+                        await dispatcher.commitVisitExecution(keys: keys)
                     }
                 }
             let coordinator = AssistantSessionCoordinator(
@@ -454,7 +467,8 @@ struct AppCompositionFactory {
                 visitorEnrollmentToolCallConfiguration:
                     visitorEnrollmentToolCallConfiguration,
                 memberMemoryConfiguration: memberMemoryConfiguration,
-                calendarVisitResolver: calendarVisitResolver
+                calendarVisitResolver: calendarVisitResolver,
+                calendarVisitExecutionCommitter: calendarVisitExecutionCommitter
             )
             let simulationModel = SessionSimulationModel(
                 coordinator: coordinator,
@@ -472,8 +486,6 @@ struct AppCompositionFactory {
             calendarIdleBox.attach(simulationModel)
 #if LUMI_LIVE
             simulationRefreshBox.attach(simulationModel)
-#endif
-#if DEBUG && LUMI_LIVE
             let memberMemoryManagementModel: MemberMemoryManagementModel? =
                 MemberMemoryManagementModel(
                     store: memberMemoryStore,
@@ -485,6 +497,9 @@ struct AppCompositionFactory {
                         store: memberMemoryStore
                     ),
                     renameUseCase: RenameEnrolledMemberUseCase(
+                        identityManagement: identityServiceLoader
+                    ),
+                    updateProfileUseCase: UpdateEnrolledMemberProfileUseCase(
                         identityManagement: identityServiceLoader
                     ),
                     deleteUseCase: DeleteEnrolledMemberUseCase(
@@ -501,6 +516,12 @@ struct AppCompositionFactory {
                     },
                     onIdentityGalleryChanged: {
                         await simulationModel.refreshEnrollmentSummary()
+                    },
+                    onSpokenLabelUpdated: { newLabel in
+                        await personalizedVoiceCache?.warmInBackground(
+                            spokenLabel: newLabel,
+                            weeklyCount: nil
+                        )
                     }
                 )
 #else

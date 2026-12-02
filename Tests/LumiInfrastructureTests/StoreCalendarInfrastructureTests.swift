@@ -92,6 +92,11 @@ struct StoreCalendarInfrastructureTests {
                 startDate: now, endDate: now.addingTimeInterval(3600), isAllDay: true
             ),
             StoreCalendarTask(
+                id: "3b", eventIdentifier: "3b", tag: .memberReminder, targetNickname: "Sherry",
+                sanitizedNotes: "是否要參加女神比賽？",
+                startDate: now, endDate: now.addingTimeInterval(3600), isAllDay: true
+            ),
+            StoreCalendarTask(
                 id: "4", eventIdentifier: "4", tag: .birthdayGreeting, targetNickname: "小美",
                 sanitizedNotes: "小美生日快樂！",
                 startDate: now, endDate: now.addingTimeInterval(3600), isAllDay: true
@@ -119,16 +124,46 @@ struct StoreCalendarInfrastructureTests {
         )
         #expect(birthdaySeq?.count == 2)
 
-        // Departure with measurement week + coach reminder appends both clips!
+        // Arrival with spoken member reminder appends the synthesized reminder announcement!
+        let arrivalWithSpokenReminder = await cache.cachedPlaybackSequence(
+            for: .weeklyArrival(count: 3),
+            spokenLabel: "小美",
+            calendarDirectives: VoiceCalendarDirectives(
+                memberReminderMessage: "是否要參加女神比賽？"
+            )
+        )
+        #expect(arrivalWithSpokenReminder?.count == 3)
+
+        // Arrival with BOTH spoken member reminder AND store broadcast appends both clips in sequence!
+        let arrivalWithReminderAndBroadcast = await cache.cachedPlaybackSequence(
+            for: .weeklyArrival(count: 3),
+            spokenLabel: "小美",
+            calendarDirectives: VoiceCalendarDirectives(
+                memberReminderMessage: "是否要參加女神比賽？",
+                storeBroadcastMessage: "記得多補充水分喔！"
+            )
+        )
+        #expect(arrivalWithReminderAndBroadcast?.count == 4)
+
+        // Arrival with blank-note member reminder appends generic coach reminder cue!
+        let arrivalWithGenericCue = await cache.cachedPlaybackSequence(
+            for: .weeklyArrival(count: 3),
+            spokenLabel: "小美",
+            calendarDirectives: VoiceCalendarDirectives(
+                showsCoachReminderCue: true
+            )
+        )
+        #expect(arrivalWithGenericCue?.count == 3)
+
+        // Departure with measurement week appends measurement week suffix
         let departureSeq = await cache.cachedPlaybackSequence(
             for: .weeklyDeparture(count: 3),
             spokenLabel: "小美",
             calendarDirectives: VoiceCalendarDirectives(
-                appendsMeasurementWeekReminder: true,
-                showsCoachReminderCue: true
+                appendsMeasurementWeekReminder: true
             )
         )
-        #expect(departureSeq?.count == 4)
+        #expect(departureSeq?.count == 3)
 
         // Silent mode returns nil sequence
         let silentSeq = await cache.cachedPlaybackSequence(

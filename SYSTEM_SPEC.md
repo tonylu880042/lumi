@@ -1,5 +1,23 @@
 # Curves Lumi — System Specification
 
+## Owner amendment — 2026-12-02 (Member profile metadata & calendar disambiguation)
+
+Enrolled member profiles retain their immutable internal UUID `MemberID` and
+support coach-managed editing of `spoken_label` plus optional coach-only store
+fields in the unified Settings member-management sheet (voice enrollment still
+asks only for the spoken label):
+- `memberNumber`: optional 1–32 char alphanumeric/`-` store identifier (trimmed,
+  full-width ASCII normalized, case-insensitively unique per store).
+- `realName` (<= 64 chars), `birthday` (month/day), and `coachNotes` (<= 500 chars):
+  strictly coach-only local + iCloud private-DB metadata; never spoken by Lumi,
+  never sent to voice providers, and never logged.
+- Updating `spoken_label` triggers background `Leda` voice cache pre-synthesis
+  (`PersonalizedGreetingVoiceCache.warmInBackground`) for the new label.
+- Calendar `[生日祝賀]` and `[提醒會員]` triggers also accept unique member
+  numbers (directly or via `#<memberNumber>` alongside a human-readable nickname)
+  to disambiguate duplicate nicknames; an explicit unknown `#<memberNumber>` fails
+  closed without falling back to nickname matching.
+
 ## Owner amendment — 2026-12-02
 
 Calendar Task Dispatcher (Phase 1–3) reads a designated store calendar (default
@@ -9,14 +27,20 @@ daily Asia/Taipei deduplication:
   (suppresses new-visitor face enrollment, plays trial welcome, displays offline
   coach-notify button with local chime + banner), `[量身週]` (appends reminder on
   `>= 35m` departure once per member per day).
-- Scheduled point-in-time broadcasts: `[廣播]` pre-synthesizes HTML-stripped
-  notes (<= 60 chars) in `Leda` voice and plays only when `.idle` within a 3-min
-  window (falls back to subtitle banner if offline & uncached).
+- Store broadcasts: `[廣播]` pre-synthesizes HTML-stripped notes (<= 60 chars)
+  in `Leda` voice and speaks once per arriving enrolled member per Asia/Taipei
+  day while the event window is active (supports all-day and multi-day
+  campaigns; never speaks to an empty doorway when `.idle`). When a member also
+  has an arrival `[提醒會員]` on the same day, both segments are spoken in
+  sequence and rendered on the screen banner.
 - Member triggers: `[生日祝賀] <稱呼>` (overrides arrival greeting once per day
-  with celebration Avatar event) and `[提醒會員] <稱呼>` (triggers on `>= 35m`
-  departure once per day with discreet cue + generic non-sensitive screen card;
-  private notes are never spoken or rendered). Duplicate nicknames are strictly
-  skipped and flagged in Settings.
+  with celebration Avatar event) and `[提醒會員] <稱呼>` (triggers immediately on
+  arrival once per day; when notes are present, sanitizes up to 60 chars,
+  pre-synthesizes in `Leda` voice, and speaks aloud + renders the matching
+  banner card; when notes are blank, falls back to the generic coach reminder
+  cue and card). Leading tags accept `[ ]`, `［ ］`, and `【 】`. Duplicate
+  nicknames are strictly skipped and flagged in Settings (disambiguated via
+  unique member number or `#<memberNumber>`).
 
 ## Owner amendment — 2026-12-01
 

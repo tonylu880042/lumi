@@ -80,8 +80,30 @@ struct CalendarAutomationModelTests {
 
         #expect(model.authorizationStatus == .authorized)
         #expect(model.activeModeBadges.map(\.label) == ["體驗日模式"])
-        #expect(model.activeBroadcastBanner == "記得多補充水分喔！")
+        #expect(model.activeBroadcastBanner == nil)
         #expect(model.todayTasks.contains(where: { $0.isWarning && $0.statusLabel.contains("同名衝突") }))
+        #expect(model.todayTasks.contains(where: { $0.tagLabel == "門市廣播" && $0.isActive }))
+
+        // Apply visit resolution carrying both personal reminder and store broadcast
+        model.applyVisitResolution(
+            StoreCalendarVisitResolution(
+                voiceDirectives: VoiceCalendarDirectives(
+                    memberReminderMessage: "是否要參加女神比賽？",
+                    storeBroadcastMessage: "記得多補充水分喔！"
+                ),
+                triggersCelebrationEvent: false,
+                showsTrialCoachNotifyButton: false,
+                showsMemberCoachReminderCard: true,
+                birthdaySubtitle: nil,
+                memberReminderSubtitle: "是否要參加女神比賽？",
+                storeBroadcastSubtitle: "記得多補充水分喔！"
+            )
+        )
+        #expect(model.coachReminderBanner == "是否要參加女神比賽？")
+        #expect(model.activeBroadcastBanner == "記得多補充水分喔！")
+        model.clearVisitBanners()
+        #expect(model.coachReminderBanner == nil)
+        #expect(model.activeBroadcastBanner == nil)
 
         // Apply visit resolution for trial visitor & tap coach notify
         model.applyVisitResolution(
@@ -99,7 +121,20 @@ struct CalendarAutomationModelTests {
         #expect(model.trialDayCoachAlertBanner == CalendarAutomationModel.trialCoachNotifiedCopy)
         #expect(await audio.chimeCount == 1)
 
-        // Apply departure coach reminder card (never exposes notes)
+        // Apply arrival member reminder card with spoken custom message
+        model.applyVisitResolution(
+            StoreCalendarVisitResolution(
+                voiceDirectives: VoiceCalendarDirectives(memberReminderMessage: "是否要參加女神比賽？"),
+                triggersCelebrationEvent: false,
+                showsTrialCoachNotifyButton: false,
+                showsMemberCoachReminderCard: true,
+                birthdaySubtitle: nil,
+                memberReminderSubtitle: "是否要參加女神比賽？"
+            )
+        )
+        #expect(model.coachReminderBanner == "是否要參加女神比賽？")
+
+        // Blank-note reminder falls back to generic coach reminder copy
         model.applyVisitResolution(
             StoreCalendarVisitResolution(
                 voiceDirectives: VoiceCalendarDirectives(showsCoachReminderCue: true),
@@ -113,6 +148,49 @@ struct CalendarAutomationModelTests {
         model.clearVisitBanners()
         #expect(model.coachReminderBanner == nil)
         #expect(!model.showsTrialCoachNotifyButton)
+    }
+
+    @Test("resolves duplicate nicknames cleanly in task previews when member entries include unique member numbers")
+    @MainActor
+    func resolvesTaskPreviewsWithMemberNumberDisambiguation() async throws {
+        let now = Self.taipeiDate(2026, 12, 1, 14, 0)
+        let m1 = try MemberID(rawValue: "m1")
+        let m2 = try MemberID(rawValue: "m2")
+        let entries = [
+            StoreCalendarMemberEntry(id: m1, spokenLabel: "小美", memberNumber: try MemberNumber(rawValue: "A-1001")),
+            StoreCalendarMemberEntry(id: m2, spokenLabel: "小美", memberNumber: try MemberNumber(rawValue: "A-1002")),
+        ]
+        let events = [
+            StoreCalendarEventRecord(
+                eventIdentifier: "bday-by-number",
+                title: "[生日祝賀] 小美 #A-1002",
+                notes: "生日快樂！",
+                startDate: Self.taipeiDate(2026, 12, 1, 0, 0),
+                endDate: Self.taipeiDate(2026, 12, 1, 23, 59),
+                isAllDay: true
+            ),
+        ]
+
+        let dispatcher = StoreCalendarDispatcher(
+            source: PresentationMockCalendarSource(events: events),
+            cacheStore: PresentationInMemoryCalendarCacheStore(),
+            executionLogStore: PresentationInMemoryExecutionLog(),
+            broadcastPlayer: PresentationSpyBroadcastPlayer(),
+            now: { now }
+        )
+
+        let model = CalendarAutomationModel(
+            dispatcher: dispatcher,
+            memberEntryDirectoryProvider: { entries },
+            isAssistantIdleProvider: { true },
+            bannerAutoHideDuration: .seconds(60)
+        )
+
+        await model.refresh(forceSourceRefresh: false)
+        let task = try #require(model.todayTasks.first)
+        #expect(!task.isWarning)
+        #expect(task.isActive)
+        #expect(task.statusLabel == "進行中")
     }
 }
 

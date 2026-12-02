@@ -96,6 +96,7 @@ actor URLSessionGeminiLiveTransport: GeminiLiveTransport {
     private var receiveTask: Task<Void, Never>?
     private var isClosed = false
     private var setupCompleted = false
+    private var directLiveStreamingStarted = false
     private var isMicrophoneEnabled = false
     private var suppressesAudioDuringAssistantOutput = false
     private var assistantOutputIsActive = false
@@ -159,7 +160,9 @@ actor URLSessionGeminiLiveTransport: GeminiLiveTransport {
         suppressesAudioDuringAssistantOutput =
             configuration.interactionPolicy == .enrollmentOnly
 
-        audioPipeline.setDirectLiveStreamingActive(true)
+        // Defer enabling duplex VoiceProcessingIO until microphone listening or
+        // live Gemini audio playout actually begins, so pre-recorded local
+        // greetings stay in playback-only mode without opening the microphone.
         audioPipeline.setLivePlayoutDrainedHandler { [weak self] in
             Task { [weak self] in
                 await self?.handlePlayoutDrained()
@@ -187,6 +190,7 @@ actor URLSessionGeminiLiveTransport: GeminiLiveTransport {
         guard !isClosed else { return }
         isMicrophoneEnabled = enabled
         if enabled {
+            ensureDirectLiveStreamingStarted()
             audioPipeline.setLiveMicrophoneInputEnabled(true) { [weak self] pcm16kChunk in
                 Task { [weak self] in
                     await self?.sendAudioChunk(pcm16kChunk)
@@ -196,6 +200,12 @@ actor URLSessionGeminiLiveTransport: GeminiLiveTransport {
             resetUserSpeechTracking()
             audioPipeline.setLiveMicrophoneInputEnabled(false, handler: nil)
         }
+    }
+
+    private func ensureDirectLiveStreamingStarted() {
+        guard !directLiveStreamingStarted, !isClosed else { return }
+        directLiveStreamingStarted = true
+        audioPipeline.setDirectLiveStreamingActive(true)
     }
 
     func sendToolResult(_ result: VoiceToolResult, functionName: String) async throws {
@@ -234,6 +244,7 @@ actor URLSessionGeminiLiveTransport: GeminiLiveTransport {
     func close() async {
         guard !isClosed else { return }
         isClosed = true
+        directLiveStreamingStarted = false
         isMicrophoneEnabled = false
         resetUserSpeechTracking()
         receiveTask?.cancel()
@@ -337,6 +348,7 @@ actor URLSessionGeminiLiveTransport: GeminiLiveTransport {
                 }
 
             case .audioChunk(let pcm24kData):
+                ensureDirectLiveStreamingStarted()
                 turnCompletePendingDrain = false
                 resetUserSpeechTracking()
                 audioPipeline.enqueueLivePlayoutPCM24k(

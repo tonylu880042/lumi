@@ -223,13 +223,19 @@ public actor PersonalizedGreetingVoiceCache: Sendable {
             guard FileManager.default.fileExists(atPath: announcementURL.path) else {
                 return nil
             }
+            var birthdaySequence: [URL] = []
             if let label = Self.normalizedLabel(spokenLabel) {
                 let prefixURL = fileURL(for: .arrivalPrefix(spokenLabel: label))
                 if FileManager.default.fileExists(atPath: prefixURL.path) {
-                    return [prefixURL, announcementURL]
+                    birthdaySequence.append(prefixURL)
                 }
             }
-            return [announcementURL]
+            birthdaySequence.append(announcementURL)
+            appendMemberReminderClipIfCached(
+                to: &birthdaySequence,
+                calendarDirectives: calendarDirectives
+            )
+            return birthdaySequence
         }
 
         var baseSequence: [URL]?
@@ -289,22 +295,52 @@ public actor PersonalizedGreetingVoiceCache: Sendable {
             return nil
         }
 
-        if case .weeklyDeparture = opening {
+        switch opening {
+        case .weeklyArrival, .standard(.returningMember):
+            appendMemberReminderClipIfCached(
+                to: &sequence,
+                calendarDirectives: calendarDirectives
+            )
+        case .weeklyDeparture:
             if calendarDirectives.appendsMeasurementWeekReminder {
                 let measurementURL = fileURL(for: .measurementWeekSuffix)
                 if FileManager.default.fileExists(atPath: measurementURL.path) {
                     sequence.append(measurementURL)
                 }
             }
-            if calendarDirectives.showsCoachReminderCue {
-                let reminderURL = fileURL(for: .coachReminderCue)
-                if FileManager.default.fileExists(atPath: reminderURL.path) {
-                    sequence.append(reminderURL)
-                }
-            }
+            appendMemberReminderClipIfCached(
+                to: &sequence,
+                calendarDirectives: calendarDirectives
+            )
+        case .weeklyMidVisitBuffer, .standard(.visitor), .visitorEnrollInvite:
+            break
         }
 
         return sequence
+    }
+
+    private func appendMemberReminderClipIfCached(
+        to sequence: inout [URL],
+        calendarDirectives: VoiceCalendarDirectives
+    ) {
+        if let reminderText = calendarDirectives.memberReminderMessage {
+            let reminderURL = fileURL(for: .calendarAnnouncement(text: reminderText))
+            if FileManager.default.fileExists(atPath: reminderURL.path) {
+                sequence.append(reminderURL)
+            }
+        } else if calendarDirectives.showsCoachReminderCue {
+            let reminderURL = fileURL(for: .coachReminderCue)
+            if FileManager.default.fileExists(atPath: reminderURL.path) {
+                sequence.append(reminderURL)
+            }
+        }
+
+        if let broadcastText = calendarDirectives.storeBroadcastMessage {
+            let broadcastURL = fileURL(for: .calendarAnnouncement(text: broadcastText))
+            if FileManager.default.fileExists(atPath: broadcastURL.path) {
+                sequence.append(broadcastURL)
+            }
+        }
     }
 
     public func cachedURL(for kind: PersonalizedGreetingTTSKind) -> URL? {
@@ -351,7 +387,11 @@ public actor PersonalizedGreetingVoiceCache: Sendable {
             case .measurementWeek:
                 enqueue(.measurementWeekSuffix)
             case .memberReminder:
-                enqueue(.coachReminderCue)
+                if let text = task.sanitizedNotes, !text.isEmpty {
+                    enqueue(.calendarAnnouncement(text: text))
+                } else {
+                    enqueue(.coachReminderCue)
+                }
             case .broadcast, .birthdayGreeting:
                 if let text = task.sanitizedNotes, !text.isEmpty {
                     enqueue(.calendarAnnouncement(text: text))

@@ -138,7 +138,7 @@ struct StoreCalendarDispatcherTests {
         #expect(!secondDeparture.voiceDirectives.appendsMeasurementWeekReminder)
     }
 
-    @Test("birthday triggers once on arrival with celebration, reminder triggers once on departure, and duplicate nicknames are safely skipped")
+    @Test("birthday and spoken member reminder trigger once on arrival, and duplicate nicknames are safely skipped")
     func handlesBirthdayReminderAndDuplicateNicknameSafeguard() async throws {
         let now = Self.taipeiDate(2026, 12, 1, 11, 0)
         let amy = try MemberID(rawValue: "m-amy")
@@ -162,7 +162,7 @@ struct StoreCalendarDispatcherTests {
             StoreCalendarEventRecord(
                 eventIdentifier: "rem-amy",
                 title: "[提醒會員] Amy",
-                notes: "敏感合約事項不可公開",
+                notes: "記得報名女神比賽喔！",
                 startDate: Self.taipeiDate(2026, 12, 1, 0, 0),
                 endDate: Self.taipeiDate(2026, 12, 1, 23, 59),
                 isAllDay: true
@@ -186,7 +186,7 @@ struct StoreCalendarDispatcherTests {
         )
         await dispatcher.refresh()
 
-        // First arrival for Amy: birthday greeting + celebration, NO departure reminder yet
+        // First arrival for Amy: birthday greeting + celebration AND spoken member reminder
         let amyArrival1 = await dispatcher.resolveVisit(
             memberID: amy,
             visitStage: .arrival,
@@ -195,9 +195,12 @@ struct StoreCalendarDispatcherTests {
         )
         #expect(amyArrival1.voiceDirectives.birthdayGreetingMessage == "Amy 生日大快樂！今天運動完記得去吃大餐！")
         #expect(amyArrival1.triggersCelebrationEvent)
-        #expect(!amyArrival1.showsMemberCoachReminderCard)
+        #expect(amyArrival1.voiceDirectives.memberReminderMessage == "記得報名女神比賽喔！")
+        #expect(!amyArrival1.voiceDirectives.showsCoachReminderCue)
+        #expect(amyArrival1.showsMemberCoachReminderCard)
+        #expect(amyArrival1.memberReminderSubtitle == "記得報名女神比賽喔！")
 
-        // Second arrival for Amy same day: deduplicated
+        // Second arrival for Amy same day: both deduplicated
         let amyArrival2 = await dispatcher.resolveVisit(
             memberID: amy,
             visitStage: .arrival,
@@ -206,25 +209,19 @@ struct StoreCalendarDispatcherTests {
         )
         #expect(amyArrival2.voiceDirectives.birthdayGreetingMessage == nil)
         #expect(!amyArrival2.triggersCelebrationEvent)
+        #expect(amyArrival2.voiceDirectives.memberReminderMessage == nil)
+        #expect(!amyArrival2.showsMemberCoachReminderCard)
 
-        // Departure (>=35m) for Amy: reminder card + discreet cue once per day
-        let amyDeparture1 = await dispatcher.resolveVisit(
+        // Departure (>=35m) for Amy: reminder already delivered on arrival so does not repeat
+        let amyDeparture = await dispatcher.resolveVisit(
             memberID: amy,
             visitStage: .departure,
             enrolledDirectory: directory,
             at: now.addingTimeInterval(2400)
         )
-        #expect(amyDeparture1.voiceDirectives.showsCoachReminderCue)
-        #expect(amyDeparture1.showsMemberCoachReminderCard)
-
-        let amyDeparture2 = await dispatcher.resolveVisit(
-            memberID: amy,
-            visitStage: .departure,
-            enrolledDirectory: directory,
-            at: now.addingTimeInterval(2700)
-        )
-        #expect(!amyDeparture2.voiceDirectives.showsCoachReminderCue)
-        #expect(!amyDeparture2.showsMemberCoachReminderCard)
+        #expect(!amyDeparture.voiceDirectives.showsCoachReminderCue)
+        #expect(amyDeparture.voiceDirectives.memberReminderMessage == nil)
+        #expect(!amyDeparture.showsMemberCoachReminderCard)
 
         // Duplicate nickname 小美: strictly skipped!
         let meiVisit = await dispatcher.resolveVisit(
@@ -245,50 +242,160 @@ struct StoreCalendarDispatcherTests {
         #expect(meiPreview?.nicknameConflictCount == 2)
     }
 
-    @Test("broadcast defers while busy, fires once when idle, and is suppressed in silent mode")
-    func dispatchesBroadcastOnlyWhenIdleAndRespectsSilentMode() async throws {
-        let broadcastTime = Self.taipeiDate(2026, 12, 1, 15, 0)
-        let broadcastEvent = StoreCalendarEventRecord(
-            eventIdentifier: "bc-1500",
-            externalIdentifier: "ext-1500",
-            title: "[廣播] 補水提醒",
-            notes: "運動記得多喝水喔！",
-            startDate: broadcastTime,
-            endDate: broadcastTime.addingTimeInterval(300),
-            isAllDay: false
-        )
+    @Test("disambiguates duplicate-nickname members when calendar events target member numbers")
+    func resolvesBirthdayAndReminderByMemberNumber() async throws {
+        let now = Self.taipeiDate(2026, 12, 1, 11, 0)
+        let mei1 = try MemberID(rawValue: "m-mei-1")
+        let mei2 = try MemberID(rawValue: "m-mei-2")
+        let directory: [StoreCalendarMemberEntry] = [
+            StoreCalendarMemberEntry(
+                id: mei1,
+                spokenLabel: "小美",
+                memberNumber: try MemberNumber(rawValue: "A-1001")
+            ),
+            StoreCalendarMemberEntry(
+                id: mei2,
+                spokenLabel: "小美",
+                memberNumber: try MemberNumber(rawValue: "A-1002")
+            ),
+        ]
 
-        let audio = SpyCalendarBroadcastPlayer()
+        let events = [
+            StoreCalendarEventRecord(
+                eventIdentifier: "bday-mei2",
+                title: "[生日祝賀] 小美 #A-1002",
+                notes: "小美生日大快樂！",
+                startDate: Self.taipeiDate(2026, 12, 1, 0, 0),
+                endDate: Self.taipeiDate(2026, 12, 1, 23, 59),
+                isAllDay: true
+            ),
+            StoreCalendarEventRecord(
+                eventIdentifier: "rem-mei1",
+                title: "[提醒會員] A-1001",
+                notes: nil,
+                startDate: Self.taipeiDate(2026, 12, 1, 0, 0),
+                endDate: Self.taipeiDate(2026, 12, 1, 23, 59),
+                isAllDay: true
+            ),
+        ]
+
         let dispatcher = StoreCalendarDispatcher(
-            source: MockCalendarSource(events: [broadcastEvent]),
+            source: MockCalendarSource(events: events),
             cacheStore: InMemoryCalendarCacheStore(),
             executionLogStore: InMemoryCalendarExecutionLogStore(),
-            broadcastPlayer: audio,
-            now: { broadcastTime.addingTimeInterval(30) }
+            broadcastPlayer: SpyCalendarBroadcastPlayer(),
+            now: { now }
         )
         await dispatcher.refresh()
 
-        // Busy with visitor: defer without marking executed
-        let whileBusy = await dispatcher.dispatchDueBroadcastIfIdle(
-            isAssistantIdle: false,
-            at: broadcastTime.addingTimeInterval(30)
+        let mei1Arrival = await dispatcher.resolveVisit(
+            memberID: mei1,
+            visitStage: .arrival,
+            memberDirectory: directory,
+            at: now
         )
-        #expect(whileBusy == nil)
+        #expect(mei1Arrival.voiceDirectives.birthdayGreetingMessage == nil)
+        #expect(mei1Arrival.showsMemberCoachReminderCard)
+        #expect(mei1Arrival.voiceDirectives.showsCoachReminderCue)
+        #expect(mei1Arrival.memberReminderSubtitle == nil)
 
-        // Now idle within 3-minute window: plays once
-        let firstIdle = await dispatcher.dispatchDueBroadcastIfIdle(
-            isAssistantIdle: true,
-            at: broadcastTime.addingTimeInterval(60)
+        let mei2Arrival = await dispatcher.resolveVisit(
+            memberID: mei2,
+            visitStage: .arrival,
+            memberDirectory: directory,
+            at: now
         )
-        #expect(firstIdle?.text == "運動記得多喝水喔！")
-        #expect(await audio.playedBroadcasts == ["運動記得多喝水喔！"])
+        #expect(mei2Arrival.voiceDirectives.birthdayGreetingMessage == "小美生日大快樂！")
+        #expect(mei2Arrival.triggersCelebrationEvent)
+        #expect(!mei2Arrival.showsMemberCoachReminderCard)
 
-        // Next tick: already executed today
-        let secondIdle = await dispatcher.dispatchDueBroadcastIfIdle(
-            isAssistantIdle: true,
-            at: broadcastTime.addingTimeInterval(120)
+        let previews = await dispatcher.todayTaskPreviews(
+            memberDirectory: directory,
+            at: now
         )
-        #expect(secondIdle == nil)
+        #expect(previews.allSatisfy { $0.nicknameConflictCount == nil })
+        #expect(previews.first(where: { $0.task.eventIdentifier == "bday-mei2" })?.status == .executed)
+        #expect(previews.first(where: { $0.task.eventIdentifier == "rem-mei1" })?.status == .executed)
+    }
+
+    @Test("broadcast speaks once per member on arrival (never to an empty room) and coexists with member reminder")
+    func dispatchesBroadcastPerMemberOnArrivalAlongsideMemberReminder() async throws {
+        let now = Self.taipeiDate(2026, 12, 1, 15, 0)
+        let sherry = try MemberID(rawValue: "m-sherry")
+        let amy = try MemberID(rawValue: "m-amy")
+        let directory = [
+            StoreCalendarMemberEntry(id: sherry, spokenLabel: "Sherry"),
+            StoreCalendarMemberEntry(id: amy, spokenLabel: "Amy"),
+        ]
+        let events = [
+            StoreCalendarEventRecord(
+                eventIdentifier: "bc-allday",
+                externalIdentifier: "ext-bc-allday",
+                title: "[廣播] 補水提醒",
+                notes: "運動記得多喝水喔！",
+                startDate: Self.taipeiDate(2026, 12, 1, 0, 0),
+                endDate: Self.taipeiDate(2026, 12, 7, 23, 59),
+                isAllDay: true
+            ),
+            StoreCalendarEventRecord(
+                eventIdentifier: "rem-sherry",
+                title: "[提醒會員] Sherry",
+                notes: "是否要參加女神比賽？",
+                startDate: Self.taipeiDate(2026, 12, 1, 0, 0),
+                endDate: Self.taipeiDate(2026, 12, 1, 23, 59),
+                isAllDay: true
+            ),
+        ]
+
+        let audio = SpyCalendarBroadcastPlayer()
+        let dispatcher = StoreCalendarDispatcher(
+            source: MockCalendarSource(events: events),
+            cacheStore: InMemoryCalendarCacheStore(),
+            executionLogStore: InMemoryCalendarExecutionLogStore(),
+            broadcastPlayer: audio,
+            now: { now }
+        )
+        await dispatcher.refresh()
+
+        // Never broadcasts to an empty room when idle
+        let idleDispatch = await dispatcher.dispatchDueBroadcastIfIdle(
+            isAssistantIdle: true,
+            at: now
+        )
+        #expect(idleDispatch == nil)
+        #expect(await audio.playedBroadcasts.isEmpty)
+
+        // Sherry arrives: hears BOTH her personal reminder AND the store broadcast
+        let sherryArrival1 = await dispatcher.resolveVisit(
+            memberID: sherry,
+            visitStage: .arrival,
+            memberDirectory: directory,
+            at: now
+        )
+        #expect(sherryArrival1.voiceDirectives.memberReminderMessage == "是否要參加女神比賽？")
+        #expect(sherryArrival1.voiceDirectives.storeBroadcastMessage == "運動記得多喝水喔！")
+        #expect(sherryArrival1.storeBroadcastSubtitle == "運動記得多喝水喔！")
+
+        // Sherry arrives again same day: neither repeats
+        let sherryArrival2 = await dispatcher.resolveVisit(
+            memberID: sherry,
+            visitStage: .arrival,
+            memberDirectory: directory,
+            at: now.addingTimeInterval(300)
+        )
+        #expect(sherryArrival2.voiceDirectives.memberReminderMessage == nil)
+        #expect(sherryArrival2.voiceDirectives.storeBroadcastMessage == nil)
+
+        // Amy arrives later same day: independently hears the store broadcast once
+        let amyArrival = await dispatcher.resolveVisit(
+            memberID: amy,
+            visitStage: .arrival,
+            memberDirectory: directory,
+            at: now.addingTimeInterval(600)
+        )
+        #expect(amyArrival.voiceDirectives.memberReminderMessage == nil)
+        #expect(amyArrival.voiceDirectives.storeBroadcastMessage == "運動記得多喝水喔！")
+        #expect(amyArrival.storeBroadcastSubtitle == "運動記得多喝水喔！")
     }
 
     @Test("silent mode overrides audio for both visits and scheduled broadcasts")
@@ -336,6 +443,85 @@ struct StoreCalendarDispatcherTests {
         )
         #expect(broadcast == nil)
         #expect(await audio.playedBroadcasts.isEmpty)
+    }
+
+    @Test("deferred execution mode retries reminder and broadcast after interrupted playback until explicitly committed")
+    func deferredExecutionCommitsOnlyAfterPlaybackCompletes() async throws {
+        let now = Self.taipeiDate(2026, 12, 2, 12, 3)
+        let sherry = try MemberID(rawValue: "m-sherry")
+        let directory = [
+            StoreCalendarMemberEntry(id: sherry, spokenLabel: "Sherry", memberNumber: nil),
+        ]
+
+        let events = [
+            StoreCalendarEventRecord(
+                eventIdentifier: "rem-sherry",
+                title: "[提醒會員] Sherry",
+                notes: "記得報名女神比賽喔！",
+                startDate: Self.taipeiDate(2026, 12, 2, 0, 0),
+                endDate: Self.taipeiDate(2026, 12, 2, 23, 59),
+                isAllDay: true
+            ),
+            StoreCalendarEventRecord(
+                eventIdentifier: "bc-all-day",
+                title: "[廣播] 運動補水",
+                notes: "今天氣溫較低，運動前記得多暖身喔！",
+                startDate: Self.taipeiDate(2026, 12, 2, 0, 0),
+                endDate: Self.taipeiDate(2026, 12, 2, 23, 59),
+                isAllDay: true
+            ),
+        ]
+
+        let dispatcher = StoreCalendarDispatcher(
+            source: MockCalendarSource(events: events),
+            cacheStore: InMemoryCalendarCacheStore(),
+            executionLogStore: InMemoryCalendarExecutionLogStore(),
+            broadcastPlayer: SpyCalendarBroadcastPlayer(),
+            now: { now }
+        )
+        await dispatcher.refresh()
+
+        // First attempt: playback is interrupted before completion, so keys are NOT committed.
+        let interruptedAttempt = await dispatcher.resolveVisit(
+            memberID: sherry,
+            visitStage: .arrival,
+            memberDirectory: directory,
+            commitsExecutionImmediately: false,
+            at: now
+        )
+        #expect(interruptedAttempt.voiceDirectives.memberReminderMessage == "記得報名女神比賽喔！")
+        #expect(interruptedAttempt.voiceDirectives.storeBroadcastMessage == "今天氣溫較低，運動前記得多暖身喔！")
+        #expect(interruptedAttempt.pendingExecutionKeys.count == 2)
+
+        // Second attempt 8 seconds later: both messages MUST still resolve!
+        let retryAttempt = await dispatcher.resolveVisit(
+            memberID: sherry,
+            visitStage: .arrival,
+            memberDirectory: directory,
+            commitsExecutionImmediately: false,
+            at: now.addingTimeInterval(8)
+        )
+        #expect(retryAttempt.voiceDirectives.memberReminderMessage == "記得報名女神比賽喔！")
+        #expect(retryAttempt.voiceDirectives.storeBroadcastMessage == "今天氣溫較低，運動前記得多暖身喔！")
+        #expect(retryAttempt.pendingExecutionKeys == interruptedAttempt.pendingExecutionKeys)
+
+        // Playback completes cleanly -> commit execution keys.
+        await dispatcher.commitVisitExecution(
+            keys: retryAttempt.pendingExecutionKeys,
+            at: now.addingTimeInterval(20)
+        )
+
+        // Third attempt same day: now deduplicated!
+        let afterCommit = await dispatcher.resolveVisit(
+            memberID: sherry,
+            visitStage: .arrival,
+            memberDirectory: directory,
+            commitsExecutionImmediately: false,
+            at: now.addingTimeInterval(60)
+        )
+        #expect(afterCommit.voiceDirectives.memberReminderMessage == nil)
+        #expect(afterCommit.voiceDirectives.storeBroadcastMessage == nil)
+        #expect(afterCommit.pendingExecutionKeys.isEmpty)
     }
 }
 

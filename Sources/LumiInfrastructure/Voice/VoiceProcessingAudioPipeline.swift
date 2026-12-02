@@ -419,12 +419,21 @@ final class VoiceProcessingStreamPlayoutQueue: Sendable {
 typealias VoiceProcessingPlayoutRenderHandler =
     @Sendable (Int, Double, UnsafeMutableBufferPointer<Int16>) -> Bool
 
+/// Selects whether the shared audio unit runs output-only (zero microphone
+/// activation for one-way local greetings/reminders/broadcasts) or full-duplex
+/// voice processing with hardware AEC and microphone input for live sessions.
+enum VoiceProcessingAudioUnitMode: Equatable, Sendable {
+    case playbackOnly
+    case duplexVoiceProcessing
+}
+
 /// Low-level audio unit boundary so macOS unit tests can drive frame rendering
-/// deterministically while iOS production uses `kAudioUnitSubType_VoiceProcessingIO`.
+/// deterministically while iOS production uses `RemoteIO` (playback-only) or
+/// `VoiceProcessingIO` (full-duplex live voice).
 protocol VoiceProcessingUnitBackend: AnyObject, Sendable {
     var sampleRate: Double { get }
     func installRenderHandler(_ handler: @escaping VoiceProcessingPlayoutRenderHandler)
-    func start() -> Bool
+    func start(mode: VoiceProcessingAudioUnitMode) -> Bool
     func stop()
 }
 
@@ -449,6 +458,7 @@ public final class VoiceProcessingAudioPipeline: Sendable {
         var activeDeviceID: UInt64?
         var activeClipToken: UInt64?
         var activeClipCompletion: (@MainActor @Sendable (RecordedVoicePlayerDriverCompletion) -> Void)?
+        var runningBackendMode: VoiceProcessingAudioUnitMode?
         var stopGraceGeneration: UInt64 = 0
         var graceStopTask: Task<Void, Never>?
     }
@@ -872,17 +882,31 @@ public final class VoiceProcessingAudioPipeline: Sendable {
         }
     }
 
-    /// Pre-warms `VoiceProcessingIO` and `AVAudioSession` off the main thread so
-    /// the subsequent local greeting clip plays with < 10 ms latency and zero UI stall.
+    /// Pre-warms audio output off the main thread in `.playbackOnly` mode (or
+    /// duplex if a live session is already active) so the subsequent local
+    /// greeting clip plays with < 10 ms latency without opening the microphone.
     public func prewarm() {
         cancelGraceStop()
         backendLifecycleQueue.async { [weak self] in
             guard let self else { return }
-            _ = self.backend.start()
+            let mode = self.desiredBackendMode
+            if self.backend.start(mode: mode) {
+                self.state.withLock { $0.runningBackendMode = mode }
+            }
             if self.stopGracePeriod > .zero, !self.isPipelineActive {
                 self.scheduleGraceStop()
             }
         }
+    }
+
+    private var requiresDuplexVoiceProcessing: Bool {
+        state.withLock { state in
+            state.isSessionAudioEnabled || state.isDirectLiveStreamingActive
+        }
+    }
+
+    private var desiredBackendMode: VoiceProcessingAudioUnitMode {
+        requiresDuplexVoiceProcessing ? .duplexVoiceProcessing : .playbackOnly
     }
 
     private var isPipelineActive: Bool {
@@ -895,18 +919,30 @@ public final class VoiceProcessingAudioPipeline: Sendable {
 
     private func ensureBackendRunningForClip() -> Bool {
         cancelGraceStop()
-        return backend.start()
+        let mode = desiredBackendMode
+        let started = backend.start(mode: mode)
+        if started {
+            state.withLock { $0.runningBackendMode = mode }
+        }
+        return started
     }
 
     private func updateBackendRunningState() {
         if isPipelineActive {
             cancelGraceStop()
-            _ = backend.start()
-        } else if stopGracePeriod > .zero {
-            scheduleGraceStop()
+            let mode = desiredBackendMode
+            if backend.start(mode: mode) {
+                state.withLock { $0.runningBackendMode = mode }
+            }
         } else {
-            cancelGraceStop()
-            backend.stop()
+            let wasDuplex = state.withLock { $0.runningBackendMode == .duplexVoiceProcessing }
+            if wasDuplex || stopGracePeriod <= .zero {
+                cancelGraceStop()
+                backend.stop()
+                state.withLock { $0.runningBackendMode = nil }
+            } else {
+                scheduleGraceStop()
+            }
         }
     }
 
@@ -969,6 +1005,7 @@ public final class VoiceProcessingAudioPipeline: Sendable {
             } && !self.mixer.hasActiveClip
             if stillIdle {
                 self.backend.stop()
+                self.state.withLock { $0.runningBackendMode = nil }
             }
         }
     }
@@ -1061,7 +1098,7 @@ final class SimulatedVoiceProcessingUnitBackend: VoiceProcessingUnitBackend, @un
         }
     }
 
-    func start() -> Bool {
+    func start(mode _: VoiceProcessingAudioUnitMode) -> Bool {
         lock.withLock {
             guard workerTask == nil else { return true }
             let rate = sampleRate
@@ -1322,6 +1359,7 @@ final class CoreAudioVoiceProcessingUnitBackend: VoiceProcessingUnitBackend, @un
     private let delegateStore: WebRTCDelegateStore
     private var audioUnit: SendableAudioUnit?
     private var isUnitRunning = false
+    private var activeMode: VoiceProcessingAudioUnitMode?
     private var configuredSampleRate: Double = 48_000
     private var renderHandler: VoiceProcessingPlayoutRenderHandler?
     private var inputFilter: InputFilter?
@@ -1371,31 +1409,45 @@ final class CoreAudioVoiceProcessingUnitBackend: VoiceProcessingUnitBackend, @un
         category: "audio-pipeline"
     )
 
-    func start() -> Bool {
+    func start(mode: VoiceProcessingAudioUnitMode) -> Bool {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
 
-        let alreadyRunning = lock.withLock { isUnitRunning && audioUnit != nil }
-        if alreadyRunning {
-            return true
+        let currentState = lock.withLock { (isUnitRunning, audioUnit != nil, activeMode) }
+        if currentState.0 && currentState.1 {
+            if currentState.2 == mode {
+                return true
+            }
+            stopLocked()
         }
 
         let session = AVAudioSession.sharedInstance()
-        let desiredOptions: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP]
-        if session.category != .playAndRecord
-            || session.mode != .videoChat
-            || !session.categoryOptions.contains(.defaultToSpeaker)
-        {
-            try? session.setCategory(
-                .playAndRecord,
-                mode: .videoChat,
-                options: desiredOptions
-            )
+        switch mode {
+        case .playbackOnly:
+            if session.category != .playback || session.mode != .spokenAudio {
+                try? session.setCategory(
+                    .playback,
+                    mode: .spokenAudio,
+                    options: []
+                )
+            }
+        case .duplexVoiceProcessing:
+            let desiredOptions: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP]
+            if session.category != .playAndRecord
+                || session.mode != .videoChat
+                || !session.categoryOptions.contains(.defaultToSpeaker)
+            {
+                try? session.setCategory(
+                    .playAndRecord,
+                    mode: .videoChat,
+                    options: desiredOptions
+                )
+            }
         }
         try? session.setActive(true)
         let resolvedRate = session.sampleRate > 0 ? session.sampleRate : 48_000.0
 
-        guard let unit = createAndInitializeAudioUnit(sampleRate: resolvedRate) else {
+        guard let unit = createAndInitializeAudioUnit(sampleRate: resolvedRate, mode: mode) else {
             return false
         }
 
@@ -1408,6 +1460,7 @@ final class CoreAudioVoiceProcessingUnitBackend: VoiceProcessingUnitBackend, @un
             configuredSampleRate = resolvedRate
             audioUnit = boxedUnit
             isUnitRunning = true
+            activeMode = mode
             return changed
         }
 
@@ -1415,6 +1468,7 @@ final class CoreAudioVoiceProcessingUnitBackend: VoiceProcessingUnitBackend, @un
             lock.withLock {
                 audioUnit = nil
                 isUnitRunning = false
+                activeMode = nil
             }
             AudioUnitUninitialize(unit)
             AudioComponentInstanceDispose(unit)
@@ -1424,8 +1478,9 @@ final class CoreAudioVoiceProcessingUnitBackend: VoiceProcessingUnitBackend, @un
         let outputs = session.currentRoute.outputs.map(\.portType.rawValue).joined(separator: ",")
         let modeName = session.mode.rawValue
         let volume = session.outputVolume
+        let unitKind = mode == .duplexVoiceProcessing ? "vpio" : "remoteio-playback"
         Self.audioLogger.notice(
-            "vpio started: mode=\(modeName, privacy: .public) route=\(outputs, privacy: .public) sampleRate=\(Int(resolvedRate), privacy: .public) outputVolume=\(volume, format: .fixed(precision: 2), privacy: .public)"
+            "audio unit started: kind=\(unitKind, privacy: .public) mode=\(modeName, privacy: .public) route=\(outputs, privacy: .public) sampleRate=\(Int(resolvedRate), privacy: .public) outputVolume=\(volume, format: .fixed(precision: 2), privacy: .public)"
         )
 
         if rateChanged, let delegate = delegateStore.currentDelegate() {
@@ -1440,11 +1495,15 @@ final class CoreAudioVoiceProcessingUnitBackend: VoiceProcessingUnitBackend, @un
     func stop() {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
+        stopLocked()
+    }
 
+    private func stopLocked() {
         let unitToDispose: SendableAudioUnit? = lock.withLock {
             guard let unit = audioUnit else { return nil }
             audioUnit = nil
             isUnitRunning = false
+            activeMode = nil
             return unit
         }
         guard let unit = unitToDispose?.rawValue else { return }
@@ -1459,10 +1518,16 @@ final class CoreAudioVoiceProcessingUnitBackend: VoiceProcessingUnitBackend, @un
         }
     }
 
-    private func createAndInitializeAudioUnit(sampleRate: Double) -> AudioUnit? {
+    private func createAndInitializeAudioUnit(
+        sampleRate: Double,
+        mode: VoiceProcessingAudioUnitMode
+    ) -> AudioUnit? {
+        let subType: OSType = mode == .duplexVoiceProcessing
+            ? kAudioUnitSubType_VoiceProcessingIO
+            : kAudioUnitSubType_RemoteIO
         var description = AudioComponentDescription(
             componentType: kAudioUnitType_Output,
-            componentSubType: kAudioUnitSubType_VoiceProcessingIO,
+            componentSubType: subType,
             componentManufacturer: kAudioUnitManufacturer_Apple,
             componentFlags: 0,
             componentFlagsMask: 0
@@ -1485,14 +1550,6 @@ final class CoreAudioVoiceProcessingUnitBackend: VoiceProcessingUnitBackend, @un
         guard AudioUnitSetProperty(
             unit,
             kAudioOutputUnitProperty_EnableIO,
-            kAudioUnitScope_Input,
-            inputBus,
-            &enableIO,
-            enableSize
-        ) == noErr,
-        AudioUnitSetProperty(
-            unit,
-            kAudioOutputUnitProperty_EnableIO,
             kAudioUnitScope_Output,
             outputBus,
             &enableIO,
@@ -1500,6 +1557,20 @@ final class CoreAudioVoiceProcessingUnitBackend: VoiceProcessingUnitBackend, @un
         ) == noErr else {
             AudioComponentInstanceDispose(unit)
             return nil
+        }
+
+        if mode == .duplexVoiceProcessing {
+            guard AudioUnitSetProperty(
+                unit,
+                kAudioOutputUnitProperty_EnableIO,
+                kAudioUnitScope_Input,
+                inputBus,
+                &enableIO,
+                enableSize
+            ) == noErr else {
+                AudioComponentInstanceDispose(unit)
+                return nil
+            }
         }
 
         let bytesPerSample: UInt32 = 2
@@ -1519,14 +1590,6 @@ final class CoreAudioVoiceProcessingUnitBackend: VoiceProcessingUnitBackend, @un
         guard AudioUnitSetProperty(
             unit,
             kAudioUnitProperty_StreamFormat,
-            kAudioUnitScope_Output,
-            inputBus,
-            &streamFormat,
-            formatSize
-        ) == noErr,
-        AudioUnitSetProperty(
-            unit,
-            kAudioUnitProperty_StreamFormat,
             kAudioUnitScope_Input,
             outputBus,
             &streamFormat,
@@ -1536,22 +1599,32 @@ final class CoreAudioVoiceProcessingUnitBackend: VoiceProcessingUnitBackend, @un
             return nil
         }
 
-        var shouldAllocateBuffer: UInt32 = 0
-        _ = AudioUnitSetProperty(
-            unit,
-            kAudioUnitProperty_ShouldAllocateBuffer,
-            kAudioUnitScope_Output,
-            inputBus,
-            &shouldAllocateBuffer,
-            enableSize
-        )
+        if mode == .duplexVoiceProcessing {
+            guard AudioUnitSetProperty(
+                unit,
+                kAudioUnitProperty_StreamFormat,
+                kAudioUnitScope_Output,
+                inputBus,
+                &streamFormat,
+                formatSize
+            ) == noErr else {
+                AudioComponentInstanceDispose(unit)
+                return nil
+            }
+
+            var shouldAllocateBuffer: UInt32 = 0
+            _ = AudioUnitSetProperty(
+                unit,
+                kAudioUnitProperty_ShouldAllocateBuffer,
+                kAudioUnitScope_Output,
+                inputBus,
+                &shouldAllocateBuffer,
+                enableSize
+            )
+        }
 
         var renderCallback = AURenderCallbackStruct(
             inputProc: Self.renderPlayoutCallback,
-            inputProcRefCon: Unmanaged.passUnretained(self).toOpaque()
-        )
-        var inputCallback = AURenderCallbackStruct(
-            inputProc: Self.deliverInputCallback,
             inputProcRefCon: Unmanaged.passUnretained(self).toOpaque()
         )
         let callbackSize = UInt32(MemoryLayout<AURenderCallbackStruct>.size)
@@ -1563,28 +1636,38 @@ final class CoreAudioVoiceProcessingUnitBackend: VoiceProcessingUnitBackend, @un
             outputBus,
             &renderCallback,
             callbackSize
-        ) == noErr,
-        AudioUnitSetProperty(
-            unit,
-            kAudioOutputUnitProperty_SetInputCallback,
-            kAudioUnitScope_Global,
-            inputBus,
-            &inputCallback,
-            callbackSize
         ) == noErr else {
             AudioComponentInstanceDispose(unit)
             return nil
         }
 
-        var enableAGC: UInt32 = 1
-        _ = AudioUnitSetProperty(
-            unit,
-            kAUVoiceIOProperty_VoiceProcessingEnableAGC,
-            kAudioUnitScope_Global,
-            inputBus,
-            &enableAGC,
-            enableSize
-        )
+        if mode == .duplexVoiceProcessing {
+            var inputCallback = AURenderCallbackStruct(
+                inputProc: Self.deliverInputCallback,
+                inputProcRefCon: Unmanaged.passUnretained(self).toOpaque()
+            )
+            guard AudioUnitSetProperty(
+                unit,
+                kAudioOutputUnitProperty_SetInputCallback,
+                kAudioUnitScope_Global,
+                inputBus,
+                &inputCallback,
+                callbackSize
+            ) == noErr else {
+                AudioComponentInstanceDispose(unit)
+                return nil
+            }
+
+            var enableAGC: UInt32 = 1
+            _ = AudioUnitSetProperty(
+                unit,
+                kAUVoiceIOProperty_VoiceProcessingEnableAGC,
+                kAudioUnitScope_Global,
+                inputBus,
+                &enableAGC,
+                enableSize
+            )
+        }
 
         guard AudioUnitInitialize(unit) == noErr else {
             AudioComponentInstanceDispose(unit)

@@ -34,7 +34,7 @@ struct StoreCalendarTaskTests {
         return date
     }
 
-    @Test("parses all six supported bracket tags including full-width brackets")
+    @Test("parses all six supported bracket tags including full-width and Chinese lenticular brackets")
     func parsesAllSupportedTags() {
         let start = Self.taipeiDate(2026, 12, 1, 9, 0)
         let end = Self.taipeiDate(2026, 12, 1, 18, 0)
@@ -45,7 +45,7 @@ struct StoreCalendarTaskTests {
             ("[暫停語音] 教練會議中", nil, .silentMode, nil),
             ("[廣播] 整點拉伸", "提醒大家記得補充水分喔！", .broadcast, nil),
             ("[生日祝賀] 小美", "小美生日快樂！祝妳天天健康開心！", .birthdayGreeting, "小美"),
-            ("[提醒會員] Amy ", "私人備註不可公開", .memberReminder, "Amy"),
+            ("【提醒會員】 Amy ", "是否要參加女神比賽？", .memberReminder, "Amy"),
         ]
 
         for (index, item) in cases.enumerated() {
@@ -132,21 +132,35 @@ struct StoreCalendarTaskTests {
         #expect(parsedBirthday?.sanitizedNotes == StoreCalendarTagParser.defaultBirthdayMessage)
     }
 
-    @Test("never retains private notes on member reminder tasks")
-    func stripsPrivateNotesFromMemberReminders() {
-        let record = StoreCalendarEventRecord(
+    @Test("sanitizes spoken notes up to 60 chars on member reminder tasks and allows blank fallback")
+    func sanitizesSpokenNotesOnMemberReminders() {
+        let withNotes = StoreCalendarEventRecord(
             eventIdentifier: "rem-1",
             externalIdentifier: nil,
-            title: "[提醒會員] 小美",
-            notes: "信用卡扣款失敗需要補卡",
+            title: "[提醒會員] Sherry",
+            notes: "<p>是否要參加女神比賽？<br>有興趣的話記得跟我們說喔！</p>",
             startDate: Self.taipeiDate(2026, 12, 1, 9, 0),
             endDate: Self.taipeiDate(2026, 12, 1, 21, 0),
             isAllDay: false
         )
-        let parsed = StoreCalendarTagParser.parse(record)
-        #expect(parsed?.tag == .memberReminder)
-        #expect(parsed?.targetNickname == "小美")
-        #expect(parsed?.sanitizedNotes == nil)
+        let parsedWithNotes = StoreCalendarTagParser.parse(withNotes)
+        #expect(parsedWithNotes?.tag == .memberReminder)
+        #expect(parsedWithNotes?.targetNickname == "Sherry")
+        #expect(parsedWithNotes?.sanitizedNotes == "是否要參加女神比賽？ 有興趣的話記得跟我們說喔！")
+
+        let withoutNotes = StoreCalendarEventRecord(
+            eventIdentifier: "rem-2",
+            externalIdentifier: nil,
+            title: "【提醒會員】 小美",
+            notes: "   <br>  ",
+            startDate: Self.taipeiDate(2026, 12, 1, 9, 0),
+            endDate: Self.taipeiDate(2026, 12, 1, 21, 0),
+            isAllDay: true
+        )
+        let parsedWithoutNotes = StoreCalendarTagParser.parse(withoutNotes)
+        #expect(parsedWithoutNotes?.tag == .memberReminder)
+        #expect(parsedWithoutNotes?.targetNickname == "小美")
+        #expect(parsedWithoutNotes?.sanitizedNotes == nil)
     }
 
     @Test("evaluates all-day events and timed windows in Asia/Taipei timezone")
@@ -214,6 +228,74 @@ struct StoreCalendarTaskTests {
         )
     }
 
+    @Test("resolves calendar member targets by unique member number including #number syntax to disambiguate duplicate nicknames")
+    func resolvesCalendarTargetsByMemberNumber() throws {
+        let m1 = try MemberID(rawValue: "m1")
+        let m2 = try MemberID(rawValue: "m2")
+        let m3 = try MemberID(rawValue: "m3")
+        let directory: [StoreCalendarMemberEntry] = [
+            StoreCalendarMemberEntry(
+                id: m1,
+                spokenLabel: "小美",
+                memberNumber: try MemberNumber(rawValue: "A-1001")
+            ),
+            StoreCalendarMemberEntry(
+                id: m2,
+                spokenLabel: "小美",
+                memberNumber: try MemberNumber(rawValue: "A-1002")
+            ),
+            StoreCalendarMemberEntry(
+                id: m3,
+                spokenLabel: "Amy",
+                memberNumber: nil
+            ),
+        ]
+
+        // Direct member number (case & full-width insensitive)
+        #expect(
+            StoreCalendarPolicy.resolveMemberMatch(
+                target: "ａ－１００１",
+                directory: directory
+            ) == .unique(m1)
+        )
+
+        // Explicit #number with human-readable nickname
+        #expect(
+            StoreCalendarPolicy.resolveMemberMatch(
+                target: "小美 #A-1002",
+                directory: directory
+            ) == .unique(m2)
+        )
+        #expect(
+            StoreCalendarPolicy.resolveMemberMatch(
+                target: "＃a-1001 小美",
+                directory: directory
+            ) == .unique(m1)
+        )
+
+        // Explicit #number that does not exist must fail closed instead of falling back to nickname
+        #expect(
+            StoreCalendarPolicy.resolveMemberMatch(
+                target: "Amy #NO-SUCH",
+                directory: directory
+            ) == .notFound
+        )
+
+        // Fallback to nickname when no #number or direct member number matches
+        #expect(
+            StoreCalendarPolicy.resolveMemberMatch(
+                target: "Amy",
+                directory: directory
+            ) == .unique(m3)
+        )
+        #expect(
+            StoreCalendarPolicy.resolveMemberMatch(
+                target: "小美",
+                directory: directory
+            ) == .ambiguous(count: 2)
+        )
+    }
+
     @Test("builds stable execution keys per Taipei day independent of EventKit identifier churn for member triggers")
     func buildsDeterministicExecutionKeys() throws {
         let memberID = try MemberID(rawValue: "member-42")
@@ -249,6 +331,24 @@ struct StoreCalendarTaskTests {
         #expect(
             StoreCalendarPolicy.executionKey(for: bday1, targetMemberID: memberID, at: now)
                 == "birthdayGreeting:member-42:2026-12-01"
+        )
+
+        let broadcast = StoreCalendarTask(
+            id: "bc-1",
+            eventIdentifier: "ek-bc",
+            externalIdentifier: "ext-bc",
+            tag: .broadcast,
+            targetNickname: nil,
+            sanitizedNotes: "女神比賽報名開始！",
+            startDate: Self.taipeiDate(2026, 12, 1, 0, 0),
+            endDate: Self.taipeiDate(2026, 12, 7, 23, 59),
+            isAllDay: true
+        )
+        let memberA = try MemberID(rawValue: "member-a")
+        let memberB = try MemberID(rawValue: "member-b")
+        #expect(
+            StoreCalendarPolicy.executionKey(for: broadcast, targetMemberID: memberA, at: now)
+                != StoreCalendarPolicy.executionKey(for: broadcast, targetMemberID: memberB, at: now)
         )
     }
 }

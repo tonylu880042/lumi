@@ -17,10 +17,10 @@ enum LumiHomeViewIntent {
     static let hintsToggleTitle = "顯示辨識狀態字幕"
     static let hintsToggleDescription = "在 Lumi 畫面下方顯示辨識結果與已建立的訪客人數。"
     static let calendarSectionTitle = "行事曆智慧派工"
-    static let calendarSectionDescription = "讀取指定行事曆（如 Google 行事曆同步的「Curves_Lumi任務」），支援 [體驗日]、[量身週]、[暫停語音]、[廣播]、[生日祝賀] 與 [提醒會員]，並離線快取未來 7 天排程。"
+    static let calendarSectionDescription = "讀取指定行事曆（如 Google 行事曆同步的「Curves_Lumi任務」），支援 [體驗日]、[量身週]、[暫停語音]、[廣播]、[生日祝賀] 與 [提醒會員]（可用稱呼或 #會員編號 指定），並離線快取未來 7 天排程。"
     static let memberSectionTitle = "已登錄會員"
     static let memberManagementTitle = "管理已登錄會員與來店記錄"
-    static let memberManagementDescription = "查看本週來店次數、修改會員稱呼，或永久刪除臉部登錄檔案。"
+    static let memberManagementDescription = "查看本週來店次數、編輯稱呼與會員編號／本名／生日／備註，或永久刪除臉部登錄檔案。"
     static let diagnosticsSectionTitle = "診斷紀錄"
     static let exportDiagnosticsTitle = "匯出診斷紀錄"
     static let exportingDiagnosticsLabel = "正在整理診斷紀錄…"
@@ -216,6 +216,11 @@ struct LumiHomeOverlay: View {
         guard let model else { return nil }
         if let alert = model.trialDayCoachAlertBanner {
             return ("bell.badge.fill", alert, AvatarTokens.irisMid)
+        }
+        if let reminder = model.coachReminderBanner,
+           let broadcast = model.activeBroadcastBanner
+        {
+            return ("person.wave.2.fill", "\(reminder)\n\(broadcast)", Color.orange)
         }
         if let reminder = model.coachReminderBanner {
             return ("person.wave.2.fill", reminder, Color.orange)

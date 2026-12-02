@@ -20,10 +20,15 @@ public struct FaceEmbeddingBackupSample: Equatable, Codable, Sendable {
     }
 }
 
-/// Serializable per-member face-recognition + spoken-label backup snapshot.
+/// Serializable per-member face-recognition + spoken-label + coach-only profile backup snapshot.
 public struct MemberIdentityBackupSnapshot: Equatable, Codable, Sendable {
     public let memberID: String
     public let spokenLabel: String?
+    public let memberNumber: String?
+    public let realName: String?
+    public let birthdayMonth: Int?
+    public let birthdayDay: Int?
+    public let coachNotes: String?
     public let consentedAt: Date?
     public let completedAt: Date?
     public let samples: [FaceEmbeddingBackupSample]
@@ -31,12 +36,22 @@ public struct MemberIdentityBackupSnapshot: Equatable, Codable, Sendable {
     public init(
         memberID: String,
         spokenLabel: String?,
+        memberNumber: String? = nil,
+        realName: String? = nil,
+        birthdayMonth: Int? = nil,
+        birthdayDay: Int? = nil,
+        coachNotes: String? = nil,
         consentedAt: Date?,
         completedAt: Date?,
         samples: [FaceEmbeddingBackupSample]
     ) {
         self.memberID = memberID
         self.spokenLabel = spokenLabel
+        self.memberNumber = memberNumber
+        self.realName = realName
+        self.birthdayMonth = birthdayMonth
+        self.birthdayDay = birthdayDay
+        self.coachNotes = coachNotes
         self.consentedAt = consentedAt
         self.completedAt = completedAt
         self.samples = samples

@@ -88,6 +88,12 @@ protocol IdentityCalibrationStore: Sendable {
         address: VoiceMemberAddress
     ) async throws
 
+    func updateMemberProfile(
+        for memberID: MemberID,
+        address: VoiceMemberAddress,
+        details: MemberProfileDetails
+    ) async throws
+
     func localMemberProfiles() async throws -> [MemberMemoryProfile]
 }
 
@@ -100,6 +106,14 @@ extension IdentityCalibrationStore {
         for _: MemberID,
         address _: VoiceMemberAddress
     ) async throws {}
+
+    func updateMemberProfile(
+        for memberID: MemberID,
+        address: VoiceMemberAddress,
+        details _: MemberProfileDetails
+    ) async throws {
+        try await updateSpokenLabel(for: memberID, address: address)
+    }
     func sFaceGallerySnapshot(
         reusing previous: RecognitionGallerySnapshot?
     ) async throws -> RecognitionGalleryRead {
@@ -416,6 +430,33 @@ public actor CoreMLIdentityCalibrationService:
             try Task.checkCancellation()
             try await store.updateSpokenLabel(for: memberID, address: address)
             notifyIdentityMutation(for: memberID, kind: .upsert)
+        } catch let cancellation as CancellationError {
+            throw cancellation
+        } catch {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            throw IdentityCalibrationError.failed
+        }
+    }
+
+    public func updateMemberProfile(
+        for memberID: MemberID,
+        address: VoiceMemberAddress,
+        details: MemberProfileDetails
+    ) async throws {
+        do {
+            try Task.checkCancellation()
+            try await store.updateMemberProfile(
+                for: memberID,
+                address: address,
+                details: details
+            )
+            notifyIdentityMutation(for: memberID, kind: .upsert)
+        } catch SQLiteFaceEmbeddingStoreError.duplicateMemberNumber {
+            throw LocalMemberIdentityManagementError.duplicateMemberNumber
+        } catch let error as LocalMemberIdentityManagementError {
+            throw error
         } catch let cancellation as CancellationError {
             throw cancellation
         } catch {

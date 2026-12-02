@@ -315,6 +315,77 @@ struct VoiceProcessingAudioPipelineTests {
         #expect(backend.stopCount == 1)
     }
 
+    @Test("prewarm and standalone local greeting playback stay in playbackOnly mode without activating microphone")
+    @MainActor
+    func standaloneLocalPlaybackNeverActivatesDuplexMicrophone() async throws {
+        let backend = ManualVoiceProcessingUnitBackend(sampleRate: 48_000)
+        let pipeline = VoiceProcessingAudioPipeline(
+            backend: backend,
+            stopGracePeriod: .milliseconds(250)
+        )
+        let player = AVFoundationRecordedVoicePlayer(pipeline: pipeline)
+
+        let clipURL = try writeTemporaryWAV(
+            sampleRate: 24_000,
+            samples: Array(repeating: 2_000, count: 120)
+        )
+        defer { try? FileManager.default.removeItem(at: clipURL) }
+
+        pipeline.prewarm()
+        for _ in 0 ..< 100 {
+            if backend.startCount >= 1 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(backend.startedModes == [.playbackOnly])
+        #expect(backend.activeMode == .playbackOnly)
+
+        let resource = RecordedVoiceResource(
+            name: clipURL.deletingPathExtension().lastPathComponent,
+            fileExtension: "wav"
+        )
+        let playTask = Task { @MainActor in
+            try await player.play(
+                .weeklyArrival1,
+                resource: resource,
+                bundleURLOverride: clipURL
+            )
+        }
+        await waitUntil { pipeline.hasActiveRecordedClip }
+        #expect(backend.startedModes == [.playbackOnly])
+        #expect(backend.activeMode == .playbackOnly)
+
+        _ = backend.pullPlayoutFrames(count: 240)
+        try await playTask.value
+        #expect(backend.startedModes == [.playbackOnly])
+    }
+
+    @Test("direct live streaming upgrades from playbackOnly to duplexVoiceProcessing and immediately stops duplex on close even with grace period")
+    @MainActor
+    func directLiveStreamingUpgradesAndReleasesDuplexImmediately() async throws {
+        let backend = ManualVoiceProcessingUnitBackend(sampleRate: 48_000)
+        let pipeline = VoiceProcessingAudioPipeline(
+            backend: backend,
+            stopGracePeriod: .seconds(12)
+        )
+
+        pipeline.prewarm()
+        for _ in 0 ..< 100 {
+            if backend.startCount >= 1 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(backend.activeMode == .playbackOnly)
+
+        pipeline.setDirectLiveStreamingActive(true)
+        #expect(backend.activeMode == .duplexVoiceProcessing)
+        #expect(backend.startedModes == [.playbackOnly, .duplexVoiceProcessing])
+
+        // Closing live streaming must release duplex voice processing immediately
+        // instead of holding the microphone open for the 12-second grace period.
+        pipeline.setDirectLiveStreamingActive(false)
+        #expect(!backend.isRunning)
+        #expect(backend.activeMode == nil)
+    }
+
     private func writeTemporaryWAV(sampleRate: UInt32, samples: [Int16]) throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("lumi-vpio-test-\(UUID().uuidString).wav")
@@ -362,6 +433,8 @@ private final class ManualVoiceProcessingUnitBackend: VoiceProcessingUnitBackend
     private(set) var startCount = 0
     private(set) var stopCount = 0
     private(set) var isRunning = false
+    private(set) var activeMode: VoiceProcessingAudioUnitMode?
+    private(set) var startedModes: [VoiceProcessingAudioUnitMode] = []
     private(set) var stopCalledInsideRenderCallback = false
     private var renderThread: Thread?
     let sampleRate: Double
@@ -375,11 +448,16 @@ private final class ManualVoiceProcessingUnitBackend: VoiceProcessingUnitBackend
         lock.withLock { self.renderHandler = handler }
     }
 
-    func start() -> Bool {
+    func start(mode: VoiceProcessingAudioUnitMode) -> Bool {
         lock.withLock {
-            guard !isRunning else { return true }
+            if isRunning, activeMode == mode { return true }
+            if isRunning {
+                stopCount += 1
+            }
             startCount += 1
             isRunning = true
+            activeMode = mode
+            startedModes.append(mode)
             return true
         }
     }
@@ -392,6 +470,7 @@ private final class ManualVoiceProcessingUnitBackend: VoiceProcessingUnitBackend
             guard isRunning else { return }
             stopCount += 1
             isRunning = false
+            activeMode = nil
         }
     }
 

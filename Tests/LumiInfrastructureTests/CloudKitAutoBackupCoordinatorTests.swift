@@ -31,6 +31,16 @@ struct CloudKitAutoBackupCoordinatorTests {
             completedAt: day1,
             embeddings: embeddings
         )
+        try await identityA.updateMemberProfile(
+            for: memberID,
+            address: address,
+            details: MemberProfileDetails(
+                memberNumber: try MemberNumber(rawValue: "CK-1001"),
+                realName: "張美玲",
+                birthday: try MemberBirthday(month: 9, day: 28),
+                coachNotes: "偏好下午時段"
+            )
+        )
         let batch0 = try await memoryA.loadBatch(for: memberID, at: day1)
         _ = try await memoryA.append(
             MemberMemoryEvent(
@@ -74,6 +84,16 @@ struct CloudKitAutoBackupCoordinatorTests {
         #expect(summaryB.restoredMemoryChanges == 1)
         #expect(await restoredProbe.count == 1)
         #expect(try await identityB.address(for: memberID) == address)
+        #expect(try await identityB.localMemberProfiles() == [
+            MemberMemoryProfile(
+                memberID: memberID,
+                spokenLabel: "美玲",
+                memberNumber: try MemberNumber(rawValue: "CK-1001"),
+                realName: "張美玲",
+                birthday: try MemberBirthday(month: 9, day: 28),
+                coachNotes: "偏好下午時段"
+            )
+        ])
         #expect(try await identityB.sFaceSamples(for: memberID).map(\.embedding) == embeddings)
         #expect(try await memoryB.loadBatch(for: memberID, at: day1).events.count == 1)
     }

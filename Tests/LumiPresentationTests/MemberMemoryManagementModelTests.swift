@@ -318,6 +318,117 @@ struct MemberMemoryManagementModelTests {
         #expect(model.statusMessage == MemberMemoryManagementModel.renamedMessage)
     }
 
+    @Test("updating member profile persists all fields, handles duplicate number, filters search, and warms voice only on label change")
+    func updatingMemberProfilePersistsFieldsHandlesDuplicateAndWarmsVoice() async throws {
+        let firstID = try MemberID(rawValue: "member-a")
+        let secondID = try MemberID(rawValue: "member-b")
+        let trace = OperationTrace()
+        let store = RecordingMemberMemoryStore(
+            profiles: [
+                MemberMemoryManagementProfile(
+                    memberID: firstID,
+                    spokenLabel: "小美",
+                    memberNumber: try MemberNumber(rawValue: "A-1001"),
+                    realName: "林小美",
+                    birthday: try MemberBirthday(month: 3, day: 15),
+                    coachNotes: "早班",
+                    consent: .disabled
+                ),
+                MemberMemoryManagementProfile(
+                    memberID: secondID,
+                    spokenLabel: "小芳",
+                    consent: .disabled
+                ),
+            ],
+            trace: trace
+        )
+        let model = MemberMemoryManagementModel(
+            store: store,
+            directory: store,
+            consentUseCase: SetMemberMemoryConsentUseCase(store: store),
+            clearUseCase: ClearMemberMemoryUseCase(store: store),
+            renameUseCase: RenameEnrolledMemberUseCase(identityManagement: store),
+            updateProfileUseCase: UpdateEnrolledMemberProfileUseCase(identityManagement: store),
+            deleteUseCase: DeleteEnrolledMemberUseCase(identityManagement: store, memoryStore: store),
+            onBeforeMemoryMutation: {
+                await trace.append("invalidate")
+                return true
+            },
+            onAfterMemoryMutation: {
+                await trace.append("after")
+            },
+            onSpokenLabelUpdated: { label in
+                await trace.append("warm:\(label)")
+            }
+        )
+        await model.load()
+
+        #expect(model.rows.first?.memberNumber == "A-1001")
+        #expect(model.rows.first?.realName == "林小美")
+        #expect(model.rows.first?.formattedBirthday == "3月15日")
+        #expect(model.rows.first?.coachNotes == "早班")
+
+        // Search filters by member number, real name, and spoken label
+        model.searchQuery = "a-1001"
+        #expect(model.filteredRows.map(\.id) == [firstID.rawValue])
+        model.searchQuery = "林小美"
+        #expect(model.filteredRows.map(\.id) == [firstID.rawValue])
+        model.searchQuery = ""
+        #expect(model.filteredRows.count == 2)
+
+        // Updating metadata without changing spokenLabel does NOT trigger TTS warmup
+        let metadataOnlyDraft = MemberProfileEditDraft(
+            spokenLabel: "小美",
+            memberNumber: "A-1001",
+            realName: "林小美",
+            hasBirthday: true,
+            birthdayMonth: 4,
+            birthdayDay: 20,
+            coachNotes: "調整為晚班"
+        )
+        let metaResult = await model.updateMemberProfile(for: firstID.rawValue, draft: metadataOnlyDraft)
+        #expect(metaResult.succeeded)
+        #expect(await trace.values == ["invalidate", "updateProfile", "after"])
+        #expect(model.rows.first?.formattedBirthday == "4月20日")
+        #expect(model.rows.first?.coachNotes == "調整為晚班")
+
+        // Updating spokenLabel triggers TTS warmup with the new label
+        let renameDraft = MemberProfileEditDraft(
+            spokenLabel: "美美",
+            memberNumber: "A-1001",
+            realName: "林小美",
+            hasBirthday: true,
+            birthdayMonth: 4,
+            birthdayDay: 20,
+            coachNotes: "調整為晚班"
+        )
+        let renameResult = await model.updateMemberProfile(for: firstID.rawValue, draft: renameDraft)
+        #expect(renameResult.succeeded)
+        #expect(await trace.values == [
+            "invalidate", "updateProfile", "after",
+            "invalidate", "updateProfile", "warm:美美", "after",
+        ])
+        #expect(model.rows.first?.spokenLabel == "美美")
+
+        // Duplicate member number surfaces specific message and fails cleanly
+        await store.setDuplicateNumberOnNextUpdate(true)
+        let dupResult = await model.updateMemberProfile(
+            for: secondID.rawValue,
+            draft: MemberProfileEditDraft(
+                spokenLabel: "小芳",
+                memberNumber: "A-1001",
+                realName: "",
+                hasBirthday: false,
+                birthdayMonth: 1,
+                birthdayDay: 1,
+                coachNotes: ""
+            )
+        )
+        #expect(!dupResult.succeeded)
+        #expect(dupResult.errorMessage == MemberMemoryManagementModel.duplicateMemberNumberMessage)
+        #expect(model.rows.last?.memberNumber == nil)
+    }
+
     @Test("deleting an enrolled member invalidates session, removes the row, and notifies gallery change")
     func deletingEnrolledMemberRemovesRowAndNotifiesGallery() async throws {
         let memberID = try MemberID(rawValue: "member-a")
@@ -406,8 +517,14 @@ private actor RecordingMemberMemoryStore:
     private(set) var setConsentCalls: [(MemberID, MemberMemoryConsentStatus)] = []
     private(set) var clearMemberIDs: [MemberID] = []
     private(set) var renamedCalls: [(MemberID, String)] = []
+    private(set) var profileUpdateCalls: [(MemberID, VoiceMemberAddress, MemberProfileDetails)] = []
     private(set) var deletedIdentityMemberIDs: [MemberID] = []
     private(set) var deletedMemoryMemberIDs: [MemberID] = []
+    private var shouldThrowDuplicateNumber = false
+
+    func setDuplicateNumberOnNextUpdate(_ value: Bool) {
+        shouldThrowDuplicateNumber = value
+    }
 
     init(
         profiles: [MemberMemoryManagementProfile],
@@ -481,6 +598,34 @@ private actor RecordingMemberMemoryStore:
         profiles[index] = MemberMemoryManagementProfile(
             memberID: memberID,
             spokenLabel: address.spokenLabel,
+            memberNumber: profiles[index].memberNumber,
+            realName: profiles[index].realName,
+            birthday: profiles[index].birthday,
+            coachNotes: profiles[index].coachNotes,
+            consent: profiles[index].consent
+        )
+    }
+
+    func updateMemberProfile(
+        for memberID: MemberID,
+        address: VoiceMemberAddress,
+        details: MemberProfileDetails
+    ) async throws {
+        if let failure { throw failure }
+        if shouldThrowDuplicateNumber {
+            shouldThrowDuplicateNumber = false
+            throw LocalMemberIdentityManagementError.duplicateMemberNumber
+        }
+        await trace?.append("updateProfile")
+        profileUpdateCalls.append((memberID, address, details))
+        guard let index = profiles.firstIndex(where: { $0.memberID == memberID }) else { return }
+        profiles[index] = MemberMemoryManagementProfile(
+            memberID: memberID,
+            spokenLabel: address.spokenLabel,
+            memberNumber: details.memberNumber,
+            realName: details.realName,
+            birthday: details.birthday,
+            coachNotes: details.coachNotes,
             consent: profiles[index].consent
         )
     }
@@ -516,7 +661,11 @@ private actor RecordingMemberMemoryStore:
         return profiles.map { profile in
             MemberMemoryProfile(
                 memberID: profile.memberID,
-                spokenLabel: profile.spokenLabel
+                spokenLabel: profile.spokenLabel,
+                memberNumber: profile.memberNumber,
+                realName: profile.realName,
+                birthday: profile.birthday,
+                coachNotes: profile.coachNotes
             )
         }
     }

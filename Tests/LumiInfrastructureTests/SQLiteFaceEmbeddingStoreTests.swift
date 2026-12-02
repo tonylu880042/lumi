@@ -2,6 +2,9 @@ import Foundation
 import LumiApplication
 import LumiDomain
 @testable import LumiInfrastructure
+#if canImport(SQLite3)
+import SQLite3
+#endif
 import Testing
 
 @Suite("SQLite face embedding store")
@@ -313,6 +316,136 @@ struct SQLiteFaceEmbeddingStoreTests {
         #expect(try await store.sFaceSamples(for: memberID).count == 3)
     }
 
+    @Test("updateMemberProfile persists metadata, enforces case-insensitive unique member numbers, and preserves embeddings")
+    func updateMemberProfilePersistsMetadataAndEnforcesUniqueMemberNumber() async throws {
+        let databaseURL = try temporaryDatabaseURL()
+        defer { try? FileManager.default.removeItem(at: databaseURL) }
+        let store = try SQLiteFaceEmbeddingStore(databaseURL: databaseURL)
+        let firstID = try MemberID(rawValue: "member-1")
+        let secondID = try MemberID(rawValue: "member-2")
+        let embedding = try makeEmbedding(axis: 0)
+
+        try await store.commitVisitorEnrollment(
+            memberID: firstID,
+            address: try VoiceMemberAddress(spokenLabel: "小美"),
+            consentedAt: Date(timeIntervalSince1970: 1),
+            completedAt: Date(timeIntervalSince1970: 2),
+            embeddings: [embedding, embedding, embedding]
+        )
+        try await store.commitVisitorEnrollment(
+            memberID: secondID,
+            address: try VoiceMemberAddress(spokenLabel: "小芳"),
+            consentedAt: Date(timeIntervalSince1970: 3),
+            completedAt: Date(timeIntervalSince1970: 4),
+            embeddings: [embedding, embedding, embedding]
+        )
+
+        let firstDetails = MemberProfileDetails(
+            memberNumber: try MemberNumber(rawValue: "A-1001"),
+            realName: "林小美",
+            birthday: try MemberBirthday(month: 3, day: 15),
+            coachNotes: "左肩注意伸展"
+        )
+        try await store.updateMemberProfile(
+            for: firstID,
+            address: try VoiceMemberAddress(spokenLabel: "美美"),
+            details: firstDetails
+        )
+
+        // Updating the same member with their own number (different casing) succeeds
+        try await store.updateMemberProfile(
+            for: firstID,
+            address: try VoiceMemberAddress(spokenLabel: "美美"),
+            details: MemberProfileDetails(
+                memberNumber: try MemberNumber(rawValue: "a-1001"),
+                realName: "林小美",
+                birthday: try MemberBirthday(month: 3, day: 15),
+                coachNotes: "左肩注意伸展"
+            )
+        )
+
+        // Assigning the same member number (case-insensitive) to a different member fails
+        await #expect(throws: SQLiteFaceEmbeddingStoreError.duplicateMemberNumber) {
+            try await store.updateMemberProfile(
+                for: secondID,
+                address: try VoiceMemberAddress(spokenLabel: "芳芳"),
+                details: MemberProfileDetails(
+                    memberNumber: try MemberNumber(rawValue: "A-1001")
+                )
+            )
+        }
+
+        let profiles = try await store.localMemberProfiles()
+        #expect(profiles == [
+            MemberMemoryProfile(
+                memberID: firstID,
+                spokenLabel: "美美",
+                memberNumber: try MemberNumber(rawValue: "a-1001"),
+                realName: "林小美",
+                birthday: try MemberBirthday(month: 3, day: 15),
+                coachNotes: "左肩注意伸展"
+            ),
+            MemberMemoryProfile(
+                memberID: secondID,
+                spokenLabel: "小芳"
+            ),
+        ])
+        #expect(try await store.sFaceSamples(for: firstID).count == 3)
+    }
+
+    @Test("migrates legacy 4-column local_member_profiles table without losing existing profiles")
+    func migratesLegacyLocalMemberProfilesSchema() async throws {
+        let databaseURL = try temporaryDatabaseURL()
+        defer { try? FileManager.default.removeItem(at: databaseURL) }
+
+        #if canImport(SQLite3)
+        var handle: OpaquePointer?
+        #expect(sqlite3_open(databaseURL.path, &handle) == SQLITE_OK)
+        let legacySQL = """
+        CREATE TABLE local_member_profiles (
+            member_id TEXT PRIMARY KEY,
+            spoken_label TEXT NOT NULL,
+            consented_at REAL NOT NULL,
+            completed_at REAL NOT NULL
+        );
+        INSERT INTO local_member_profiles (member_id, spoken_label, consented_at, completed_at)
+        VALUES ('legacy-1', '阿花', 100, 200);
+        """
+        #expect(sqlite3_exec(handle, legacySQL, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(handle)
+        #endif
+
+        let store = try SQLiteFaceEmbeddingStore(databaseURL: databaseURL)
+        let legacyID = try MemberID(rawValue: "legacy-1")
+        let initialProfiles = try await store.localMemberProfiles()
+        #expect(initialProfiles == [
+            MemberMemoryProfile(memberID: legacyID, spokenLabel: "阿花")
+        ])
+
+        try await store.updateMemberProfile(
+            for: legacyID,
+            address: try VoiceMemberAddress(spokenLabel: "花花"),
+            details: MemberProfileDetails(
+                memberNumber: try MemberNumber(rawValue: "C-7788"),
+                realName: "陳阿花",
+                birthday: try MemberBirthday(month: 11, day: 9),
+                coachNotes: "早班常客"
+            )
+        )
+
+        let updatedProfiles = try await store.localMemberProfiles()
+        #expect(updatedProfiles == [
+            MemberMemoryProfile(
+                memberID: legacyID,
+                spokenLabel: "花花",
+                memberNumber: try MemberNumber(rawValue: "C-7788"),
+                realName: "陳阿花",
+                birthday: try MemberBirthday(month: 11, day: 9),
+                coachNotes: "早班常客"
+            )
+        ])
+    }
+
     @Test("typed reads fail the whole query for a corrupt exact-version row")
     func corruptTypedRowFailsClosedWithoutPartialResult() async throws {
         let databaseURL = try temporaryDatabaseURL()
@@ -504,16 +637,41 @@ struct SQLiteFaceEmbeddingStoreTests {
             completedAt: Date(timeIntervalSince1970: 200),
             embeddings: embeddings
         )
+        try await sourceStore.updateMemberProfile(
+            for: memberID,
+            address: address,
+            details: MemberProfileDetails(
+                memberNumber: try MemberNumber(rawValue: "M-2048"),
+                realName: "王美玲",
+                birthday: try MemberBirthday(month: 6, day: 18),
+                coachNotes: "每週一三五來店"
+            )
+        )
 
         let snapshot = try #require(await sourceStore.exportIdentityBackup(for: memberID))
         #expect(snapshot.memberID == memberID.rawValue)
         #expect(snapshot.spokenLabel == "美玲")
+        #expect(snapshot.memberNumber == "M-2048")
+        #expect(snapshot.realName == "王美玲")
+        #expect(snapshot.birthdayMonth == 6)
+        #expect(snapshot.birthdayDay == 18)
+        #expect(snapshot.coachNotes == "每週一三五來店")
         #expect(snapshot.samples.count == 3)
 
         // Restore into empty device (e.g. new iPhone 19)
         let firstMergeChanged = try await restoredStore.mergeIdentityBackup(snapshot)
         #expect(firstMergeChanged == true)
         #expect(try await restoredStore.address(for: memberID) == address)
+        #expect(try await restoredStore.localMemberProfiles() == [
+            MemberMemoryProfile(
+                memberID: memberID,
+                spokenLabel: "美玲",
+                memberNumber: try MemberNumber(rawValue: "M-2048"),
+                realName: "王美玲",
+                birthday: try MemberBirthday(month: 6, day: 18),
+                coachNotes: "每週一三五來店"
+            )
+        ])
         #expect(try await restoredStore.sFaceSamples(for: memberID).map(\.embedding) == embeddings)
 
         // Idempotent re-merge of exact same snapshot inserts zero duplicates

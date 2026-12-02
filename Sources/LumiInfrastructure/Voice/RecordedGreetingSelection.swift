@@ -1,3 +1,4 @@
+import Foundation
 import LumiApplication
 import LumiDomain
 
@@ -246,6 +247,37 @@ public actor RecordedGreetingCoordinator: RecordedGreetingPlayer {
             return
         }
         try await play(opening: opening)
+
+        if let personalizedVoiceCache {
+            var followUpURLs: [URL] = []
+            if let reminderText = calendarDirectives.memberReminderMessage,
+               let reminderURL = await personalizedVoiceCache.cachedURL(
+                   for: .calendarAnnouncement(text: reminderText)
+               )
+            {
+                followUpURLs.append(reminderURL)
+            } else if calendarDirectives.showsCoachReminderCue,
+                      let cueURL = await personalizedVoiceCache.cachedURL(for: .coachReminderCue)
+            {
+                followUpURLs.append(cueURL)
+            }
+            if let broadcastText = calendarDirectives.storeBroadcastMessage,
+               let broadcastURL = await personalizedVoiceCache.cachedURL(
+                   for: .calendarAnnouncement(text: broadcastText)
+               )
+            {
+                followUpURLs.append(broadcastURL)
+            }
+            if !followUpURLs.isEmpty {
+                do {
+                    try await playback.playSequence(urls: followUpURLs)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // Ignore unreadable cached follow-up audio after greeting already played.
+                }
+            }
+        }
     }
 
     /// Ends a conversation without assuming the visitor is leaving the store.

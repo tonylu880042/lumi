@@ -17,19 +17,101 @@ public enum MemberMemoryManagementState: Equatable, Sendable {
 public struct MemberMemoryManagementRow: Equatable, Identifiable, Sendable {
     public let id: String
     public let spokenLabel: String
+    public let memberNumber: String?
+    public let realName: String?
+    public let birthdayMonth: Int?
+    public let birthdayDay: Int?
+    public let coachNotes: String?
     public let isMemoryEnabled: Bool
     public let weeklyMeetingDayCount: Int
+
+    public var formattedBirthday: String? {
+        guard let birthdayMonth, let birthdayDay else { return nil }
+        return "\(birthdayMonth)月\(birthdayDay)日"
+    }
 
     public init(
         id: String,
         spokenLabel: String,
+        memberNumber: String? = nil,
+        realName: String? = nil,
+        birthdayMonth: Int? = nil,
+        birthdayDay: Int? = nil,
+        coachNotes: String? = nil,
         isMemoryEnabled: Bool,
         weeklyMeetingDayCount: Int = 0
     ) {
         self.id = id
         self.spokenLabel = spokenLabel
+        self.memberNumber = memberNumber
+        self.realName = realName
+        self.birthdayMonth = birthdayMonth
+        self.birthdayDay = birthdayDay
+        self.coachNotes = coachNotes
         self.isMemoryEnabled = isMemoryEnabled
         self.weeklyMeetingDayCount = max(0, weeklyMeetingDayCount)
+    }
+}
+
+/// Presentation-owned form draft for editing an enrolled member's spoken label
+/// and optional coach-only profile fields.
+public struct MemberProfileEditDraft: Equatable, Sendable {
+    public var spokenLabel: String
+    public var memberNumber: String
+    public var realName: String
+    public var hasBirthday: Bool
+    public var birthdayMonth: Int
+    public var birthdayDay: Int
+    public var coachNotes: String
+
+    public init(
+        spokenLabel: String,
+        memberNumber: String = "",
+        realName: String = "",
+        hasBirthday: Bool = false,
+        birthdayMonth: Int = 1,
+        birthdayDay: Int = 1,
+        coachNotes: String = ""
+    ) {
+        self.spokenLabel = spokenLabel
+        self.memberNumber = memberNumber
+        self.realName = realName
+        self.hasBirthday = hasBirthday
+        self.birthdayMonth = birthdayMonth
+        self.birthdayDay = birthdayDay
+        self.coachNotes = coachNotes
+    }
+
+    public init(row: MemberMemoryManagementRow) {
+        self.spokenLabel = row.spokenLabel
+        self.memberNumber = row.memberNumber ?? ""
+        self.realName = row.realName ?? ""
+        if let month = row.birthdayMonth, let day = row.birthdayDay {
+            self.hasBirthday = true
+            self.birthdayMonth = month
+            self.birthdayDay = day
+        } else {
+            self.hasBirthday = false
+            self.birthdayMonth = 1
+            self.birthdayDay = 1
+        }
+        self.coachNotes = row.coachNotes ?? ""
+    }
+
+    public static func maxDay(forMonth month: Int) -> Int {
+        MemberBirthday.maxDay(forMonth: month) ?? 31
+    }
+}
+
+/// Result of attempting to save an edited member profile from the operator form.
+public struct MemberProfileUpdateOutcome: Equatable, Sendable {
+    public let succeeded: Bool
+    public let errorMessage: String?
+
+    public static let success = MemberProfileUpdateOutcome(succeeded: true, errorMessage: nil)
+
+    public static func failure(_ message: String) -> MemberProfileUpdateOutcome {
+        MemberProfileUpdateOutcome(succeeded: false, errorMessage: message)
     }
 }
 
@@ -38,7 +120,7 @@ public struct MemberMemoryManagementRow: Equatable, Identifiable, Sendable {
 /// This model is the only surface used by `LumiUI`. It maps Application
 /// profiles into presentation rows, keeps the opaque member IDs internal, and
 /// asks the App composition to invalidate the active session before every
-/// consent, rename, clear, or delete mutation.
+/// consent, rename, profile update, clear, or delete mutation.
 @MainActor
 @Observable
 public final class MemberMemoryManagementModel {
@@ -46,19 +128,49 @@ public final class MemberMemoryManagementModel {
     public static let loadFailureMessage = "會員資料載入失敗，請再試一次"
     public static let operationFailureMessage = "操作失敗，請再試一次"
     public static let invalidSpokenLabelMessage = "稱呼請輸入 1–32 個中文、英文或數字"
+    public static let invalidMemberNumberMessage = "會員編號僅可使用 1–32 碼英數字或連字號（-）"
+    public static let duplicateMemberNumberMessage = "此會員編號已被其他會員使用，請確認後再儲存"
+    public static let invalidRealNameMessage = "會員本名最多 64 字"
+    public static let invalidBirthdayMessage = "請選擇有效的生日月／日"
+    public static let invalidCoachNotesMessage = "教練內部備註最多 500 字"
     public static let enabledMessage = "運動狀態記憶已啟用"
     public static let disabledMessage = "運動狀態記憶已停用；來店計次仍自動記錄"
     public static let clearedMessage = "來店與運動狀態記錄已清除"
     public static let renamedMessage = "已更新會員稱呼"
+    public static let updatedProfileMessage = "已更新會員資料"
     public static let deletedMemberMessage = "已刪除會員登錄資料"
 
     public private(set) var state: MemberMemoryManagementState = .idle
     public private(set) var rows: [MemberMemoryManagementRow] = []
+    public var searchQuery: String = ""
     public private(set) var isOperating = false
     public private(set) var statusMessage: String?
 
+    public var filteredRows: [MemberMemoryManagementRow] {
+        let query = searchQuery
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !query.isEmpty else { return rows }
+        return rows.filter { row in
+            if row.spokenLabel.lowercased().contains(query) {
+                return true
+            }
+            if let number = row.memberNumber?.lowercased(), number.contains(query) {
+                return true
+            }
+            if let realName = row.realName?.lowercased(), realName.contains(query) {
+                return true
+            }
+            return false
+        }
+    }
+
     public var canEditEnrolledMember: Bool {
-        renameUseCase != nil
+        updateProfileUseCase != nil || renameUseCase != nil
+    }
+
+    public var canEditFullMemberProfile: Bool {
+        updateProfileUseCase != nil
     }
 
     public var canDeleteEnrolledMember: Bool {
@@ -78,6 +190,9 @@ public final class MemberMemoryManagementModel {
     private let renameUseCase: RenameEnrolledMemberUseCase?
 
     @ObservationIgnored
+    private let updateProfileUseCase: UpdateEnrolledMemberProfileUseCase?
+
+    @ObservationIgnored
     private let deleteUseCase: DeleteEnrolledMemberUseCase?
 
     @ObservationIgnored
@@ -88,6 +203,9 @@ public final class MemberMemoryManagementModel {
 
     @ObservationIgnored
     private let onIdentityGalleryChanged: @MainActor () async -> Void
+
+    @ObservationIgnored
+    private let onSpokenLabelUpdated: @MainActor (String) async -> Void
 
     @ObservationIgnored
     private var memberIDsByRowID: [String: MemberID] = [:]
@@ -101,10 +219,12 @@ public final class MemberMemoryManagementModel {
         consentUseCase: SetMemberMemoryConsentUseCase,
         clearUseCase: ClearMemberMemoryUseCase,
         renameUseCase: RenameEnrolledMemberUseCase? = nil,
+        updateProfileUseCase: UpdateEnrolledMemberProfileUseCase? = nil,
         deleteUseCase: DeleteEnrolledMemberUseCase? = nil,
         onBeforeMemoryMutation: @escaping @MainActor () async -> Bool,
         onAfterMemoryMutation: @escaping @MainActor () async -> Void = {},
-        onIdentityGalleryChanged: @escaping @MainActor () async -> Void = {}
+        onIdentityGalleryChanged: @escaping @MainActor () async -> Void = {},
+        onSpokenLabelUpdated: @escaping @MainActor (String) async -> Void = { _ in }
     ) {
         self.managementProfilesUseCase = LoadMemberMemoryManagementProfilesUseCase(
             store: store,
@@ -113,10 +233,12 @@ public final class MemberMemoryManagementModel {
         self.consentUseCase = consentUseCase
         self.clearUseCase = clearUseCase
         self.renameUseCase = renameUseCase
+        self.updateProfileUseCase = updateProfileUseCase
         self.deleteUseCase = deleteUseCase
         self.onBeforeMemoryMutation = onBeforeMemoryMutation
         self.onAfterMemoryMutation = onAfterMemoryMutation
         self.onIdentityGalleryChanged = onIdentityGalleryChanged
+        self.onSpokenLabelUpdated = onSpokenLabelUpdated
     }
 
     /// Loads the registered member labels, weekly visit counts, and memory state.
@@ -144,6 +266,11 @@ public final class MemberMemoryManagementModel {
                     MemberMemoryManagementRow(
                         id: rowID,
                         spokenLabel: profile.spokenLabel,
+                        memberNumber: profile.memberNumber?.rawValue,
+                        realName: profile.realName,
+                        birthdayMonth: profile.birthday?.month,
+                        birthdayDay: profile.birthday?.day,
+                        coachNotes: profile.coachNotes,
                         isMemoryEnabled: profile.consent.isEnabled,
                         weeklyMeetingDayCount: profile.weeklyMeetingDayCount
                     )
@@ -285,6 +412,7 @@ public final class MemberMemoryManagementModel {
             return false
         }
 
+        let previousSpokenLabel = rows.first(where: { $0.id == rowID })?.spokenLabel
         var succeeded = false
         do {
             try await renameUseCase.execute(for: memberID, spokenLabel: trimmed)
@@ -292,6 +420,9 @@ public final class MemberMemoryManagementModel {
             state = .ready
             statusMessage = Self.renamedMessage
             succeeded = true
+            if previousSpokenLabel != trimmed {
+                await onSpokenLabelUpdated(trimmed)
+            }
         } catch MemberMemoryUseCaseError.invalidSpokenLabel {
             state = .ready
             statusMessage = Self.invalidSpokenLabelMessage
@@ -305,6 +436,100 @@ public final class MemberMemoryManagementModel {
 
         await onAfterMemoryMutation()
         return succeeded
+    }
+
+    /// Validates and updates an enrolled member's spoken label and optional
+    /// coach-only fields (member number, real name, birthday, notes).
+    @discardableResult
+    public func updateMemberProfile(
+        for rowID: String,
+        draft: MemberProfileEditDraft
+    ) async -> MemberProfileUpdateOutcome {
+        guard !isOperating else { return .failure(Self.operationFailureMessage) }
+
+        guard let updateProfileUseCase,
+              let memberID = memberIDsByRowID[rowID] else {
+            statusMessage = Self.operationFailureMessage
+            return .failure(Self.operationFailureMessage)
+        }
+
+        let trimmedLabel = draft.spokenLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (try? VoiceMemberAddress(spokenLabel: trimmedLabel)) != nil else {
+            statusMessage = Self.invalidSpokenLabelMessage
+            return .failure(Self.invalidSpokenLabelMessage)
+        }
+
+        let birthdayMonth: Int? = draft.hasBirthday ? draft.birthdayMonth : nil
+        let birthdayDay: Int? = draft.hasBirthday ? draft.birthdayDay : nil
+
+        do {
+            _ = try MemberProfileDetails.validated(
+                memberNumber: draft.memberNumber,
+                realName: draft.realName,
+                birthdayMonth: birthdayMonth,
+                birthdayDay: birthdayDay,
+                coachNotes: draft.coachNotes
+            )
+        } catch let error {
+            let message = Self.validationMessage(for: error)
+            statusMessage = message
+            return .failure(message)
+        }
+
+        requestGeneration &+= 1
+        isOperating = true
+        statusMessage = nil
+        defer { isOperating = false }
+
+        guard await onBeforeMemoryMutation() else {
+            statusMessage = Self.operationFailureMessage
+            return .failure(Self.operationFailureMessage)
+        }
+
+        let previousSpokenLabel = rows.first(where: { $0.id == rowID })?.spokenLabel
+        let outcome: MemberProfileUpdateOutcome
+        do {
+            let updated = try await updateProfileUseCase.execute(
+                for: memberID,
+                spokenLabel: trimmedLabel,
+                memberNumber: draft.memberNumber,
+                realName: draft.realName,
+                birthdayMonth: birthdayMonth,
+                birthdayDay: birthdayDay,
+                coachNotes: draft.coachNotes
+            )
+            updateRowProfile(
+                rowID: rowID,
+                spokenLabel: updated.spokenLabel,
+                memberNumber: updated.details.memberNumber?.rawValue,
+                realName: updated.details.realName,
+                birthdayMonth: updated.details.birthday?.month,
+                birthdayDay: updated.details.birthday?.day,
+                coachNotes: updated.details.coachNotes
+            )
+            state = .ready
+            statusMessage = Self.updatedProfileMessage
+            if previousSpokenLabel != updated.spokenLabel {
+                await onSpokenLabelUpdated(updated.spokenLabel)
+            }
+            outcome = .success
+        } catch let error as MemberMemoryUseCaseError {
+            let message = Self.useCaseErrorMessage(for: error)
+            state = .ready
+            statusMessage = message
+            outcome = .failure(message)
+        } catch is CancellationError {
+            state = .ready
+            statusMessage = Self.operationFailureMessage
+            outcome = .failure(Self.operationFailureMessage)
+        } catch {
+            state = .ready
+            statusMessage = Self.operationFailureMessage
+            outcome = .failure(Self.operationFailureMessage)
+        }
+
+        await onAfterMemoryMutation()
+        return outcome
     }
 
     /// Permanently removes a member's enrolled face identity, spoken label,
@@ -357,9 +582,70 @@ public final class MemberMemoryManagementModel {
         rows[index] = MemberMemoryManagementRow(
             id: row.id,
             spokenLabel: spokenLabel ?? row.spokenLabel,
+            memberNumber: row.memberNumber,
+            realName: row.realName,
+            birthdayMonth: row.birthdayMonth,
+            birthdayDay: row.birthdayDay,
+            coachNotes: row.coachNotes,
             isMemoryEnabled: isMemoryEnabled ?? row.isMemoryEnabled,
             weeklyMeetingDayCount: weeklyMeetingDayCount ?? row.weeklyMeetingDayCount
         )
+    }
+
+    private func updateRowProfile(
+        rowID: String,
+        spokenLabel: String,
+        memberNumber: String?,
+        realName: String?,
+        birthdayMonth: Int?,
+        birthdayDay: Int?,
+        coachNotes: String?
+    ) {
+        guard let index = rows.firstIndex(where: { $0.id == rowID }) else { return }
+        let row = rows[index]
+        rows[index] = MemberMemoryManagementRow(
+            id: row.id,
+            spokenLabel: spokenLabel,
+            memberNumber: memberNumber,
+            realName: realName,
+            birthdayMonth: birthdayMonth,
+            birthdayDay: birthdayDay,
+            coachNotes: coachNotes,
+            isMemoryEnabled: row.isMemoryEnabled,
+            weeklyMeetingDayCount: row.weeklyMeetingDayCount
+        )
+    }
+
+    private static func validationMessage(for error: MemberProfileDetailsError) -> String {
+        switch error {
+        case .invalidMemberNumber:
+            invalidMemberNumberMessage
+        case .invalidRealName:
+            invalidRealNameMessage
+        case .invalidBirthday:
+            invalidBirthdayMessage
+        case .invalidCoachNotes:
+            invalidCoachNotesMessage
+        }
+    }
+
+    private static func useCaseErrorMessage(for error: MemberMemoryUseCaseError) -> String {
+        switch error {
+        case .invalidSpokenLabel:
+            invalidSpokenLabelMessage
+        case .invalidMemberNumber:
+            invalidMemberNumberMessage
+        case .duplicateMemberNumber:
+            duplicateMemberNumberMessage
+        case .invalidRealName:
+            invalidRealNameMessage
+        case .invalidBirthday:
+            invalidBirthdayMessage
+        case .invalidCoachNotes:
+            invalidCoachNotesMessage
+        case .invalidSessionID, .invalidInteractionID, .invalidDate:
+            operationFailureMessage
+        }
     }
 }
 

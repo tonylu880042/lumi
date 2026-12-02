@@ -217,7 +217,14 @@ struct MemberInteractionMemoryUseCaseTests {
             ]
         )
         let directory = ProfileDirectoryFake(profiles: [
-            MemberMemoryProfile(memberID: memberID, spokenLabel: "小美")
+            MemberMemoryProfile(
+                memberID: memberID,
+                spokenLabel: "小美",
+                memberNumber: try MemberNumber(rawValue: "A-1001"),
+                realName: "林小美",
+                birthday: try MemberBirthday(month: 5, day: 20),
+                coachNotes: "膝蓋微不適"
+            )
         ])
 
         let profiles = try await LoadMemberMemoryManagementProfilesUseCase(
@@ -227,6 +234,87 @@ struct MemberInteractionMemoryUseCaseTests {
 
         #expect(profiles.count == 1)
         #expect(profiles.first?.weeklyMeetingDayCount == 2)
+        #expect(profiles.first?.memberNumber?.rawValue == "A-1001")
+        #expect(profiles.first?.realName == "林小美")
+        #expect(profiles.first?.birthday == (try MemberBirthday(month: 5, day: 20)))
+        #expect(profiles.first?.coachNotes == "膝蓋微不適")
+    }
+
+    @Test("updating an enrolled member profile validates fields and maps duplicate member number")
+    func updateEnrolledMemberProfileValidatesAndMapsDuplicateError() async throws {
+        let memberID = try MemberID(rawValue: "member-profile")
+        let port = IdentityManagementPortFake()
+        let useCase = UpdateEnrolledMemberProfileUseCase(identityManagement: port)
+
+        let updated = try await useCase.execute(
+            for: memberID,
+            spokenLabel: " 大美 ",
+            memberNumber: " TW-0088 ",
+            realName: " 林大美 ",
+            birthdayMonth: 8,
+            birthdayDay: 15,
+            coachNotes: " 喜歡早班 "
+        )
+        #expect(updated.spokenLabel == "大美")
+        #expect(updated.details.memberNumber?.rawValue == "TW-0088")
+        #expect(updated.details.realName == "林大美")
+        #expect(updated.details.birthday == (try MemberBirthday(month: 8, day: 15)))
+        #expect(updated.details.coachNotes == "喜歡早班")
+
+        let calls = await port.profileUpdateCalls
+        #expect(calls.count == 1)
+        #expect(calls.first?.0 == memberID)
+        #expect(calls.first?.1.spokenLabel == "大美")
+        #expect(calls.first?.2 == updated.details)
+
+        await #expect(throws: MemberMemoryUseCaseError.invalidSpokenLabel) {
+            _ = try await useCase.execute(
+                for: memberID,
+                spokenLabel: "  ",
+                memberNumber: nil,
+                realName: nil,
+                birthdayMonth: nil,
+                birthdayDay: nil,
+                coachNotes: nil
+            )
+        }
+
+        await #expect(throws: MemberMemoryUseCaseError.invalidMemberNumber) {
+            _ = try await useCase.execute(
+                for: memberID,
+                spokenLabel: "大美",
+                memberNumber: "INVALID@123",
+                realName: nil,
+                birthdayMonth: nil,
+                birthdayDay: nil,
+                coachNotes: nil
+            )
+        }
+
+        await #expect(throws: MemberMemoryUseCaseError.invalidBirthday) {
+            _ = try await useCase.execute(
+                for: memberID,
+                spokenLabel: "大美",
+                memberNumber: nil,
+                realName: nil,
+                birthdayMonth: 2,
+                birthdayDay: 30,
+                coachNotes: nil
+            )
+        }
+
+        await port.setDuplicateNumberOnNextUpdate(true)
+        await #expect(throws: MemberMemoryUseCaseError.duplicateMemberNumber) {
+            _ = try await useCase.execute(
+                for: memberID,
+                spokenLabel: "大美",
+                memberNumber: "TW-0088",
+                realName: nil,
+                birthdayMonth: nil,
+                birthdayDay: nil,
+                coachNotes: nil
+            )
+        }
     }
 
     @Test("renaming an enrolled member validates spoken label before calling port")
@@ -278,13 +366,31 @@ private actor ProfileDirectoryFake: MemberMemoryProfileDirectory {
 
 private actor IdentityManagementPortFake: LocalMemberIdentityManagementPort {
     private(set) var renamedCalls: [(MemberID, String)] = []
+    private(set) var profileUpdateCalls: [(MemberID, VoiceMemberAddress, MemberProfileDetails)] = []
     private(set) var deletedMemberIDs: [MemberID] = []
+    private var shouldThrowDuplicateNumber = false
+
+    func setDuplicateNumberOnNextUpdate(_ value: Bool) {
+        shouldThrowDuplicateNumber = value
+    }
 
     func updateSpokenLabel(
         for memberID: MemberID,
         address: VoiceMemberAddress
     ) async throws {
         renamedCalls.append((memberID, address.spokenLabel))
+    }
+
+    func updateMemberProfile(
+        for memberID: MemberID,
+        address: VoiceMemberAddress,
+        details: MemberProfileDetails
+    ) async throws {
+        if shouldThrowDuplicateNumber {
+            shouldThrowDuplicateNumber = false
+            throw LocalMemberIdentityManagementError.duplicateMemberNumber
+        }
+        profileUpdateCalls.append((memberID, address, details))
     }
 
     func deleteEnrolledMember(for memberID: MemberID) async throws {

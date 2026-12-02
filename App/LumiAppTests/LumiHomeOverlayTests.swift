@@ -90,6 +90,8 @@ struct LumiHomeOverlayTests {
         #expect(overlaySource.contains("export-diagnostic-logs"))
         #expect(overlaySource.contains("device-setup-reset"))
         #expect(appSource.contains("RenameEnrolledMemberUseCase"))
+        #expect(appSource.contains("UpdateEnrolledMemberProfileUseCase"))
+        #expect(appSource.contains("onSpokenLabelUpdated"))
         #expect(appSource.contains("DeleteEnrolledMemberUseCase"))
         #expect(volumeSource.contains("MPVolumeView"))
     }

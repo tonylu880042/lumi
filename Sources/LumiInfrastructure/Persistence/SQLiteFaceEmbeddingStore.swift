@@ -27,6 +27,7 @@ enum SQLiteFaceEmbeddingStoreError: Error, Equatable, Sendable {
     case operationFailed
     case invalidEmbedding
     case invalidStoredRecord
+    case duplicateMemberNumber
 }
 
 /// SQLite persistence for multiple enrollment samples per member.
@@ -258,6 +259,78 @@ actor SQLiteFaceEmbeddingStore {
         try step(statement, expecting: SQLITE_DONE)
     }
 
+    func updateMemberProfile(
+        for memberID: MemberID,
+        address: VoiceMemberAddress,
+        details: MemberProfileDetails
+    ) async throws(SQLiteFaceEmbeddingStoreError) {
+        if let memberNumber = details.memberNumber,
+           try hasOtherMember(withNormalizedNumber: memberNumber.normalizedKey, excluding: memberID)
+        {
+            throw .duplicateMemberNumber
+        }
+
+        let now = Date().timeIntervalSince1970
+        let statement = try prepare(
+            "INSERT INTO local_member_profiles "
+                + "(member_id, spoken_label, consented_at, completed_at, "
+                + "member_number, member_number_normalized, real_name, "
+                + "birthday_month, birthday_day, coach_notes) "
+                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                + "ON CONFLICT(member_id) DO UPDATE SET "
+                + "spoken_label = excluded.spoken_label, "
+                + "member_number = excluded.member_number, "
+                + "member_number_normalized = excluded.member_number_normalized, "
+                + "real_name = excluded.real_name, "
+                + "birthday_month = excluded.birthday_month, "
+                + "birthday_day = excluded.birthday_day, "
+                + "coach_notes = excluded.coach_notes;"
+        )
+        defer { sqlite3_finalize(statement) }
+        try bind(memberID.rawValue, at: 1, in: statement)
+        try bind(address.spokenLabel, at: 2, in: statement)
+        guard sqlite3_bind_double(statement, 3, now) == SQLITE_OK,
+              sqlite3_bind_double(statement, 4, now) == SQLITE_OK else {
+            throw .operationFailed
+        }
+        try bindOptional(details.memberNumber?.rawValue, at: 5, in: statement)
+        try bindOptional(details.memberNumber?.normalizedKey, at: 6, in: statement)
+        try bindOptional(details.realName, at: 7, in: statement)
+        try bindOptionalInt(details.birthday?.month, at: 8, in: statement)
+        try bindOptionalInt(details.birthday?.day, at: 9, in: statement)
+        try bindOptional(details.coachNotes, at: 10, in: statement)
+
+        let result = sqlite3_step(statement)
+        if result == SQLITE_CONSTRAINT {
+            throw .duplicateMemberNumber
+        }
+        guard result == SQLITE_DONE else {
+            throw .operationFailed
+        }
+    }
+
+    private func hasOtherMember(
+        withNormalizedNumber normalizedNumber: String,
+        excluding memberID: MemberID
+    ) throws(SQLiteFaceEmbeddingStoreError) -> Bool {
+        let statement = try prepare(
+            "SELECT 1 FROM local_member_profiles "
+                + "WHERE member_number_normalized = ? AND member_id != ? LIMIT 1;"
+        )
+        defer { sqlite3_finalize(statement) }
+        try bind(normalizedNumber, at: 1, in: statement)
+        try bind(memberID.rawValue, at: 2, in: statement)
+
+        switch sqlite3_step(statement) {
+        case SQLITE_ROW:
+            return true
+        case SQLITE_DONE:
+            return false
+        default:
+            throw .operationFailed
+        }
+    }
+
     func exportIdentityBackup(
         for memberID: MemberID
     ) throws(SQLiteFaceEmbeddingStoreError) -> MemberIdentityBackupSnapshot? {
@@ -269,6 +342,11 @@ actor SQLiteFaceEmbeddingStore {
         return MemberIdentityBackupSnapshot(
             memberID: memberID.rawValue,
             spokenLabel: profile?.spokenLabel,
+            memberNumber: profile?.memberNumber,
+            realName: profile?.realName,
+            birthdayMonth: profile?.birthdayMonth,
+            birthdayDay: profile?.birthdayDay,
+            coachNotes: profile?.coachNotes,
             consentedAt: profile?.consentedAt,
             completedAt: profile?.completedAt,
             samples: storedRecords.map {
@@ -338,11 +416,38 @@ actor SQLiteFaceEmbeddingStore {
                 let existingProfile = try profileRecord(for: memberID)
                 let consentedAt = snapshot.consentedAt ?? snapshot.completedAt ?? Date(timeIntervalSince1970: 0)
                 let completedAt = snapshot.completedAt ?? consentedAt
+
+                let validatedDetails = (try? MemberProfileDetails.validated(
+                    memberNumber: snapshot.memberNumber,
+                    realName: snapshot.realName,
+                    birthdayMonth: snapshot.birthdayMonth,
+                    birthdayDay: snapshot.birthdayDay,
+                    coachNotes: snapshot.coachNotes
+                )) ?? .empty
+
+                let effectiveMemberNumber: MemberNumber?
+                if let candidateNumber = validatedDetails.memberNumber,
+                   !(try hasOtherMember(withNormalizedNumber: candidateNumber.normalizedKey, excluding: memberID))
+                {
+                    effectiveMemberNumber = candidateNumber
+                } else {
+                    effectiveMemberNumber = nil
+                }
+
                 let profileStatement = try prepare(
                     "INSERT INTO local_member_profiles "
-                        + "(member_id, spoken_label, consented_at, completed_at) "
-                        + "VALUES (?, ?, ?, ?) "
-                        + "ON CONFLICT(member_id) DO UPDATE SET spoken_label = excluded.spoken_label;"
+                        + "(member_id, spoken_label, consented_at, completed_at, "
+                        + "member_number, member_number_normalized, real_name, "
+                        + "birthday_month, birthday_day, coach_notes) "
+                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                        + "ON CONFLICT(member_id) DO UPDATE SET "
+                        + "spoken_label = excluded.spoken_label, "
+                        + "member_number = excluded.member_number, "
+                        + "member_number_normalized = excluded.member_number_normalized, "
+                        + "real_name = excluded.real_name, "
+                        + "birthday_month = excluded.birthday_month, "
+                        + "birthday_day = excluded.birthday_day, "
+                        + "coach_notes = excluded.coach_notes;"
                 )
                 defer { sqlite3_finalize(profileStatement) }
                 try bind(memberID.rawValue, at: 1, in: profileStatement)
@@ -351,8 +456,20 @@ actor SQLiteFaceEmbeddingStore {
                       sqlite3_bind_double(profileStatement, 4, completedAt.timeIntervalSince1970) == SQLITE_OK else {
                     throw SQLiteFaceEmbeddingStoreError.operationFailed
                 }
+                try bindOptional(effectiveMemberNumber?.rawValue, at: 5, in: profileStatement)
+                try bindOptional(effectiveMemberNumber?.normalizedKey, at: 6, in: profileStatement)
+                try bindOptional(validatedDetails.realName, at: 7, in: profileStatement)
+                try bindOptionalInt(validatedDetails.birthday?.month, at: 8, in: profileStatement)
+                try bindOptionalInt(validatedDetails.birthday?.day, at: 9, in: profileStatement)
+                try bindOptional(validatedDetails.coachNotes, at: 10, in: profileStatement)
                 try step(profileStatement, expecting: SQLITE_DONE)
-                if existingProfile?.spokenLabel != spokenLabel {
+                if existingProfile?.spokenLabel != spokenLabel
+                    || existingProfile?.memberNumber != effectiveMemberNumber?.rawValue
+                    || existingProfile?.realName != validatedDetails.realName
+                    || existingProfile?.birthdayMonth != validatedDetails.birthday?.month
+                    || existingProfile?.birthdayDay != validatedDetails.birthday?.day
+                    || existingProfile?.coachNotes != validatedDetails.coachNotes
+                {
                     didChange = true
                 }
             }
@@ -406,13 +523,19 @@ actor SQLiteFaceEmbeddingStore {
         let spokenLabel: String
         let consentedAt: Date
         let completedAt: Date
+        let memberNumber: String?
+        let realName: String?
+        let birthdayMonth: Int?
+        let birthdayDay: Int?
+        let coachNotes: String?
     }
 
     private func profileRecord(
         for memberID: MemberID
     ) throws(SQLiteFaceEmbeddingStoreError) -> StoredLocalProfile? {
         let statement = try prepare(
-            "SELECT spoken_label, consented_at, completed_at "
+            "SELECT spoken_label, consented_at, completed_at, "
+                + "member_number, real_name, birthday_month, birthday_day, coach_notes "
                 + "FROM local_member_profiles WHERE member_id = ? LIMIT 1;"
         )
         defer { sqlite3_finalize(statement) }
@@ -427,13 +550,20 @@ actor SQLiteFaceEmbeddingStore {
         return StoredLocalProfile(
             spokenLabel: spokenLabel,
             consentedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 1)),
-            completedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 2))
+            completedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 2)),
+            memberNumber: stringColumn(from: statement, at: 3),
+            realName: stringColumn(from: statement, at: 4),
+            birthdayMonth: optionalIntColumn(from: statement, at: 5),
+            birthdayDay: optionalIntColumn(from: statement, at: 6),
+            coachNotes: stringColumn(from: statement, at: 7)
         )
     }
 
     func localMemberProfiles() async throws(SQLiteFaceEmbeddingStoreError) -> [MemberMemoryProfile] {
         let statement = try prepare(
-            "SELECT member_id, spoken_label FROM local_member_profiles "
+            "SELECT member_id, spoken_label, member_number, real_name, "
+                + "birthday_month, birthday_day, coach_notes "
+                + "FROM local_member_profiles "
                 + "ORDER BY member_id ASC;"
         )
         defer { sqlite3_finalize(statement) }
@@ -449,10 +579,26 @@ actor SQLiteFaceEmbeddingStore {
                 else {
                     throw .invalidStoredRecord
                 }
+                let rawMemberNumber = stringColumn(from: statement, at: 2)
+                let memberNumber = rawMemberNumber.flatMap { try? MemberNumber(rawValue: $0) }
+                let realName = stringColumn(from: statement, at: 3)
+                let birthday: MemberBirthday?
+                if let month = optionalIntColumn(from: statement, at: 4),
+                   let day = optionalIntColumn(from: statement, at: 5)
+                {
+                    birthday = try? MemberBirthday(month: month, day: day)
+                } else {
+                    birthday = nil
+                }
+                let coachNotes = stringColumn(from: statement, at: 6)
                 profiles.append(
                     MemberMemoryProfile(
                         memberID: memberID,
-                        spokenLabel: spokenLabel
+                        spokenLabel: spokenLabel,
+                        memberNumber: memberNumber,
+                        realName: realName,
+                        birthday: birthday,
+                        coachNotes: coachNotes
                     )
                 )
             case SQLITE_DONE:
@@ -791,6 +937,44 @@ actor SQLiteFaceEmbeddingStore {
         guard result == SQLITE_OK else { throw .operationFailed }
     }
 
+    private func bindOptional(
+        _ value: String?,
+        at index: Int32,
+        in statement: OpaquePointer
+    ) throws(SQLiteFaceEmbeddingStoreError) {
+        guard let value else {
+            guard sqlite3_bind_null(statement, index) == SQLITE_OK else {
+                throw .operationFailed
+            }
+            return
+        }
+        try bind(value, at: index, in: statement)
+    }
+
+    private func bindOptionalInt(
+        _ value: Int?,
+        at index: Int32,
+        in statement: OpaquePointer
+    ) throws(SQLiteFaceEmbeddingStoreError) {
+        guard let value else {
+            guard sqlite3_bind_null(statement, index) == SQLITE_OK else {
+                throw .operationFailed
+            }
+            return
+        }
+        guard sqlite3_bind_int64(statement, index, Int64(value)) == SQLITE_OK else {
+            throw .operationFailed
+        }
+    }
+
+    private func optionalIntColumn(
+        from statement: OpaquePointer,
+        at index: Int32
+    ) -> Int? {
+        guard sqlite3_column_type(statement, index) != SQLITE_NULL else { return nil }
+        return Int(sqlite3_column_int64(statement, index))
+    }
+
     private func stringColumn(
         from statement: OpaquePointer,
         at index: Int32
@@ -832,11 +1016,71 @@ actor SQLiteFaceEmbeddingStore {
             member_id TEXT PRIMARY KEY,
             spoken_label TEXT NOT NULL,
             consented_at REAL NOT NULL,
-            completed_at REAL NOT NULL
+            completed_at REAL NOT NULL,
+            member_number TEXT,
+            member_number_normalized TEXT,
+            real_name TEXT,
+            birthday_month INTEGER,
+            birthday_day INTEGER,
+            coach_notes TEXT
         );
         """
         guard sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK else {
             throw .operationFailed
+        }
+
+        try migrateLocalMemberProfilesColumnsIfNeeded(database)
+
+        let indexSQL = """
+        CREATE UNIQUE INDEX IF NOT EXISTS local_member_profiles_member_number_unique
+            ON local_member_profiles(member_number_normalized)
+            WHERE member_number_normalized IS NOT NULL;
+        """
+        guard sqlite3_exec(database, indexSQL, nil, nil, nil) == SQLITE_OK else {
+            throw .operationFailed
+        }
+    }
+
+    private static func migrateLocalMemberProfilesColumnsIfNeeded(
+        _ database: OpaquePointer
+    ) throws(SQLiteFaceEmbeddingStoreError) {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(
+            database,
+            "PRAGMA table_info(local_member_profiles);",
+            -1,
+            &statement,
+            nil
+        ) == SQLITE_OK, let statement else {
+            throw .statementPreparationFailed
+        }
+        defer { sqlite3_finalize(statement) }
+
+        var existingColumns = Set<String>()
+        while sqlite3_step(statement) == SQLITE_ROW {
+            if let pointer = sqlite3_column_text(statement, 1) {
+                let columnName = pointer.withMemoryRebound(to: CChar.self, capacity: 1) {
+                    String(validatingCString: $0)
+                }
+                if let columnName {
+                    existingColumns.insert(columnName)
+                }
+            }
+        }
+
+        let requiredColumns: [(name: String, definition: String)] = [
+            ("member_number", "TEXT"),
+            ("member_number_normalized", "TEXT"),
+            ("real_name", "TEXT"),
+            ("birthday_month", "INTEGER"),
+            ("birthday_day", "INTEGER"),
+            ("coach_notes", "TEXT"),
+        ]
+        for column in requiredColumns where !existingColumns.contains(column.name) {
+            let alterSQL = "ALTER TABLE local_member_profiles ADD COLUMN \(column.name) \(column.definition);"
+            guard sqlite3_exec(database, alterSQL, nil, nil, nil) == SQLITE_OK else {
+                throw .operationFailed
+            }
         }
     }
 }

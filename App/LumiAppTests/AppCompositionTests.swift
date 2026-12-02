@@ -157,7 +157,7 @@ struct AppCompositionTests {
         #expect(secondDiagnosticLogExport.state == .idle)
         #expect(firstSetup.state == .loading)
         #expect(secondSetup.state == .loading)
-#if DEBUG && LUMI_LIVE
+#if LUMI_LIVE
         #expect(firstMemoryManagement != nil)
         #expect(secondMemoryManagement != nil)
 #else

@@ -63,16 +63,31 @@ public struct MemberMemoryCorrectionResult: Equatable, Sendable {
     }
 }
 
-/// An identity projection owned by the local identity boundary. The value is
-/// deliberately limited to the local opaque ID and the member's volunteered
-/// spoken label; it contains no face data or memory events.
+/// An identity projection owned by the local identity boundary. Contains the
+/// local opaque ID, volunteered spoken label, and optional coach-only metadata;
+/// it contains no face data or memory events.
 public struct MemberMemoryProfile: Equatable, Sendable {
     public let memberID: MemberID
     public let spokenLabel: String
+    public let memberNumber: MemberNumber?
+    public let realName: String?
+    public let birthday: MemberBirthday?
+    public let coachNotes: String?
 
-    public init(memberID: MemberID, spokenLabel: String) {
+    public init(
+        memberID: MemberID,
+        spokenLabel: String,
+        memberNumber: MemberNumber? = nil,
+        realName: String? = nil,
+        birthday: MemberBirthday? = nil,
+        coachNotes: String? = nil
+    ) {
         self.memberID = memberID
         self.spokenLabel = spokenLabel
+        self.memberNumber = memberNumber
+        self.realName = realName
+        self.birthday = birthday
+        self.coachNotes = coachNotes
     }
 }
 
@@ -81,6 +96,11 @@ public struct MemberMemoryProfile: Equatable, Sendable {
 /// table; the memory database never joins or guesses identity data.
 public protocol MemberMemoryProfileDirectory: Sendable {
     func memberMemoryProfiles() async throws -> [MemberMemoryProfile]
+}
+
+/// Typed errors emitted by `LocalMemberIdentityManagementPort`.
+public enum LocalMemberIdentityManagementError: Error, Equatable, Sendable {
+    case duplicateMemberNumber
 }
 
 /// Operator management boundary for updating or removing locally enrolled
@@ -92,25 +112,54 @@ public protocol LocalMemberIdentityManagementPort: Sendable {
         address: VoiceMemberAddress
     ) async throws
 
+    func updateMemberProfile(
+        for memberID: MemberID,
+        address: VoiceMemberAddress,
+        details: MemberProfileDetails
+    ) async throws
+
     func deleteEnrolledMember(for memberID: MemberID) async throws
 }
 
+public extension LocalMemberIdentityManagementPort {
+    func updateMemberProfile(
+        for memberID: MemberID,
+        address: VoiceMemberAddress,
+        details _: MemberProfileDetails
+    ) async throws {
+        try await updateSpokenLabel(for: memberID, address: address)
+    }
+}
+
 /// The minimum member directory data needed by the local management surface.
-/// The opaque ID remains local and is never sent to the voice provider.
+/// The opaque ID and coach-only metadata remain local and are never sent to
+/// the voice provider.
 public struct MemberMemoryManagementProfile: Equatable, Sendable {
     public let memberID: MemberID
     public let spokenLabel: String
+    public let memberNumber: MemberNumber?
+    public let realName: String?
+    public let birthday: MemberBirthday?
+    public let coachNotes: String?
     public let consent: MemberMemoryConsentStatus
     public let weeklyMeetingDayCount: Int
 
     public init(
         memberID: MemberID,
         spokenLabel: String,
+        memberNumber: MemberNumber? = nil,
+        realName: String? = nil,
+        birthday: MemberBirthday? = nil,
+        coachNotes: String? = nil,
         consent: MemberMemoryConsentStatus,
         weeklyMeetingDayCount: Int = 0
     ) {
         self.memberID = memberID
         self.spokenLabel = spokenLabel
+        self.memberNumber = memberNumber
+        self.realName = realName
+        self.birthday = birthday
+        self.coachNotes = coachNotes
         self.consent = consent
         self.weeklyMeetingDayCount = max(0, weeklyMeetingDayCount)
     }

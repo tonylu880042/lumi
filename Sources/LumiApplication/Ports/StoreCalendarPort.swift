@@ -64,12 +64,14 @@ public protocol StoreCalendarBroadcastPlayer: Sendable {
 }
 
 /// Bounded calendar-derived voice directives attached to a single visit session.
-/// Carries no raw `EKEvent`, member ID, or private reminder notes.
+/// Carries no raw `EKEvent` or member ID.
 public struct VoiceCalendarDirectives: Equatable, Sendable {
     public let isSilentMode: Bool
     public let isTrialDay: Bool
     public let appendsMeasurementWeekReminder: Bool
     public let birthdayGreetingMessage: String?
+    public let memberReminderMessage: String?
+    public let storeBroadcastMessage: String?
     public let showsCoachReminderCue: Bool
 
     public static let none = VoiceCalendarDirectives()
@@ -79,12 +81,16 @@ public struct VoiceCalendarDirectives: Equatable, Sendable {
         isTrialDay: Bool = false,
         appendsMeasurementWeekReminder: Bool = false,
         birthdayGreetingMessage: String? = nil,
+        memberReminderMessage: String? = nil,
+        storeBroadcastMessage: String? = nil,
         showsCoachReminderCue: Bool = false
     ) {
         self.isSilentMode = isSilentMode
         self.isTrialDay = isTrialDay
         self.appendsMeasurementWeekReminder = appendsMeasurementWeekReminder
         self.birthdayGreetingMessage = birthdayGreetingMessage
+        self.memberReminderMessage = memberReminderMessage
+        self.storeBroadcastMessage = storeBroadcastMessage
         self.showsCoachReminderCue = showsCoachReminderCue
     }
 
@@ -93,6 +99,8 @@ public struct VoiceCalendarDirectives: Equatable, Sendable {
             || isTrialDay
             || appendsMeasurementWeekReminder
             || birthdayGreetingMessage != nil
+            || memberReminderMessage != nil
+            || storeBroadcastMessage != nil
             || showsCoachReminderCue
     }
 }

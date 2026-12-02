@@ -370,6 +370,18 @@ extension AppCoreMLIdentityServiceLoader: LocalMemberIdentityManagementPort {
         try await load().updateSpokenLabel(for: memberID, address: address)
     }
 
+    func updateMemberProfile(
+        for memberID: MemberID,
+        address: VoiceMemberAddress,
+        details: MemberProfileDetails
+    ) async throws {
+        try await load().updateMemberProfile(
+            for: memberID,
+            address: address,
+            details: details
+        )
+    }
+
     func deleteEnrolledMember(for memberID: MemberID) async throws {
         try await load().deleteEnrolledMember(for: memberID)
     }

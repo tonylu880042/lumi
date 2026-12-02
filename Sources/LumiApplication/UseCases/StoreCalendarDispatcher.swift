@@ -8,13 +8,19 @@ public struct StoreCalendarVisitResolution: Equatable, Sendable {
     public let showsTrialCoachNotifyButton: Bool
     public let showsMemberCoachReminderCard: Bool
     public let birthdaySubtitle: String?
+    public let memberReminderSubtitle: String?
+    public let storeBroadcastSubtitle: String?
+    public let pendingExecutionKeys: [String]
 
     public static let standard = StoreCalendarVisitResolution(
         voiceDirectives: .none,
         triggersCelebrationEvent: false,
         showsTrialCoachNotifyButton: false,
         showsMemberCoachReminderCard: false,
-        birthdaySubtitle: nil
+        birthdaySubtitle: nil,
+        memberReminderSubtitle: nil,
+        storeBroadcastSubtitle: nil,
+        pendingExecutionKeys: []
     )
 
     public init(
@@ -22,13 +28,19 @@ public struct StoreCalendarVisitResolution: Equatable, Sendable {
         triggersCelebrationEvent: Bool,
         showsTrialCoachNotifyButton: Bool,
         showsMemberCoachReminderCard: Bool,
-        birthdaySubtitle: String?
+        birthdaySubtitle: String?,
+        memberReminderSubtitle: String? = nil,
+        storeBroadcastSubtitle: String? = nil,
+        pendingExecutionKeys: [String] = []
     ) {
         self.voiceDirectives = voiceDirectives
         self.triggersCelebrationEvent = triggersCelebrationEvent
         self.showsTrialCoachNotifyButton = showsTrialCoachNotifyButton
         self.showsMemberCoachReminderCard = showsMemberCoachReminderCard
         self.birthdaySubtitle = birthdaySubtitle
+        self.memberReminderSubtitle = memberReminderSubtitle
+        self.storeBroadcastSubtitle = storeBroadcastSubtitle
+        self.pendingExecutionKeys = pendingExecutionKeys
     }
 }
 
@@ -201,6 +213,33 @@ public actor StoreCalendarDispatcher: Sendable {
         memberID: MemberID?,
         visitStage: MemberVisitGreetingStage,
         enrolledDirectory: [(id: MemberID, spokenLabel: String)],
+        commitsExecutionImmediately: Bool = true,
+        at date: Date? = nil
+    ) async -> StoreCalendarVisitResolution {
+        let entries = enrolledDirectory.map {
+            StoreCalendarMemberEntry(id: $0.id, spokenLabel: $0.spokenLabel, memberNumber: nil)
+        }
+        return await resolveVisit(
+            memberID: memberID,
+            visitStage: visitStage,
+            memberDirectory: entries,
+            commitsExecutionImmediately: commitsExecutionImmediately,
+            at: date
+        )
+    }
+
+    /// Resolves calendar overrides and once-per-day member triggers against
+    /// enrolled members (supporting both unique member numbers and nicknames).
+    ///
+    /// Pass `commitsExecutionImmediately: false` when the caller will commit
+    /// `pendingExecutionKeys` via `commitVisitExecution(keys:at:)` only after
+    /// playback finishes, so interrupted playback does not consume the member's
+    /// once-per-day delivery.
+    public func resolveVisit(
+        memberID: MemberID?,
+        visitStage: MemberVisitGreetingStage,
+        memberDirectory: [StoreCalendarMemberEntry],
+        commitsExecutionImmediately: Bool = true,
         at date: Date? = nil
     ) async -> StoreCalendarVisitResolution {
         await loadInitialCacheIfNeeded()
@@ -221,12 +260,16 @@ public actor StoreCalendarDispatcher: Sendable {
             )
         }
 
-        // Known member path: resolve birthday (arrival), measurement week (departure),
-        // and discreet coach reminder (departure >= 35 min).
+        // Known member path: resolve birthday, member reminder, and per-member
+        // store broadcast on arrival, plus measurement week on departure (>= 35 min).
         var birthdayMessage: String?
         var triggersCelebration = false
         var appendsMeasurementWeek = false
-        var showsCoachReminder = false
+        var memberReminderMessage: String?
+        var storeBroadcastMessage: String?
+        var showsCoachReminderCue = false
+        var showsMemberReminderCard = false
+        var pendingExecutionKeys: [String] = []
 
         let activeMemberTasks = cachedTasks.filter {
             ($0.tag == .birthdayGreeting || $0.tag == .memberReminder)
@@ -236,9 +279,9 @@ public actor StoreCalendarDispatcher: Sendable {
         if visitStage == .arrival {
             for task in activeMemberTasks where task.tag == .birthdayGreeting {
                 guard let targetNickname = task.targetNickname else { continue }
-                let resolution = StoreCalendarPolicy.resolveMemberNicknameMatch(
-                    targetNickname: targetNickname,
-                    directory: enrolledDirectory
+                let resolution = StoreCalendarPolicy.resolveMemberMatch(
+                    target: targetNickname,
+                    directory: memberDirectory
                 )
                 guard resolution == .unique(memberID) else { continue }
                 let key = StoreCalendarPolicy.executionKey(
@@ -247,10 +290,64 @@ public actor StoreCalendarDispatcher: Sendable {
                     at: evaluationDate
                 )
                 if !(await executionLogStore.hasExecuted(key: key)) {
-                    await executionLogStore.markExecuted(key: key, at: evaluationDate)
+                    if commitsExecutionImmediately {
+                        await executionLogStore.markExecuted(key: key, at: evaluationDate)
+                    } else {
+                        pendingExecutionKeys.append(key)
+                    }
                     birthdayMessage = task.sanitizedNotes
                         ?? StoreCalendarTagParser.defaultBirthdayMessage
                     triggersCelebration = true
+                    break
+                }
+            }
+
+            for task in activeMemberTasks where task.tag == .memberReminder {
+                guard let targetNickname = task.targetNickname else { continue }
+                let resolution = StoreCalendarPolicy.resolveMemberMatch(
+                    target: targetNickname,
+                    directory: memberDirectory
+                )
+                guard resolution == .unique(memberID) else { continue }
+                let key = StoreCalendarPolicy.executionKey(
+                    for: task,
+                    targetMemberID: memberID,
+                    at: evaluationDate
+                )
+                if !(await executionLogStore.hasExecuted(key: key)) {
+                    if commitsExecutionImmediately {
+                        await executionLogStore.markExecuted(key: key, at: evaluationDate)
+                    } else {
+                        pendingExecutionKeys.append(key)
+                    }
+                    showsMemberReminderCard = true
+                    if let spokenText = task.sanitizedNotes, !spokenText.isEmpty {
+                        memberReminderMessage = spokenText
+                    } else {
+                        showsCoachReminderCue = true
+                    }
+                    break
+                }
+            }
+
+            let activeBroadcastTasks = cachedTasks.filter {
+                $0.tag == .broadcast
+                    && StoreCalendarPolicy.isTaskActive($0, at: evaluationDate)
+            }
+            for task in activeBroadcastTasks {
+                guard let spokenText = task.sanitizedNotes, !spokenText.isEmpty else { continue }
+                let key = StoreCalendarPolicy.executionKey(
+                    for: task,
+                    targetMemberID: memberID,
+                    at: evaluationDate
+                )
+                if !(await executionLogStore.hasExecuted(key: key)) {
+                    if commitsExecutionImmediately {
+                        await executionLogStore.markExecuted(key: key, at: evaluationDate)
+                    } else {
+                        pendingExecutionKeys.append(key)
+                    }
+                    storeBroadcastMessage = spokenText
                     break
                 }
             }
@@ -269,27 +366,12 @@ public actor StoreCalendarDispatcher: Sendable {
                     at: evaluationDate
                 )
                 if !(await executionLogStore.hasExecuted(key: key)) {
-                    await executionLogStore.markExecuted(key: key, at: evaluationDate)
+                    if commitsExecutionImmediately {
+                        await executionLogStore.markExecuted(key: key, at: evaluationDate)
+                    } else {
+                        pendingExecutionKeys.append(key)
+                    }
                     appendsMeasurementWeek = true
-                }
-            }
-
-            for task in activeMemberTasks where task.tag == .memberReminder {
-                guard let targetNickname = task.targetNickname else { continue }
-                let resolution = StoreCalendarPolicy.resolveMemberNicknameMatch(
-                    targetNickname: targetNickname,
-                    directory: enrolledDirectory
-                )
-                guard resolution == .unique(memberID) else { continue }
-                let key = StoreCalendarPolicy.executionKey(
-                    for: task,
-                    targetMemberID: memberID,
-                    at: evaluationDate
-                )
-                if !(await executionLogStore.hasExecuted(key: key)) {
-                    await executionLogStore.markExecuted(key: key, at: evaluationDate)
-                    showsCoachReminder = true
-                    break
                 }
             }
         }
@@ -300,48 +382,41 @@ public actor StoreCalendarDispatcher: Sendable {
                 isTrialDay: false,
                 appendsMeasurementWeekReminder: appendsMeasurementWeek,
                 birthdayGreetingMessage: birthdayMessage,
-                showsCoachReminderCue: showsCoachReminder
+                memberReminderMessage: memberReminderMessage,
+                storeBroadcastMessage: storeBroadcastMessage,
+                showsCoachReminderCue: showsCoachReminderCue
             ),
             triggersCelebrationEvent: triggersCelebration,
             showsTrialCoachNotifyButton: false,
-            showsMemberCoachReminderCard: showsCoachReminder,
-            birthdaySubtitle: birthdayMessage
+            showsMemberCoachReminderCard: showsMemberReminderCard,
+            birthdaySubtitle: birthdayMessage,
+            memberReminderSubtitle: memberReminderMessage,
+            storeBroadcastSubtitle: storeBroadcastMessage,
+            pendingExecutionKeys: pendingExecutionKeys
         )
     }
 
-    /// Dispatches the next due `[廣播]` task when Lumi is `.idle` and not in
-    /// `[暫停語音]` mode. Defers cleanly while busy so visitor sessions are
-    /// never interrupted.
-    public func dispatchDueBroadcastIfIdle(
-        isAssistantIdle: Bool,
+    /// Commits deferred execution keys once the member's greeting/reminder
+    /// playback has completed cleanly without interruption.
+    public func commitVisitExecution(
+        keys: [String],
         at date: Date? = nil
-    ) async -> DispatchedStoreBroadcast? {
+    ) async {
+        guard !keys.isEmpty else { return }
         await loadInitialCacheIfNeeded()
-        guard isAssistantIdle else { return nil }
-        let evaluationDate = date ?? now()
-        let modes = StoreCalendarPolicy.activeModes(from: cachedTasks, at: evaluationDate)
-        guard !modes.isSilentModeActive else { return nil }
-
-        for task in cachedTasks where StoreCalendarPolicy.isBroadcastDue(task, at: evaluationDate) {
-            guard let text = task.sanitizedNotes else { continue }
-            let key = StoreCalendarPolicy.executionKey(for: task, at: evaluationDate)
-            if await executionLogStore.hasExecuted(key: key) {
-                continue
-            }
-            await executionLogStore.markExecuted(key: key, at: evaluationDate)
-            let playedAudio: Bool
-            if let broadcastPlayer {
-                playedAudio = await broadcastPlayer.playBroadcast(text: text)
-            } else {
-                playedAudio = false
-            }
-            return DispatchedStoreBroadcast(
-                task: task,
-                text: text,
-                playedAudio: playedAudio
-            )
+        let timestamp = date ?? now()
+        for key in keys {
+            await executionLogStore.markExecuted(key: key, at: timestamp)
         }
-        return nil
+    }
+
+    /// Store broadcasts are now delivered per arriving member instead of
+    /// speaking to an empty doorway when idle.
+    public func dispatchDueBroadcastIfIdle(
+        isAssistantIdle _: Bool,
+        at _: Date? = nil
+    ) async -> DispatchedStoreBroadcast? {
+        nil
     }
 
     public func playCoachNotifyChime() async {
@@ -354,6 +429,16 @@ public actor StoreCalendarDispatcher: Sendable {
         enrolledDirectory: [(id: MemberID, spokenLabel: String)],
         at date: Date? = nil
     ) async -> [StoreCalendarTaskPreview] {
+        let entries = enrolledDirectory.map {
+            StoreCalendarMemberEntry(id: $0.id, spokenLabel: $0.spokenLabel, memberNumber: nil)
+        }
+        return await todayTaskPreviews(memberDirectory: entries, at: date)
+    }
+
+    public func todayTaskPreviews(
+        memberDirectory: [StoreCalendarMemberEntry],
+        at date: Date? = nil
+    ) async -> [StoreCalendarTaskPreview] {
         await loadInitialCacheIfNeeded()
         let evaluationDate = date ?? now()
         let todayTasks = cachedTasks.filter {
@@ -363,9 +448,9 @@ public actor StoreCalendarDispatcher: Sendable {
         var previews: [StoreCalendarTaskPreview] = []
         for task in todayTasks {
             if let targetNickname = task.targetNickname {
-                let match = StoreCalendarPolicy.resolveMemberNicknameMatch(
-                    targetNickname: targetNickname,
-                    directory: enrolledDirectory
+                let match = StoreCalendarPolicy.resolveMemberMatch(
+                    target: targetNickname,
+                    directory: memberDirectory
                 )
                 switch match {
                 case let .ambiguous(count):
@@ -396,16 +481,9 @@ public actor StoreCalendarDispatcher: Sendable {
                         continue
                     }
                 }
-            } else if task.tag == .broadcast {
-                let key = StoreCalendarPolicy.executionKey(for: task, at: evaluationDate)
-                if await executionLogStore.hasExecuted(key: key) {
-                    previews.append(StoreCalendarTaskPreview(task: task, status: .executed))
-                    continue
-                }
             }
 
             let isActive = StoreCalendarPolicy.isTaskActive(task, at: evaluationDate)
-                || StoreCalendarPolicy.isBroadcastDue(task, at: evaluationDate)
             previews.append(
                 StoreCalendarTaskPreview(
                     task: task,

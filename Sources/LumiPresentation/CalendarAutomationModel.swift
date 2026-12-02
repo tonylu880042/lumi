@@ -121,8 +121,8 @@ public final class CalendarAutomationModel {
     public private(set) var lastSyncedAt: Date?
 
     @ObservationIgnored private let dispatcher: StoreCalendarDispatcher
-    @ObservationIgnored private let memberDirectoryProvider:
-        @Sendable () async -> [(id: MemberID, spokenLabel: String)]
+    @ObservationIgnored private let memberEntryDirectoryProvider:
+        @Sendable () async -> [StoreCalendarMemberEntry]
     @ObservationIgnored private let isAssistantIdleProvider: @MainActor () -> Bool
     @ObservationIgnored private let tickInterval: Duration
     @ObservationIgnored private let bannerAutoHideDuration: Duration
@@ -133,16 +133,35 @@ public final class CalendarAutomationModel {
 
     public init(
         dispatcher: StoreCalendarDispatcher,
-        memberDirectoryProvider: @escaping @Sendable () async -> [(id: MemberID, spokenLabel: String)] = { [] },
+        memberEntryDirectoryProvider: @escaping @Sendable () async -> [StoreCalendarMemberEntry],
         isAssistantIdleProvider: @escaping @MainActor () -> Bool = { true },
         tickInterval: Duration = .seconds(60),
         bannerAutoHideDuration: Duration = .seconds(8)
     ) {
         self.dispatcher = dispatcher
-        self.memberDirectoryProvider = memberDirectoryProvider
+        self.memberEntryDirectoryProvider = memberEntryDirectoryProvider
         self.isAssistantIdleProvider = isAssistantIdleProvider
         self.tickInterval = tickInterval
         self.bannerAutoHideDuration = bannerAutoHideDuration
+    }
+
+    public convenience init(
+        dispatcher: StoreCalendarDispatcher,
+        memberDirectoryProvider: @escaping @Sendable () async -> [(id: MemberID, spokenLabel: String)] = { [] },
+        isAssistantIdleProvider: @escaping @MainActor () -> Bool = { true },
+        tickInterval: Duration = .seconds(60),
+        bannerAutoHideDuration: Duration = .seconds(8)
+    ) {
+        self.init(
+            dispatcher: dispatcher,
+            memberEntryDirectoryProvider: {
+                let raw = await memberDirectoryProvider()
+                return raw.map { StoreCalendarMemberEntry(id: $0.id, spokenLabel: $0.spokenLabel, memberNumber: nil) }
+            },
+            isAssistantIdleProvider: isAssistantIdleProvider,
+            tickInterval: tickInterval,
+            bannerAutoHideDuration: bannerAutoHideDuration
+        )
     }
 
     public func startMonitoring() {
@@ -204,15 +223,17 @@ public final class CalendarAutomationModel {
     public func applyVisitResolution(_ resolution: StoreCalendarVisitResolution) {
         showsTrialCoachNotifyButton = resolution.showsTrialCoachNotifyButton
         if resolution.showsMemberCoachReminderCard {
-            coachReminderBanner = Self.coachReminderCardCopy
+            coachReminderBanner = resolution.memberReminderSubtitle ?? Self.coachReminderCardCopy
         } else {
             coachReminderBanner = nil
         }
+        activeBroadcastBanner = resolution.storeBroadcastSubtitle
     }
 
     public func clearVisitBanners() {
         showsTrialCoachNotifyButton = false
         coachReminderBanner = nil
+        activeBroadcastBanner = nil
     }
 
     public func notifyCoachButtonTapped() async {
@@ -242,8 +263,8 @@ public final class CalendarAutomationModel {
         let modes = await dispatcher.activeModes()
         activeModeBadges = Self.mapModeBadges(modes)
 
-        let directory = await memberDirectoryProvider()
-        let previews = await dispatcher.todayTaskPreviews(enrolledDirectory: directory)
+        let directory = await memberEntryDirectoryProvider()
+        let previews = await dispatcher.todayTaskPreviews(memberDirectory: directory)
         todayTasks = previews.map(Self.mapPreview)
     }
 
@@ -312,14 +333,19 @@ public final class CalendarAutomationModel {
             tagLabel = "量身週"
             detail = "離店鼓勵附加量身提醒（每人每日 1 次）"
         case .broadcast:
-            tagLabel = "定時廣播"
-            detail = task.sanitizedNotes ?? "門市廣播"
+            tagLabel = "門市廣播"
+            detail = "進店宣導：\(task.sanitizedNotes ?? "門市廣播")"
         case .birthdayGreeting:
             tagLabel = "生日祝賀"
             detail = "對象：\(task.targetNickname ?? "未指定")"
         case .memberReminder:
             tagLabel = "提醒會員"
-            detail = "對象：\(task.targetNickname ?? "未指定")（離店時顯示通用提示卡）"
+            let target = task.targetNickname ?? "未指定"
+            if let text = task.sanitizedNotes, !text.isEmpty {
+                detail = "對象：\(target) · 進店語音提醒：\(text)"
+            } else {
+                detail = "對象：\(target)（進店時顯示通用提示卡）"
+            }
         }
 
         let timeLabel: String
@@ -329,11 +355,7 @@ public final class CalendarAutomationModel {
             let formatter = DateFormatter()
             formatter.timeZone = StoreCalendarPolicy.taipeiTimeZone
             formatter.dateFormat = "HH:mm"
-            if task.tag == .broadcast {
-                timeLabel = formatter.string(from: task.startDate)
-            } else {
-                timeLabel = "\(formatter.string(from: task.startDate))–\(formatter.string(from: task.endDate))"
-            }
+            timeLabel = "\(formatter.string(from: task.startDate))–\(formatter.string(from: task.endDate))"
         }
 
         let statusLabel: String
@@ -351,7 +373,7 @@ public final class CalendarAutomationModel {
             statusLabel = "同名衝突（\(count) 位同名，已略過）"
             isWarning = true
         case .targetNotFound:
-            statusLabel = "尚未找到此稱呼會員"
+            statusLabel = "尚未找到此稱呼或會員編號"
             isWarning = true
         }
 

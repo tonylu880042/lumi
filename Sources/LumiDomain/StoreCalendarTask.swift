@@ -100,11 +100,28 @@ public struct StoreCalendarTask: Equatable, Hashable, Codable, Sendable, Identif
     }
 }
 
-/// Deterministic nickname match outcome against the local enrolled member directory.
+/// Deterministic nickname/member-number match outcome against the local enrolled member directory.
 public enum StoreCalendarNicknameResolution: Equatable, Sendable {
     case unique(MemberID)
     case ambiguous(count: Int)
     case notFound
+}
+
+/// Enrolled member directory entry used by store calendar member matching.
+public struct StoreCalendarMemberEntry: Equatable, Hashable, Sendable {
+    public let id: MemberID
+    public let spokenLabel: String
+    public let memberNumber: MemberNumber?
+
+    public init(
+        id: MemberID,
+        spokenLabel: String,
+        memberNumber: MemberNumber? = nil
+    ) {
+        self.id = id
+        self.spokenLabel = spokenLabel
+        self.memberNumber = memberNumber
+    }
 }
 
 /// Active operational mode flags resolved for a point in time.
@@ -221,14 +238,17 @@ public enum StoreCalendarTagParser {
         case .memberReminder:
             let nickname = remainder.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !nickname.isEmpty else { return nil }
-            // Never retain private coach notes on member reminders.
+            let spokenMessage = sanitizeSpokenNotes(
+                record.notes,
+                maxLength: maxSpokenNotesLength
+            )
             return StoreCalendarTask(
                 id: stableID,
                 eventIdentifier: record.eventIdentifier,
                 externalIdentifier: record.externalIdentifier,
                 tag: .memberReminder,
                 targetNickname: nickname,
-                sanitizedNotes: nil,
+                sanitizedNotes: spokenMessage,
                 startDate: record.startDate,
                 endDate: record.endDate,
                 isAllDay: record.isAllDay
@@ -319,6 +339,8 @@ public enum StoreCalendarTagParser {
             closingBracket = "]"
         case "［":
             closingBracket = "］"
+        case "【":
+            closingBracket = "】"
         default:
             return nil
         }
@@ -466,12 +488,54 @@ public enum StoreCalendarPolicy {
         targetNickname: String,
         directory: [(id: MemberID, spokenLabel: String)]
     ) -> StoreCalendarNicknameResolution {
-        let normalizedTarget = StoreCalendarTagParser.normalizedNickname(targetNickname)
+        let entries = directory.map {
+            StoreCalendarMemberEntry(id: $0.id, spokenLabel: $0.spokenLabel, memberNumber: nil)
+        }
+        return resolveMemberMatch(target: targetNickname, directory: entries)
+    }
+
+    /// Resolves a calendar member target against enrolled members.
+    ///
+    /// Priority:
+    /// 1. Explicit `#<memberNumber>` (or full-width `＃<memberNumber>`) token anywhere
+    ///    in the target string matches strictly by `memberNumber` (fails closed to
+    ///    `.notFound` if no member owns that number).
+    /// 2. Direct normalized `memberNumber` match across the entire target string.
+    /// 3. Fallback to strict unique `spokenLabel` match.
+    public static func resolveMemberMatch(
+        target: String,
+        directory: [StoreCalendarMemberEntry]
+    ) -> StoreCalendarNicknameResolution {
+        let normalizedTarget = StoreCalendarTagParser.normalizedNickname(target)
         guard !normalizedTarget.isEmpty else { return .notFound }
 
-        let matches = directory.filter {
+        if let explicitNumberKey = extractExplicitMemberNumberKey(from: normalizedTarget) {
+            return matchByMemberNumber(key: explicitNumberKey, in: directory)
+        }
+
+        let directNumberMatch = matchByMemberNumber(key: normalizedTarget, in: directory)
+        if directNumberMatch != .notFound {
+            return directNumberMatch
+        }
+
+        let nicknameMatches = directory.filter {
             StoreCalendarTagParser.normalizedNickname($0.spokenLabel) == normalizedTarget
         }
+        if nicknameMatches.isEmpty {
+            return .notFound
+        }
+        if nicknameMatches.count == 1 {
+            return .unique(nicknameMatches[0].id)
+        }
+        return .ambiguous(count: nicknameMatches.count)
+    }
+
+    private static func matchByMemberNumber(
+        key: String,
+        in directory: [StoreCalendarMemberEntry]
+    ) -> StoreCalendarNicknameResolution {
+        guard !key.isEmpty else { return .notFound }
+        let matches = directory.filter { $0.memberNumber?.normalizedKey == key }
         if matches.isEmpty {
             return .notFound
         }
@@ -479,6 +543,18 @@ public enum StoreCalendarPolicy {
             return .unique(matches[0].id)
         }
         return .ambiguous(count: matches.count)
+    }
+
+    private static func extractExplicitMemberNumberKey(from normalizedTarget: String) -> String? {
+        guard let hashIndex = normalizedTarget.firstIndex(of: "#") else {
+            return nil
+        }
+        let afterHash = normalizedTarget.index(after: hashIndex)
+        let suffix = normalizedTarget[afterHash...]
+        let token = suffix.prefix { character in
+            character.isLetter || character.isNumber || character == "-"
+        }
+        return token.isEmpty ? "" : String(token)
     }
 
     public static func executionKey(
@@ -494,7 +570,8 @@ public enum StoreCalendarPolicy {
         case .broadcast:
             let stableEventKey = task.externalIdentifier ?? task.eventIdentifier
             let startBucket = Int(task.startDate.timeIntervalSince1970)
-            return "broadcast:\(stableEventKey):\(startBucket):\(dayKey)"
+            let memberScope = targetMemberID?.rawValue ?? "store"
+            return "broadcast:\(stableEventKey):\(startBucket):\(memberScope):\(dayKey)"
         case .trialDay, .silentMode:
             return "\(task.tag.rawValue):\(dayKey)"
         }

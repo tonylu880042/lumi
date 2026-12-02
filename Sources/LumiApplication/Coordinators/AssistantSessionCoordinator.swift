@@ -100,6 +100,7 @@ public actor AssistantSessionCoordinator {
         MemberInteractionMemorySessionConfiguration?
     private let calendarVisitResolver:
         (@Sendable (MemberID?, MemberVisitGreetingStage) async -> StoreCalendarVisitResolution)?
+    private let calendarVisitExecutionCommitter: (@Sendable ([String]) async -> Void)?
     private let reducer: AssistantStateReducer
 
     public private(set) var state: AssistantState
@@ -141,6 +142,7 @@ public actor AssistantSessionCoordinator {
     private var memberMemorySession: MemberInteractionMemorySession?
     private var memberMemoryContext: VoiceMemberMemoryContext?
     private var memberMemoryMutationInProgress = false
+    private var pendingCalendarExecutionKeys: [String] = []
 
     public init(
         hardware: any HardwareControlPort,
@@ -153,7 +155,8 @@ public actor AssistantSessionCoordinator {
             VisitorEnrollmentToolCallSessionConfiguration? = nil,
         memberMemoryConfiguration: MemberInteractionMemorySessionConfiguration? = nil,
         calendarVisitResolver:
-            (@Sendable (MemberID?, MemberVisitGreetingStage) async -> StoreCalendarVisitResolution)? = nil
+            (@Sendable (MemberID?, MemberVisitGreetingStage) async -> StoreCalendarVisitResolution)? = nil,
+        calendarVisitExecutionCommitter: (@Sendable ([String]) async -> Void)? = nil
     ) {
         self.hardware = hardware
         self.identity = identity
@@ -164,6 +167,7 @@ public actor AssistantSessionCoordinator {
             visitorEnrollmentToolCallConfiguration
         self.memberMemoryConfiguration = memberMemoryConfiguration
         self.calendarVisitResolver = calendarVisitResolver
+        self.calendarVisitExecutionCommitter = calendarVisitExecutionCommitter
         self.reducer = AssistantStateReducer()
         self.state = .idle
         self.recognitionResult = nil
@@ -619,6 +623,7 @@ public actor AssistantSessionCoordinator {
             memberMemorySession = preparation.memorySession
             memberMemoryContext = preparation.memoryContext
             activeCalendarResolution = preparation.calendarResolution
+            pendingCalendarExecutionKeys = preparation.calendarResolution.pendingExecutionKeys
             voiceWasStoppedForConversationEnd = false
             assistantOutputHasStarted = false
             assistantOutputIsActive = false
@@ -736,6 +741,7 @@ public actor AssistantSessionCoordinator {
         memberMemorySession = nil
         memberMemoryContext = nil
         activeCalendarResolution = .standard
+        pendingCalendarExecutionKeys = []
         voiceRequiresRetry = false
         return state
     }
@@ -935,7 +941,13 @@ public actor AssistantSessionCoordinator {
             assistantOutputIsActive = false
             publishVoiceTurnCompletionReadiness()
         case .greetingCompleted:
-            break // Reliable recognition already recorded this encounter.
+            if !pendingCalendarExecutionKeys.isEmpty {
+                let keysToCommit = pendingCalendarExecutionKeys
+                pendingCalendarExecutionKeys = []
+                if let committer = calendarVisitExecutionCommitter {
+                    await committer(keysToCommit)
+                }
+            }
         case .conversationEndRequested:
             // Stop the provider before notifying App composition. This keeps
             // a provider close/retry from racing the return-home operation,

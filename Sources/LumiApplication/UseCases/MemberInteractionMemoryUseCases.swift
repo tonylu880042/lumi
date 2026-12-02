@@ -7,6 +7,11 @@ public enum MemberMemoryUseCaseError: Error, Equatable, Sendable {
     case invalidInteractionID
     case invalidDate
     case invalidSpokenLabel
+    case invalidMemberNumber
+    case duplicateMemberNumber
+    case invalidRealName
+    case invalidBirthday
+    case invalidCoachNotes
 }
 
 /// Result of loading mandatory encounters and optionally consented exercise facts.
@@ -214,6 +219,10 @@ public struct LoadMemberMemoryManagementProfilesUseCase: Sendable {
                 MemberMemoryManagementProfile(
                     memberID: profile.memberID,
                     spokenLabel: profile.spokenLabel,
+                    memberNumber: profile.memberNumber,
+                    realName: profile.realName,
+                    birthday: profile.birthday,
+                    coachNotes: profile.coachNotes,
                     consent: consent,
                     weeklyMeetingDayCount: snapshot.weeklyMeetingDayCount
                 )
@@ -222,6 +231,78 @@ public struct LoadMemberMemoryManagementProfilesUseCase: Sendable {
         return result.sorted { lhs, rhs in
             lhs.memberID.rawValue < rhs.memberID.rawValue
         }
+    }
+}
+
+/// Validated result returned after persisting an enrolled member profile update.
+public struct UpdatedEnrolledMemberProfile: Equatable, Sendable {
+    public let spokenLabel: String
+    public let details: MemberProfileDetails
+
+    public init(spokenLabel: String, details: MemberProfileDetails) {
+        self.spokenLabel = spokenLabel
+        self.details = details
+    }
+}
+
+/// Validates and updates the locally enrolled spoken label and optional
+/// coach-only profile fields (member number, real name, birthday, notes).
+public struct UpdateEnrolledMemberProfileUseCase: Sendable {
+    private let identityManagement: any LocalMemberIdentityManagementPort
+
+    public init(identityManagement: any LocalMemberIdentityManagementPort) {
+        self.identityManagement = identityManagement
+    }
+
+    @discardableResult
+    public func execute(
+        for memberID: MemberID,
+        spokenLabel: String,
+        memberNumber: String?,
+        realName: String?,
+        birthdayMonth: Int?,
+        birthdayDay: Int?,
+        coachNotes: String?
+    ) async throws -> UpdatedEnrolledMemberProfile {
+        let trimmedLabel = spokenLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let address = try? VoiceMemberAddress(spokenLabel: trimmedLabel) else {
+            throw MemberMemoryUseCaseError.invalidSpokenLabel
+        }
+
+        let details: MemberProfileDetails
+        do {
+            details = try MemberProfileDetails.validated(
+                memberNumber: memberNumber,
+                realName: realName,
+                birthdayMonth: birthdayMonth,
+                birthdayDay: birthdayDay,
+                coachNotes: coachNotes
+            )
+        } catch MemberProfileDetailsError.invalidMemberNumber {
+            throw MemberMemoryUseCaseError.invalidMemberNumber
+        } catch MemberProfileDetailsError.invalidRealName {
+            throw MemberMemoryUseCaseError.invalidRealName
+        } catch MemberProfileDetailsError.invalidBirthday {
+            throw MemberMemoryUseCaseError.invalidBirthday
+        } catch MemberProfileDetailsError.invalidCoachNotes {
+            throw MemberMemoryUseCaseError.invalidCoachNotes
+        }
+
+        try Task.checkCancellation()
+        do {
+            try await identityManagement.updateMemberProfile(
+                for: memberID,
+                address: address,
+                details: details
+            )
+        } catch LocalMemberIdentityManagementError.duplicateMemberNumber {
+            throw MemberMemoryUseCaseError.duplicateMemberNumber
+        }
+
+        return UpdatedEnrolledMemberProfile(
+            spokenLabel: address.spokenLabel,
+            details: details
+        )
     }
 }
 

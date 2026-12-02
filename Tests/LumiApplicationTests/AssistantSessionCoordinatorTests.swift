@@ -2032,6 +2032,73 @@ struct AssistantSessionCoordinatorTests {
         #expect(await store.events.isEmpty)
         #expect(await coordinator.state == .idle)
     }
+
+    @Test("calendar execution keys are not committed when session ends before greetingCompleted, and commit once on greetingCompleted")
+    func calendarExecutionCommitsOnlyAfterGreetingCompleted() async throws {
+        let memberID = try MemberID(rawValue: "member-sherry")
+        let hardware = TestHardware()
+        let identity = TestIdentity()
+        let voice = TestVoice()
+        let committedBatches = CalendarCommitRecorder()
+
+        let pendingKeys = ["memberReminder:member-sherry:2026-12-02"]
+        let resolution = StoreCalendarVisitResolution(
+            voiceDirectives: VoiceCalendarDirectives(
+                memberReminderMessage: "記得報名女神比賽喔！"
+            ),
+            triggersCelebrationEvent: false,
+            showsTrialCoachNotifyButton: false,
+            showsMemberCoachReminderCard: true,
+            birthdaySubtitle: nil,
+            memberReminderSubtitle: "記得報名女神比賽喔！",
+            pendingExecutionKeys: pendingKeys
+        )
+
+        let coordinator = AssistantSessionCoordinator(
+            hardware: hardware,
+            identity: identity,
+            voice: voice,
+            calendarVisitResolver: { _, _ in resolution },
+            calendarVisitExecutionCommitter: { keys in
+                await committedBatches.record(keys)
+            }
+        )
+
+        // 1. Interrupted session: visitor leaves before greetingCompleted -> MUST NOT commit!
+        try await enterSpeaking(
+            coordinator: coordinator,
+            hardware: hardware,
+            identity: identity,
+            voice: voice,
+            result: .known(memberID: memberID, confidence: try RecognitionConfidence(value: 0.95))
+        )
+        #expect(try await coordinator.endSession() == .idle)
+        #expect(await committedBatches.batches.isEmpty)
+
+        // 2. Completed session: greetingCompleted fires -> commits pending keys exactly once!
+        try await enterSpeaking(
+            coordinator: coordinator,
+            hardware: hardware,
+            identity: identity,
+            voice: voice,
+            result: .known(memberID: memberID, confidence: try RecognitionConfidence(value: 0.95))
+        )
+        await voice.emit(.greetingCompleted)
+        #expect(await waitUntil { await committedBatches.batches.count == 1 })
+        #expect(await committedBatches.batches == [pendingKeys])
+
+        // Duplicate greetingCompleted must not double-commit.
+        await voice.emit(.greetingCompleted)
+        for _ in 0 ..< 64 { await Task.yield() }
+        #expect(await committedBatches.batches == [pendingKeys])
+    }
+}
+
+private actor CalendarCommitRecorder {
+    private(set) var batches: [[String]] = []
+    func record(_ keys: [String]) {
+        batches.append(keys)
+    }
 }
 
 private func enterRecognizing(
