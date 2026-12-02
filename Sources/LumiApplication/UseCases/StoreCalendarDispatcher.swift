@@ -44,19 +44,6 @@ public struct StoreCalendarVisitResolution: Equatable, Sendable {
     }
 }
 
-/// Outcome of dispatching a scheduled `[廣播]` task when idle.
-public struct DispatchedStoreBroadcast: Equatable, Sendable {
-    public let task: StoreCalendarTask
-    public let text: String
-    public let playedAudio: Bool
-
-    public init(task: StoreCalendarTask, text: String, playedAudio: Bool) {
-        self.task = task
-        self.text = text
-        self.playedAudio = playedAudio
-    }
-}
-
 /// Preview entry shown in the "Lumi 設定" calendar automation section.
 public struct StoreCalendarTaskPreview: Equatable, Identifiable, Sendable {
     public enum Status: Equatable, Sendable {
@@ -408,15 +395,6 @@ public actor StoreCalendarDispatcher: Sendable {
         for key in keys {
             await executionLogStore.markExecuted(key: key, at: timestamp)
         }
-    }
-
-    /// Store broadcasts are now delivered per arriving member instead of
-    /// speaking to an empty doorway when idle.
-    public func dispatchDueBroadcastIfIdle(
-        isAssistantIdle _: Bool,
-        at _: Date? = nil
-    ) async -> DispatchedStoreBroadcast? {
-        nil
     }
 
     public func playCoachNotifyChime() async {

@@ -2,9 +2,12 @@
 
 ## Owner amendment — 2026-12-01
 
-Departure encouragement eligibility begins at twenty minutes (superseding thirty
-minutes) after today's earliest saved observed recognition on the current
-Asia/Taipei date. See [ADR-0021](decisions/ADR-0021-weekly-encounters-and-interview-reminders.md).
+Same-day revisit greetings use a three-stage window measured from today's
+earliest saved observed recognition on the current Asia/Taipei date:
+`< 20 minutes` arrival encouragement, `20 to < 35 minutes` neutral inclusive
+mid-visit buffer, and `>= 35 minutes` departure encouragement while the member
+remains visible. See
+[ADR-0021](decisions/ADR-0021-weekly-encounters-and-interview-reminders.md).
 
 ## Owner amendment — 2026-10-08
 

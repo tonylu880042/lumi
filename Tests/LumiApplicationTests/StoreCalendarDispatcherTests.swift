@@ -357,14 +357,6 @@ struct StoreCalendarDispatcherTests {
         )
         await dispatcher.refresh()
 
-        // Never broadcasts to an empty room when idle
-        let idleDispatch = await dispatcher.dispatchDueBroadcastIfIdle(
-            isAssistantIdle: true,
-            at: now
-        )
-        #expect(idleDispatch == nil)
-        #expect(await audio.playedBroadcasts.isEmpty)
-
         // Sherry arrives: hears BOTH her personal reminder AND the store broadcast
         let sherryArrival1 = await dispatcher.resolveVisit(
             memberID: sherry,
@@ -436,13 +428,8 @@ struct StoreCalendarDispatcherTests {
             at: now
         )
         #expect(visit.voiceDirectives.isSilentMode)
-
-        let broadcast = await dispatcher.dispatchDueBroadcastIfIdle(
-            isAssistantIdle: true,
-            at: now
-        )
-        #expect(broadcast == nil)
-        #expect(await audio.playedBroadcasts.isEmpty)
+        await dispatcher.playCoachNotifyChime()
+        #expect(await audio.chimeCount == 0)
     }
 
     @Test("deferred execution mode retries reminder and broadcast after interrupted playback until explicitly committed")
@@ -587,16 +574,10 @@ private actor InMemoryCalendarExecutionLogStore: StoreCalendarExecutionLogStore 
 
 private actor SpyCalendarBroadcastPlayer: StoreCalendarBroadcastPlayer {
     private(set) var warmedTasks: [StoreCalendarTask] = []
-    private(set) var playedBroadcasts: [String] = []
     private(set) var chimeCount = 0
 
     func warmCalendarAudio(tasks: [StoreCalendarTask]) async {
         warmedTasks = tasks
-    }
-
-    func playBroadcast(text: String) async -> Bool {
-        playedBroadcasts.append(text)
-        return true
     }
 
     func playCoachNotifyChime() async {

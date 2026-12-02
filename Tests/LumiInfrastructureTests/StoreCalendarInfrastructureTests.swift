@@ -180,16 +180,14 @@ struct StoreCalendarInfrastructureTests {
         #expect(decoded.sampleRate == 24_000)
         #expect(!decoded.samples.isEmpty)
 
-        // Broadcast player plays cached announcement and returns false on uncached text
+        // Broadcast player plays offline coach-notify chime cleanly
         let recorder = RecordingVoicePlayer()
         let broadcastPlayer = CalendarLedaBroadcastPlayer(
             cache: cache,
             playback: RecordedVoicePlayback(player: recorder)
         )
-        #expect(await broadcastPlayer.playBroadcast(text: "記得多補充水分喔！"))
-        #expect(!(await broadcastPlayer.playBroadcast(text: "這段文字離線未快取")))
         await broadcastPlayer.playCoachNotifyChime()
-        #expect(await recorder.playedURLCount == 2)
+        #expect(await recorder.playedURLCount == 1)
     }
 
     @Test("GeminiLiveAdapter mutes audio and skips live WebSocket in silent mode")

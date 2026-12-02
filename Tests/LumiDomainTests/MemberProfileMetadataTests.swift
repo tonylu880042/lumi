@@ -31,6 +31,9 @@ struct MemberProfileMetadataTests {
             "#A10234",
             "A/10234",
             "A@10234",
+            "小美",
+            "A-10234小美",
+            "王A-1",
             String(repeating: "9", count: MemberNumber.maxLength + 1),
         ]
 

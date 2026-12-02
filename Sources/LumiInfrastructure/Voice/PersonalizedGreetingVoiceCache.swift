@@ -631,8 +631,7 @@ public actor PersonalizedGreetingVoiceCache: Sendable {
 }
 
 /// Bridges `StoreCalendarBroadcastPlayer` to the shared `Leda` voice cache and
-/// `RecordedVoicePlayback` pipeline. Never blocks on network during playback;
-/// returns `false` on uncached broadcast so UI falls back cleanly to subtitle.
+/// `RecordedVoicePlayback` pipeline for calendar clip pre-warming and offline chimes.
 public actor CalendarLedaBroadcastPlayer: StoreCalendarBroadcastPlayer, Sendable {
     private let cache: PersonalizedGreetingVoiceCache
     private let playback: RecordedVoicePlayback
@@ -647,18 +646,6 @@ public actor CalendarLedaBroadcastPlayer: StoreCalendarBroadcastPlayer, Sendable
 
     public func warmCalendarAudio(tasks: [StoreCalendarTask]) async {
         await cache.warmCalendarAudio(tasks: tasks)
-    }
-
-    public func playBroadcast(text: String) async -> Bool {
-        guard let url = await cache.cachedURL(for: .calendarAnnouncement(text: text)) else {
-            return false
-        }
-        do {
-            try await playback.playSequence(urls: [url])
-            return true
-        } catch {
-            return false
-        }
     }
 
     public func playCoachNotifyChime() async {

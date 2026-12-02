@@ -342,6 +342,7 @@ actor SQLiteFaceEmbeddingStore {
         return MemberIdentityBackupSnapshot(
             memberID: memberID.rawValue,
             spokenLabel: profile?.spokenLabel,
+            profileMetadataVersion: MemberIdentityBackupSnapshot.currentProfileMetadataVersion,
             memberNumber: profile?.memberNumber,
             realName: profile?.realName,
             birthdayMonth: profile?.birthdayMonth,
@@ -417,22 +418,11 @@ actor SQLiteFaceEmbeddingStore {
                 let consentedAt = snapshot.consentedAt ?? snapshot.completedAt ?? Date(timeIntervalSince1970: 0)
                 let completedAt = snapshot.completedAt ?? consentedAt
 
-                let validatedDetails = (try? MemberProfileDetails.validated(
-                    memberNumber: snapshot.memberNumber,
-                    realName: snapshot.realName,
-                    birthdayMonth: snapshot.birthdayMonth,
-                    birthdayDay: snapshot.birthdayDay,
-                    coachNotes: snapshot.coachNotes
-                )) ?? .empty
-
-                let effectiveMemberNumber: MemberNumber?
-                if let candidateNumber = validatedDetails.memberNumber,
-                   !(try hasOtherMember(withNormalizedNumber: candidateNumber.normalizedKey, excluding: memberID))
-                {
-                    effectiveMemberNumber = candidateNumber
-                } else {
-                    effectiveMemberNumber = nil
-                }
+                let mergedDetails = try resolveMergedMetadata(
+                    from: snapshot,
+                    existing: existingProfile,
+                    memberID: memberID
+                )
 
                 let profileStatement = try prepare(
                     "INSERT INTO local_member_profiles "
@@ -456,19 +446,19 @@ actor SQLiteFaceEmbeddingStore {
                       sqlite3_bind_double(profileStatement, 4, completedAt.timeIntervalSince1970) == SQLITE_OK else {
                     throw SQLiteFaceEmbeddingStoreError.operationFailed
                 }
-                try bindOptional(effectiveMemberNumber?.rawValue, at: 5, in: profileStatement)
-                try bindOptional(effectiveMemberNumber?.normalizedKey, at: 6, in: profileStatement)
-                try bindOptional(validatedDetails.realName, at: 7, in: profileStatement)
-                try bindOptionalInt(validatedDetails.birthday?.month, at: 8, in: profileStatement)
-                try bindOptionalInt(validatedDetails.birthday?.day, at: 9, in: profileStatement)
-                try bindOptional(validatedDetails.coachNotes, at: 10, in: profileStatement)
+                try bindOptional(mergedDetails.memberNumber?.rawValue, at: 5, in: profileStatement)
+                try bindOptional(mergedDetails.memberNumber?.normalizedKey, at: 6, in: profileStatement)
+                try bindOptional(mergedDetails.realName, at: 7, in: profileStatement)
+                try bindOptionalInt(mergedDetails.birthday?.month, at: 8, in: profileStatement)
+                try bindOptionalInt(mergedDetails.birthday?.day, at: 9, in: profileStatement)
+                try bindOptional(mergedDetails.coachNotes, at: 10, in: profileStatement)
                 try step(profileStatement, expecting: SQLITE_DONE)
                 if existingProfile?.spokenLabel != spokenLabel
-                    || existingProfile?.memberNumber != effectiveMemberNumber?.rawValue
-                    || existingProfile?.realName != validatedDetails.realName
-                    || existingProfile?.birthdayMonth != validatedDetails.birthday?.month
-                    || existingProfile?.birthdayDay != validatedDetails.birthday?.day
-                    || existingProfile?.coachNotes != validatedDetails.coachNotes
+                    || existingProfile?.memberNumber != mergedDetails.memberNumber?.rawValue
+                    || existingProfile?.realName != mergedDetails.realName
+                    || existingProfile?.birthdayMonth != mergedDetails.birthday?.month
+                    || existingProfile?.birthdayDay != mergedDetails.birthday?.day
+                    || existingProfile?.coachNotes != mergedDetails.coachNotes
                 {
                     didChange = true
                 }
@@ -528,6 +518,77 @@ actor SQLiteFaceEmbeddingStore {
         let birthdayMonth: Int?
         let birthdayDay: Int?
         let coachNotes: String?
+    }
+
+    private func resolveMergedMetadata(
+        from snapshot: MemberIdentityBackupSnapshot,
+        existing: StoredLocalProfile?,
+        memberID: MemberID
+    ) throws(SQLiteFaceEmbeddingStoreError) -> MemberProfileDetails {
+        let allowsExplicitClear = (snapshot.profileMetadataVersion ?? 0) >= 1
+
+        let existingNumber = existing?.memberNumber.flatMap { try? MemberNumber(rawValue: $0) }
+        let resolvedNumber: MemberNumber?
+        if let rawNumber = snapshot.memberNumber?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawNumber.isEmpty
+        {
+            if let candidate = try? MemberNumber(rawValue: rawNumber) {
+                if try hasOtherMember(withNormalizedNumber: candidate.normalizedKey, excluding: memberID) {
+                    resolvedNumber = nil
+                } else {
+                    resolvedNumber = candidate
+                }
+            } else {
+                resolvedNumber = existingNumber
+            }
+        } else {
+            resolvedNumber = allowsExplicitClear ? nil : existingNumber
+        }
+
+        let resolvedRealName: String?
+        if let rawName = snapshot.realName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawName.isEmpty
+        {
+            resolvedRealName = rawName.count <= MemberProfileDetails.maxRealNameLength
+                ? rawName
+                : existing?.realName
+        } else {
+            resolvedRealName = allowsExplicitClear ? nil : existing?.realName
+        }
+
+        let existingBirthday: MemberBirthday?
+        if let month = existing?.birthdayMonth, let day = existing?.birthdayDay {
+            existingBirthday = try? MemberBirthday(month: month, day: day)
+        } else {
+            existingBirthday = nil
+        }
+        let resolvedBirthday: MemberBirthday?
+        switch (snapshot.birthdayMonth, snapshot.birthdayDay) {
+        case (nil, nil):
+            resolvedBirthday = allowsExplicitClear ? nil : existingBirthday
+        case let (.some(month), .some(day)):
+            resolvedBirthday = (try? MemberBirthday(month: month, day: day)) ?? existingBirthday
+        default:
+            resolvedBirthday = existingBirthday
+        }
+
+        let resolvedCoachNotes: String?
+        if let rawNotes = snapshot.coachNotes?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawNotes.isEmpty
+        {
+            resolvedCoachNotes = rawNotes.count <= MemberProfileDetails.maxCoachNotesLength
+                ? rawNotes
+                : existing?.coachNotes
+        } else {
+            resolvedCoachNotes = allowsExplicitClear ? nil : existing?.coachNotes
+        }
+
+        return MemberProfileDetails(
+            memberNumber: resolvedNumber,
+            realName: resolvedRealName,
+            birthday: resolvedBirthday,
+            coachNotes: resolvedCoachNotes
+        )
     }
 
     private func profileRecord(

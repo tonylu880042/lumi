@@ -929,7 +929,11 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
             voice: baseConfiguration.voice,
             instructions: instructions,
             usesExternalGreeting: localOpening != nil,
-            allowsConversationClosing: conversationClosingToolEnabled
+            allowsConversationClosing: conversationClosingToolEnabled,
+            interactionPolicy: baseConfiguration.interactionPolicy,
+            initialSilenceTimeout: baseConfiguration.initialSilenceTimeout,
+            maxLiveConversationDuration: baseConfiguration.maxLiveConversationDuration,
+            postEnrollmentClosingTimeout: baseConfiguration.postEnrollmentClosingTimeout
         )
     }
 

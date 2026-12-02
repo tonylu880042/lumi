@@ -22,8 +22,11 @@ public struct FaceEmbeddingBackupSample: Equatable, Codable, Sendable {
 
 /// Serializable per-member face-recognition + spoken-label + coach-only profile backup snapshot.
 public struct MemberIdentityBackupSnapshot: Equatable, Codable, Sendable {
+    public static let currentProfileMetadataVersion = 1
+
     public let memberID: String
     public let spokenLabel: String?
+    public let profileMetadataVersion: Int?
     public let memberNumber: String?
     public let realName: String?
     public let birthdayMonth: Int?
@@ -36,6 +39,7 @@ public struct MemberIdentityBackupSnapshot: Equatable, Codable, Sendable {
     public init(
         memberID: String,
         spokenLabel: String?,
+        profileMetadataVersion: Int? = nil,
         memberNumber: String? = nil,
         realName: String? = nil,
         birthdayMonth: Int? = nil,
@@ -47,6 +51,7 @@ public struct MemberIdentityBackupSnapshot: Equatable, Codable, Sendable {
     ) {
         self.memberID = memberID
         self.spokenLabel = spokenLabel
+        self.profileMetadataVersion = profileMetadataVersion
         self.memberNumber = memberNumber
         self.realName = realName
         self.birthdayMonth = birthdayMonth

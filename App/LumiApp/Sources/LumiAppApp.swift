@@ -429,14 +429,10 @@ struct AppCompositionFactory {
                         )
                     }
                 }
-            let calendarIdleBox = LiveCalendarIdleBox()
             let calendarAutomationModel: CalendarAutomationModel? = calendarDispatcher.map { dispatcher in
                 CalendarAutomationModel(
                     dispatcher: dispatcher,
-                    memberEntryDirectoryProvider: memberDirectoryProvider,
-                    isAssistantIdleProvider: {
-                        calendarIdleBox.isAssistantIdle()
-                    }
+                    memberEntryDirectoryProvider: memberDirectoryProvider
                 )
             }
             let calendarVisitResolver:
@@ -483,7 +479,6 @@ struct AppCompositionFactory {
                     setupModel.authorizationInvalidated()
                 }
             )
-            calendarIdleBox.attach(simulationModel)
 #if LUMI_LIVE
             simulationRefreshBox.attach(simulationModel)
             let memberMemoryManagementModel: MemberMemoryManagementModel? =
@@ -511,8 +506,10 @@ struct AppCompositionFactory {
                     },
                     onAfterMemoryMutation: {
                         // Keep the continuous camera loop paused while the
-                        // unified Settings sheet remains open; ContentView
-                        // resumes on sheet dismissal when awake.
+                        // unified Settings sheet remains open; refresh local
+                        // calendar task previews immediately so resolved
+                        // duplicate-nickname conflicts reflect right away.
+                        await calendarAutomationModel?.reloadTaskPreviews()
                     },
                     onIdentityGalleryChanged: {
                         await simulationModel.refreshEnrollmentSummary()
@@ -628,19 +625,6 @@ struct LumiAppApp: App {
         case let .unavailable(message):
             AppCompositionUnavailableView(message: message)
         }
-    }
-}
-
-@MainActor
-private final class LiveCalendarIdleBox: Sendable {
-    private weak var simulationModel: SessionSimulationModel?
-
-    func attach(_ model: SessionSimulationModel) {
-        simulationModel = model
-    }
-
-    func isAssistantIdle() -> Bool {
-        simulationModel?.assistantState == .idle
     }
 }
 

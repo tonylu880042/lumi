@@ -181,27 +181,33 @@ public actor RecordedGreetingCoordinator: RecordedGreetingPlayer {
     }
 
     public func play(opening: RecordedGreetingOpening) async throws {
+        let clip = await resolveBundledClip(for: opening)
+        try await playback.play(clip)
+    }
+
+    private func resolveBundledClip(for opening: RecordedGreetingOpening) async -> RecordedVoiceClip {
         switch opening {
         case .standard(let context):
-            try await play(context: context)
+            let vitality = await vitalityProvider()
+            return selector.select(context: context, vitality: vitality)
         case .visitorEnrollInvite:
             if RecordedVoiceClip.visitorEnrollInvite.resource.url() != nil {
-                try await playback.play(.visitorEnrollInvite)
-            } else {
-                try await play(context: .visitor)
+                return .visitorEnrollInvite
             }
+            let vitality = await vitalityProvider()
+            return selector.select(context: .visitor, vitality: vitality)
         case .weeklyArrival(let count), .weeklyMidVisitBuffer(let count):
             if let clip = RecordedVoiceClip.weeklyArrival(count: count) {
-                try await playback.play(clip)
-            } else {
-                try await play(context: .returningMember)
+                return clip
             }
+            let vitality = await vitalityProvider()
+            return selector.select(context: .returningMember, vitality: vitality)
         case .weeklyDeparture(let count):
             if let clip = RecordedVoiceClip.weeklyDeparture(count: count) {
-                try await playback.play(clip)
-            } else {
-                try await play(context: .returningMember)
+                return clip
             }
+            let vitality = await vitalityProvider()
+            return selector.select(context: .returningMember, vitality: vitality)
         }
     }
 
@@ -246,10 +252,16 @@ public actor RecordedGreetingCoordinator: RecordedGreetingPlayer {
             try await play(context: .visitor)
             return
         }
-        try await play(opening: opening)
 
+        let openingClip = await resolveBundledClip(for: opening)
+        var followUpURLs: [URL] = []
         if let personalizedVoiceCache {
-            var followUpURLs: [URL] = []
+            if case .weeklyDeparture = opening,
+               calendarDirectives.appendsMeasurementWeekReminder,
+               let measurementURL = await personalizedVoiceCache.cachedURL(for: .measurementWeekSuffix)
+            {
+                followUpURLs.append(measurementURL)
+            }
             if let reminderText = calendarDirectives.memberReminderMessage,
                let reminderURL = await personalizedVoiceCache.cachedURL(
                    for: .calendarAnnouncement(text: reminderText)
@@ -268,16 +280,20 @@ public actor RecordedGreetingCoordinator: RecordedGreetingPlayer {
             {
                 followUpURLs.append(broadcastURL)
             }
-            if !followUpURLs.isEmpty {
-                do {
-                    try await playback.playSequence(urls: followUpURLs)
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    // Ignore unreadable cached follow-up audio after greeting already played.
-                }
+        }
+
+        if !followUpURLs.isEmpty, let openingURL = openingClip.resource.url() {
+            do {
+                try await playback.playSequence(urls: [openingURL] + followUpURLs)
+                return
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Fall back to the bundled opening clip if a cached follow-up file is unreadable.
             }
         }
+
+        try await playback.play(openingClip)
     }
 
     /// Ends a conversation without assuming the visitor is leaving the store.

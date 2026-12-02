@@ -322,7 +322,7 @@ public struct MemberMemoryManagementView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.regular)
                     .disabled(model.isOperating || model.state == .loading)
-                    .accessibilityIdentifier("member-edit-profile-\(row.spokenLabel)")
+                    .accessibilityIdentifier("member-edit-profile-\(row.id)")
                 } else if model.canEditEnrolledMember {
                     Button("修改稱呼") {
                         pendingRenameRow = row

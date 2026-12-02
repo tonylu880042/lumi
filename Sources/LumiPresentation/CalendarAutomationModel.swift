@@ -120,27 +120,27 @@ public final class CalendarAutomationModel {
     public private(set) var isRefreshing = false
     public private(set) var lastSyncedAt: Date?
 
+    public var isSilentModeActive: Bool {
+        activeModeBadges.contains(where: { $0.tone == .silent })
+    }
+
     @ObservationIgnored private let dispatcher: StoreCalendarDispatcher
     @ObservationIgnored private let memberEntryDirectoryProvider:
         @Sendable () async -> [StoreCalendarMemberEntry]
-    @ObservationIgnored private let isAssistantIdleProvider: @MainActor () -> Bool
     @ObservationIgnored private let tickInterval: Duration
     @ObservationIgnored private let bannerAutoHideDuration: Duration
     @ObservationIgnored private var storeObserverTask: Task<Void, Never>?
     @ObservationIgnored private var timerTask: Task<Void, Never>?
-    @ObservationIgnored private var broadcastBannerDismissTask: Task<Void, Never>?
     @ObservationIgnored private var trialAlertDismissTask: Task<Void, Never>?
 
     public init(
         dispatcher: StoreCalendarDispatcher,
         memberEntryDirectoryProvider: @escaping @Sendable () async -> [StoreCalendarMemberEntry],
-        isAssistantIdleProvider: @escaping @MainActor () -> Bool = { true },
         tickInterval: Duration = .seconds(60),
         bannerAutoHideDuration: Duration = .seconds(8)
     ) {
         self.dispatcher = dispatcher
         self.memberEntryDirectoryProvider = memberEntryDirectoryProvider
-        self.isAssistantIdleProvider = isAssistantIdleProvider
         self.tickInterval = tickInterval
         self.bannerAutoHideDuration = bannerAutoHideDuration
     }
@@ -148,7 +148,6 @@ public final class CalendarAutomationModel {
     public convenience init(
         dispatcher: StoreCalendarDispatcher,
         memberDirectoryProvider: @escaping @Sendable () async -> [(id: MemberID, spokenLabel: String)] = { [] },
-        isAssistantIdleProvider: @escaping @MainActor () -> Bool = { true },
         tickInterval: Duration = .seconds(60),
         bannerAutoHideDuration: Duration = .seconds(8)
     ) {
@@ -158,7 +157,6 @@ public final class CalendarAutomationModel {
                 let raw = await memberDirectoryProvider()
                 return raw.map { StoreCalendarMemberEntry(id: $0.id, spokenLabel: $0.spokenLabel, memberNumber: nil) }
             },
-            isAssistantIdleProvider: isAssistantIdleProvider,
             tickInterval: tickInterval,
             bannerAutoHideDuration: bannerAutoHideDuration
         )
@@ -212,12 +210,16 @@ public final class CalendarAutomationModel {
 
         await dispatcher.refresh(forceSourceRefresh: forceSourceRefresh)
         await reloadPresentationSnapshot()
-        await checkScheduledBroadcastIfIdle()
     }
 
     public func evaluateTick() async {
         await reloadPresentationSnapshot()
-        await checkScheduledBroadcastIfIdle()
+    }
+
+    /// Re-evaluates today's task previews and active modes against the latest
+    /// enrolled member directory without triggering an external calendar sync.
+    public func reloadTaskPreviews() async {
+        await reloadPresentationSnapshot()
     }
 
     public func applyVisitResolution(_ resolution: StoreCalendarVisitResolution) {
@@ -266,24 +268,6 @@ public final class CalendarAutomationModel {
         let directory = await memberEntryDirectoryProvider()
         let previews = await dispatcher.todayTaskPreviews(memberDirectory: directory)
         todayTasks = previews.map(Self.mapPreview)
-    }
-
-    private func checkScheduledBroadcastIfIdle() async {
-        let idle = isAssistantIdleProvider()
-        guard let dispatched = await dispatcher.dispatchDueBroadcastIfIdle(
-            isAssistantIdle: idle
-        ) else {
-            return
-        }
-        activeBroadcastBanner = dispatched.text
-        broadcastBannerDismissTask?.cancel()
-        let duration = bannerAutoHideDuration
-        broadcastBannerDismissTask = Task { [weak self] in
-            try? await Task.sleep(for: duration)
-            guard !Task.isCancelled else { return }
-            self?.activeBroadcastBanner = nil
-        }
-        await reloadPresentationSnapshot()
     }
 
     private static func mapModeBadges(

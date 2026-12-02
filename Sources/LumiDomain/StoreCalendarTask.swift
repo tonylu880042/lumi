@@ -63,9 +63,9 @@ public struct StoreCalendarEventRecord: Equatable, Hashable, Codable, Sendable {
 
 /// Validated, privacy-safe Lumi task parsed from a `StoreCalendarEventRecord`.
 ///
-/// Notes for `.memberReminder` are deliberately discarded during parsing so
-/// private coach remarks can never be spoken aloud or rendered on the entrance
-/// screen.
+/// Spoken notes for `.broadcast`, `.birthdayGreeting`, and `.memberReminder` are
+/// HTML-stripped and capped at 60 characters; blank `.memberReminder` notes fall
+/// back to the generic coach reminder cue.
 public struct StoreCalendarTask: Equatable, Hashable, Codable, Sendable, Identifiable {
     public let id: String
     public let eventIdentifier: String
@@ -381,7 +381,6 @@ public enum StoreCalendarTagParser {
 /// operating in `Asia/Taipei` time.
 public enum StoreCalendarPolicy {
     public static let defaultCalendarTitle = "Curves_Lumi任務"
-    public static let broadcastTriggerWindowSeconds: TimeInterval = 180
     public static let offlineCacheHorizonDays = 7
 
     public static let taipeiTimeZone: TimeZone = {
@@ -437,17 +436,6 @@ public enum StoreCalendarPolicy {
         }
         let effectiveEnd = max(task.endDate, task.startDate.addingTimeInterval(1))
         return task.startDate < dayEnd && effectiveEnd > dayStart
-    }
-
-    public static func isBroadcastDue(_ task: StoreCalendarTask, at now: Date) -> Bool {
-        guard task.tag == .broadcast,
-              task.sanitizedNotes != nil,
-              now.timeIntervalSince1970.isFinite
-        else {
-            return false
-        }
-        let elapsed = now.timeIntervalSince(task.startDate)
-        return elapsed >= 0 && elapsed <= broadcastTriggerWindowSeconds
     }
 
     public static func activeModes(
@@ -550,9 +538,9 @@ public enum StoreCalendarPolicy {
             return nil
         }
         let afterHash = normalizedTarget.index(after: hashIndex)
-        let suffix = normalizedTarget[afterHash...]
+        let suffix = normalizedTarget[afterHash...].drop(while: { $0.isWhitespace })
         let token = suffix.prefix { character in
-            character.isLetter || character.isNumber || character == "-"
+            character.isASCII && (character.isLetter || character.isNumber || character == "-")
         }
         return token.isEmpty ? "" : String(token)
     }

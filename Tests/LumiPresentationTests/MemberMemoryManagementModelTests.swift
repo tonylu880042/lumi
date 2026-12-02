@@ -368,8 +368,12 @@ struct MemberMemoryManagementModelTests {
         #expect(model.rows.first?.formattedBirthday == "3月15日")
         #expect(model.rows.first?.coachNotes == "早班")
 
-        // Search filters by member number, real name, and spoken label
+        // Search filters by member number (including leading # and full-width ASCII), real name, and spoken label
         model.searchQuery = "a-1001"
+        #expect(model.filteredRows.map(\.id) == [firstID.rawValue])
+        model.searchQuery = "#A-1001"
+        #expect(model.filteredRows.map(\.id) == [firstID.rawValue])
+        model.searchQuery = "＃ａ－１００１"
         #expect(model.filteredRows.map(\.id) == [firstID.rawValue])
         model.searchQuery = "林小美"
         #expect(model.filteredRows.map(\.id) == [firstID.rawValue])

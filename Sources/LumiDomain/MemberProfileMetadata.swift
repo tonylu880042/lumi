@@ -27,7 +27,7 @@ public struct MemberNumber: Equatable, Hashable, Sendable {
         guard !normalized.isEmpty,
               normalized.count <= Self.maxLength,
               normalized.allSatisfy({ character in
-                  character.isLetter || character.isNumber || character == "-"
+                  character.isASCII && (character.isLetter || character.isNumber || character == "-")
               })
         else {
             throw .invalid
@@ -36,7 +36,7 @@ public struct MemberNumber: Equatable, Hashable, Sendable {
         self.rawValue = normalized
     }
 
-    static func normalizeFullWidthASCII(_ input: String) -> String {
+    public static func normalizeFullWidthASCII(_ input: String) -> String {
         let scalars = input.unicodeScalars.map { scalar -> UnicodeScalar in
             if scalar.value >= 0xFF01, scalar.value <= 0xFF5E,
                let half = UnicodeScalar(scalar.value - 0xFEE0)

@@ -72,13 +72,13 @@ struct CalendarAutomationModelTests {
         let model = CalendarAutomationModel(
             dispatcher: dispatcher,
             memberDirectoryProvider: { directory },
-            isAssistantIdleProvider: { true },
             bannerAutoHideDuration: .seconds(60)
         )
 
         await model.refresh(forceSourceRefresh: false)
 
         #expect(model.authorizationStatus == .authorized)
+        #expect(!model.isSilentModeActive)
         #expect(model.activeModeBadges.map(\.label) == ["體驗日模式"])
         #expect(model.activeBroadcastBanner == nil)
         #expect(model.todayTasks.contains(where: { $0.isWarning && $0.statusLabel.contains("同名衝突") }))
@@ -179,19 +179,36 @@ struct CalendarAutomationModelTests {
             now: { now }
         )
 
+        let directoryBox = MutableMemberDirectoryBox(initial: [
+            StoreCalendarMemberEntry(id: m1, spokenLabel: "小美", memberNumber: nil),
+            StoreCalendarMemberEntry(id: m2, spokenLabel: "小美", memberNumber: nil),
+        ])
         let model = CalendarAutomationModel(
             dispatcher: dispatcher,
-            memberEntryDirectoryProvider: { entries },
-            isAssistantIdleProvider: { true },
+            memberEntryDirectoryProvider: { await directoryBox.current() },
             bannerAutoHideDuration: .seconds(60)
         )
 
         await model.refresh(forceSourceRefresh: false)
+        let unresolved = try #require(model.todayTasks.first)
+        #expect(unresolved.isWarning)
+
+        // Updating member numbers and calling reloadTaskPreviews resolves the
+        // warning immediately without requiring a new EventKit refresh.
+        await directoryBox.update(entries)
+        await model.reloadTaskPreviews()
         let task = try #require(model.todayTasks.first)
         #expect(!task.isWarning)
         #expect(task.isActive)
         #expect(task.statusLabel == "進行中")
     }
+}
+
+private actor MutableMemberDirectoryBox {
+    private var entries: [StoreCalendarMemberEntry]
+    init(initial: [StoreCalendarMemberEntry]) { self.entries = initial }
+    func current() -> [StoreCalendarMemberEntry] { entries }
+    func update(_ updated: [StoreCalendarMemberEntry]) { entries = updated }
 }
 
 private actor PresentationMockCalendarSource: StoreCalendarSourcePort {
@@ -228,6 +245,5 @@ private actor PresentationInMemoryExecutionLog: StoreCalendarExecutionLogStore {
 private actor PresentationSpyBroadcastPlayer: StoreCalendarBroadcastPlayer {
     private(set) var chimeCount = 0
     func warmCalendarAudio(tasks _: [StoreCalendarTask]) async {}
-    func playBroadcast(text _: String) async -> Bool { false }
     func playCoachNotifyChime() async { chimeCount += 1 }
 }

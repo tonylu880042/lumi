@@ -53,13 +53,10 @@ public protocol StoreCalendarExecutionLogStore: Sendable {
     func pruneOldEntries(keepingDays: Int, relativeTo now: Date) async
 }
 
-/// Audio/TTS port for pre-warming calendar Leda clips, playing scheduled store
-/// broadcasts, and sounding the offline coach-notification chime on trial days.
+/// Audio/TTS port for pre-warming calendar Leda clips and sounding the offline
+/// coach-notification chime on trial days.
 public protocol StoreCalendarBroadcastPlayer: Sendable {
     func warmCalendarAudio(tasks: [StoreCalendarTask]) async
-    /// Plays cached Leda audio for `text`. Returns `true` if audio played, or
-    /// `false` if offline/uncached so UI can display a subtitle banner instead.
-    func playBroadcast(text: String) async -> Bool
     func playCoachNotifyChime() async
 }
 

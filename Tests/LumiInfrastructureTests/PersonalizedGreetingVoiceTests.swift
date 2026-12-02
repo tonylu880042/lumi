@@ -185,6 +185,62 @@ struct PersonalizedGreetingVoiceTests {
         #expect(sequences[0].count == 2)
     }
 
+    @Test("fallback playback on name cache miss appends measurement-week suffix and combines follow-ups into one sequence")
+    func fallbackPlaybackIncludesMeasurementWeekAndUsesSingleSequence() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lumi-coordinator-fallback-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let stubTTS = StubPersonalizedTTSSource(wavData: Self.makeToneWAV(sampleRate: 24_000, frames: 1_200))
+        let cache = PersonalizedGreetingVoiceCache(directoryURL: tempDir, ttsSource: stubTTS)
+        await cache.warmCalendarAudio(tasks: [
+            StoreCalendarTask(
+                id: "mw-1",
+                eventIdentifier: "ek-mw",
+                tag: .measurementWeek,
+                startDate: Date(),
+                endDate: Date().addingTimeInterval(3600),
+                isAllDay: true
+            ),
+            StoreCalendarTask(
+                id: "rem-1",
+                eventIdentifier: "ek-rem",
+                tag: .memberReminder,
+                targetNickname: "未快取會員",
+                sanitizedNotes: "記得找教練量身喔！",
+                startDate: Date(),
+                endDate: Date().addingTimeInterval(3600),
+                isAllDay: true
+            ),
+        ])
+
+        let spyPlayer = SequenceSpyRecordedVoicePlayer()
+        let coordinator = RecordedGreetingCoordinator(
+            playback: RecordedVoicePlayback(player: spyPlayer),
+            vitalityProvider: { .happy },
+            personalizedVoiceCache: cache
+        )
+
+        // Member name is NOT cached, so coordinator must fall back to bundled weeklyDeparture2
+        // AND still include the cached measurement-week + reminder clips in one single sequence.
+        try await coordinator.play(
+            opening: .weeklyDeparture(count: 2),
+            spokenLabel: "未快取會員",
+            calendarDirectives: VoiceCalendarDirectives(
+                appendsMeasurementWeekReminder: true,
+                memberReminderMessage: "記得找教練量身喔！"
+            )
+        )
+
+        #expect(await spyPlayer.playedClips.isEmpty)
+        let sequences = await spyPlayer.playedSequences
+        try #require(sequences.count == 1)
+        try #require(sequences[0].count == 3)
+        #expect(sequences[0][0].lastPathComponent == "weekly-departure-2.wav")
+        #expect(sequences[0][1].lastPathComponent == "measurement-week-suffix.wav")
+        #expect(sequences[0][2].path.contains("calendar"))
+    }
+
     private static func makeToneWAV(sampleRate: Int, frames: Int) -> Data {
         let samples = (0 ..< frames).map { index -> Int16 in
             let phase = 2.0 * Double.pi * 440.0 * Double(index) / Double(sampleRate)

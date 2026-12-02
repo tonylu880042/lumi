@@ -394,6 +394,127 @@ struct VoiceProcessingAudioPipelineTests {
         #expect(backend.stopCount == 1)
     }
 
+    @Test("normal recorded clip completion stops the audio unit off the main thread")
+    @MainActor
+    func normalClipCompletionStopsBackendOffMainThread() async throws {
+        let backend = ManualVoiceProcessingUnitBackend(sampleRate: 48_000)
+        let pipeline = VoiceProcessingAudioPipeline(backend: backend)
+        let player = AVFoundationRecordedVoicePlayer(pipeline: pipeline)
+
+        let clipURL = try writeTemporaryWAV(
+            sampleRate: 24_000,
+            samples: Array(repeating: 2_000, count: 120)
+        )
+        defer { try? FileManager.default.removeItem(at: clipURL) }
+
+        let resource = RecordedVoiceResource(
+            name: clipURL.deletingPathExtension().lastPathComponent,
+            fileExtension: "wav"
+        )
+        let playTask = Task { @MainActor in
+            try await player.play(
+                .weeklyArrival1,
+                resource: resource,
+                bundleURLOverride: clipURL
+            )
+        }
+        await waitUntil { pipeline.hasActiveRecordedClip }
+
+        _ = backend.pullPlayoutFrames(count: 240)
+        try await playTask.value
+
+        for _ in 0 ..< 200 {
+            if !backend.isRunning { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(!backend.isRunning)
+        #expect(!backend.stopCalledOnMainThread)
+        #expect(!backend.stopCalledInsideRenderCallback)
+    }
+
+    @Test("a queued prewarm does not restart the backend after a later explicit stop")
+    func queuedPrewarmDoesNotRestartBackendAfterExplicitStop() async throws {
+        let backend = ManualVoiceProcessingUnitBackend(sampleRate: 48_000)
+        let pipeline = VoiceProcessingAudioPipeline(
+            backend: backend,
+            stopGracePeriod: .zero
+        )
+
+        // Hold the first prewarm on backendLifecycleQueue so a second prewarm
+        // is guaranteed to queue behind it, then stop explicitly before #2 runs.
+        backend.holdNextStart()
+        pipeline.prewarm()
+        for _ in 0 ..< 200 {
+            if backend.isHoldingStart { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(backend.isHoldingStart)
+
+        pipeline.prewarm()
+        backend.releaseHeldStart()
+
+        for _ in 0 ..< 200 {
+            if backend.startCount >= 1 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        pipeline.setDirectLiveStreamingActive(true)
+        pipeline.setDirectLiveStreamingActive(false)
+
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!backend.isRunning)
+    }
+
+    @Test("back-to-back standalone clips never lose the audio unit to a stale clip-completion stop")
+    @MainActor
+    func backToBackStandaloneClipsNeverLoseAudioUnit() async throws {
+        let backend = ManualVoiceProcessingUnitBackend(sampleRate: 48_000)
+        let pipeline = VoiceProcessingAudioPipeline(backend: backend)
+        let player = AVFoundationRecordedVoicePlayer(pipeline: pipeline)
+
+        let clipURL = try writeTemporaryWAV(
+            sampleRate: 24_000,
+            samples: Array(repeating: 2_000, count: 120)
+        )
+        defer { try? FileManager.default.removeItem(at: clipURL) }
+
+        let resource = RecordedVoiceResource(
+            name: clipURL.deletingPathExtension().lastPathComponent,
+            fileExtension: "wav"
+        )
+
+        for _ in 0 ..< 15 {
+            let firstTask = Task { @MainActor in
+                try await player.play(
+                    .weeklyArrival1,
+                    resource: resource,
+                    bundleURLOverride: clipURL
+                )
+            }
+            await waitUntil { pipeline.hasActiveRecordedClip }
+            _ = backend.pullPlayoutFrames(count: 240)
+            try await firstTask.value
+
+            let secondTask = Task { @MainActor in
+                try await player.play(
+                    .weeklyArrival2,
+                    resource: resource,
+                    bundleURLOverride: clipURL
+                )
+            }
+            await waitUntil { pipeline.hasActiveRecordedClip }
+            try await Task.sleep(for: .milliseconds(5))
+            #expect(backend.isRunning)
+            _ = backend.pullPlayoutFrames(count: 240)
+            try await secondTask.value
+        }
+
+        for _ in 0 ..< 200 {
+            if !backend.isRunning { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(!backend.isRunning)
+    }
+
     private func writeTemporaryWAV(sampleRate: UInt32, samples: [Int16]) throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("lumi-vpio-test-\(UUID().uuidString).wav")
@@ -442,9 +563,33 @@ private final class ManualVoiceProcessingUnitBackend: VoiceProcessingUnitBackend
     private(set) var stopCount = 0
     private(set) var isRunning = false
     private(set) var stopCalledInsideRenderCallback = false
+    private(set) var stopCalledOnMainThread = false
+    private var shouldHoldNextStart = false
+    private var holdingStart = false
+    private var startReleaseSemaphore: DispatchSemaphore?
     private var renderThread: Thread?
     let sampleRate: Double
     private var renderHandler: VoiceProcessingPlayoutRenderHandler?
+
+    var isHoldingStart: Bool {
+        lock.withLock { holdingStart }
+    }
+
+    func holdNextStart() {
+        lock.withLock {
+            shouldHoldNextStart = true
+            holdingStart = false
+            startReleaseSemaphore = DispatchSemaphore(value: 0)
+        }
+    }
+
+    func releaseHeldStart() {
+        let semaphore = lock.withLock { () -> DispatchSemaphore? in
+            shouldHoldNextStart = false
+            return startReleaseSemaphore
+        }
+        semaphore?.signal()
+    }
 
     init(sampleRate: Double) {
         self.sampleRate = sampleRate
@@ -455,7 +600,19 @@ private final class ManualVoiceProcessingUnitBackend: VoiceProcessingUnitBackend
     }
 
     func start() -> Bool {
-        lock.withLock {
+        let semaphoreToWait: DispatchSemaphore? = lock.withLock {
+            if shouldHoldNextStart {
+                shouldHoldNextStart = false
+                holdingStart = true
+                return startReleaseSemaphore
+            }
+            return nil
+        }
+        if let semaphoreToWait {
+            semaphoreToWait.wait()
+            lock.withLock { holdingStart = false }
+        }
+        return lock.withLock {
             guard !isRunning else { return true }
             startCount += 1
             isRunning = true
@@ -467,6 +624,9 @@ private final class ManualVoiceProcessingUnitBackend: VoiceProcessingUnitBackend
         lock.withLock {
             if let renderThread, renderThread === Thread.current {
                 stopCalledInsideRenderCallback = true
+            }
+            if Thread.isMainThread {
+                stopCalledOnMainThread = true
             }
             guard isRunning else { return }
             stopCount += 1

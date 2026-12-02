@@ -801,6 +801,35 @@ struct GeminiLiveTests {
         #expect(await waitForCondition { await transport.microphoneHistory == [true, false, true] })
         await adapter.stop()
     }
+
+    @Test("buildConfiguration forwards interactionPolicy and cost-control timeouts to transport")
+    func forwardsInteractionPolicyAndTimeoutsToTransport() async throws {
+        let transport = MockGeminiLiveTransport(holdConnectUntilReleased: false)
+        let greeting = MockGeminiGreetingPlayer()
+        let adapter = GeminiLiveAdapter(
+            configuration: GeminiLiveConfiguration(
+                interactionPolicy: .alwaysInteractive,
+                initialSilenceTimeout: .seconds(25),
+                maxLiveConversationDuration: .seconds(90),
+                postEnrollmentClosingTimeout: .seconds(8)
+            ),
+            tokenSource: StubGeminiTokenSource(),
+            transportFactory: MockGeminiTransportFactory(transports: [transport]),
+            recordedGreeting: greeting
+        )
+
+        try await adapter.start(context: .returningMember)
+        #expect(await waitForCondition { await transport.connectCount == 1 })
+
+        let connectedConfig = try #require(await transport.lastConnectedConfiguration)
+        #expect(connectedConfig.interactionPolicy == .alwaysInteractive)
+        #expect(connectedConfig.initialSilenceTimeout == .seconds(25))
+        #expect(connectedConfig.maxLiveConversationDuration == .seconds(90))
+        #expect(connectedConfig.postEnrollmentClosingTimeout == .seconds(8))
+
+        await greeting.finishPlay()
+        await adapter.stop()
+    }
 }
 
 // MARK: - Test Doubles
@@ -883,6 +912,7 @@ private actor MockGeminiLiveTransport: GeminiLiveTransport {
     private(set) var microphoneHistory: [Bool] = []
     private(set) var sentToolResponses: [SentToolResponse] = []
     private(set) var lastConnectedInstructions: String?
+    private(set) var lastConnectedConfiguration: GeminiLiveConfiguration?
     private(set) var connectCount = 0
     private(set) var closeCount = 0
 
@@ -905,6 +935,7 @@ private actor MockGeminiLiveTransport: GeminiLiveTransport {
     ) async throws {
         connectCount += 1
         lastConnectedInstructions = configuration.instructions
+        lastConnectedConfiguration = configuration
         if holdConnectUntilReleased {
             await withCheckedContinuation { continuation in
                 connectGate = continuation

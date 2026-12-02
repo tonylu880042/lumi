@@ -164,18 +164,20 @@ struct CoreMLConversationalEnrollmentTests {
     @Test("departure monitoring does not interrupt consented enrollment")
     func departureMonitoringAllowsEnrollmentToComplete() async throws {
         let frameSource = SharedCameraEnrollmentFrameSource()
-        let pipeline = EnrollmentEmbeddingPipeline(embeddings: [
-            nil,
-            try makeEmbedding(axis: 0),
-            try makeEmbedding(axis: 1),
-            try makeEmbedding(axis: 2),
-        ])
+        let pipeline = QualityGatedEnrollmentEmbeddingPipeline(
+            enrollmentEmbeddings: [
+                try makeEmbedding(axis: 0),
+                try makeEmbedding(axis: 1),
+                try makeEmbedding(axis: 2),
+            ]
+        )
         let store = RecordingConversationalEnrollmentStore()
         let service = CoreMLIdentityCalibrationService(
             frameSource: frameSource,
             embeddingPipeline: pipeline,
             store: store,
-            visitorEnrollmentStore: store
+            visitorEnrollmentStore: store,
+            enrollmentSampleSpacing: .zero
         )
         let monitor = PilotVisitorPresenceMonitor(
             source: service,
@@ -195,12 +197,24 @@ struct CoreMLConversationalEnrollmentTests {
             )
         }
 
-        for marker in 0..<4 {
-            await frameSource.send(try makeFrame(byte: UInt8(marker)))
-            await frameSource.waitForFrameRequest(count: marker + 2)
+        // Feed frames on demand until enrollment captures all 3 samples so
+        // concurrent departure probes under parallel load cannot starve enrollment.
+        let feeder = Task {
+            var nextRequest = 1
+            var marker: UInt8 = 0
+            while !Task.isCancelled {
+                await frameSource.waitForFrameRequest(count: nextRequest)
+                if Task.isCancelled { break }
+                if let frame = try? makeFrame(byte: marker) {
+                    await frameSource.send(frame)
+                }
+                nextRequest += 1
+                marker &+= 1
+            }
         }
 
         #expect(try await begin.value == .samplesCaptured(3))
+        feeder.cancel()
         try await service.complete(
             memberID: MemberID(rawValue: "local-uuid"),
             address: VoiceMemberAddress(spokenLabel: "Tony"),
@@ -209,6 +223,7 @@ struct CoreMLConversationalEnrollmentTests {
         #expect(await store.commits.count == 1)
 
         await monitor.stop()
+        await feeder.value
         await #expect(throws: CancellationError.self) {
             try await departure.value
         }
@@ -453,19 +468,24 @@ private actor SharedCameraEnrollmentFrameSource: IdentityCalibrationFrameSource 
         for continuation in continuations {
             continuation.resume(throwing: CancellationError())
         }
+        let waiters = frameRequestWaiters
+        frameRequestWaiters.removeAll()
+        for (_, waiter) in waiters {
+            waiter.resume()
+        }
     }
 
     func nextFrame() async throws -> CameraFrame {
         try Task.checkCancellation()
         guard running else { throw IdentityCalibrationError.failed }
-        frameRequestCount += 1
-        let ready = frameRequestWaiters.filter {
-            frameRequestCount >= $0.0
-        }
-        frameRequestWaiters.removeAll { frameRequestCount >= $0.0 }
-        for (_, waiter) in ready { waiter.resume() }
-        return try await withCheckedThrowingContinuation {
-            pendingFrames.append($0)
+        return try await withCheckedThrowingContinuation { continuation in
+            pendingFrames.append(continuation)
+            frameRequestCount += 1
+            let ready = frameRequestWaiters.filter {
+                frameRequestCount >= $0.0
+            }
+            frameRequestWaiters.removeAll { frameRequestCount >= $0.0 }
+            for (_, waiter) in ready { waiter.resume() }
         }
     }
 

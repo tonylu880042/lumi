@@ -458,6 +458,11 @@ public final class VoiceProcessingAudioPipeline: Sendable {
     private let backend: any VoiceProcessingUnitBackend
     private let stopGracePeriod: Duration
     private let state = OSAllocatedUnfairLock(initialState: PipelineState())
+    /// Serializes all `backend.start()` / `backend.stop()` transitions with
+    /// `isPipelineActive` re-checks so a stale async completion or prewarm
+    /// can never stop an AudioUnit that a newer clip or live session just claimed.
+    /// NEVER acquired on the CoreAudio real-time render/input threads.
+    private let backendLifecycleLock = NSLock()
     private let backendLifecycleQueue = DispatchQueue(
         label: "com.curves.lumi.vpio.lifecycle",
         qos: .userInitiated
@@ -862,8 +867,8 @@ public final class VoiceProcessingAudioPipeline: Sendable {
         // NEVER stop the CoreAudio unit synchronously from inside the render
         // callback thread (AudioOutputUnitStop waits for the render thread to
         // exit and deadlocks). Dispatch lifecycle updates asynchronously off
-        // the real-time audio thread.
-        liveCaptureDeliveryQueue.async { [weak self] in
+        // the real-time audio thread onto the dedicated lifecycle queue.
+        backendLifecycleQueue.async { [weak self] in
             self?.updateBackendRunningState()
         }
         guard let completion else { return }
@@ -877,12 +882,25 @@ public final class VoiceProcessingAudioPipeline: Sendable {
     /// consistent system volume. Automatically stops after `stopGracePeriod` if
     /// no playback or live session begins.
     public func prewarm() {
-        cancelGraceStop()
+        let (previousTask, targetGeneration) = state.withLock { state -> (Task<Void, Never>?, UInt64) in
+            let prev = state.graceStopTask
+            state.graceStopTask = nil
+            state.stopGraceGeneration &+= 1
+            return (prev, state.stopGraceGeneration)
+        }
+        previousTask?.cancel()
+
         backendLifecycleQueue.async { [weak self] in
             guard let self else { return }
-            _ = self.backend.start()
-            if self.stopGracePeriod > .zero, !self.isPipelineActive {
-                self.scheduleGraceStop()
+            self.backendLifecycleLock.withLock {
+                let stillCurrent = self.state.withLock {
+                    $0.stopGraceGeneration == targetGeneration
+                }
+                guard stillCurrent || self.isPipelineActive else { return }
+                _ = self.backend.start()
+                if self.stopGracePeriod > .zero, !self.isPipelineActive {
+                    self.scheduleGraceStop()
+                }
             }
         }
     }
@@ -896,19 +914,23 @@ public final class VoiceProcessingAudioPipeline: Sendable {
     }
 
     private func ensureBackendRunningForClip() -> Bool {
-        cancelGraceStop()
-        return backend.start()
+        backendLifecycleLock.withLock {
+            cancelGraceStop()
+            return backend.start()
+        }
     }
 
     private func updateBackendRunningState() {
-        if isPipelineActive {
-            cancelGraceStop()
-            _ = backend.start()
-        } else {
-            // Release VoiceProcessingIO immediately once playback and live
-            // voice are idle so the iOS microphone indicator turns off right away.
-            cancelGraceStop()
-            backend.stop()
+        backendLifecycleLock.withLock {
+            if isPipelineActive {
+                cancelGraceStop()
+                _ = backend.start()
+            } else {
+                // Release VoiceProcessingIO immediately once playback and live
+                // voice are idle so the iOS microphone indicator turns off right away.
+                cancelGraceStop()
+                backend.stop()
+            }
         }
     }
 
@@ -963,14 +985,16 @@ public final class VoiceProcessingAudioPipeline: Sendable {
         guard shouldStop else { return }
         backendLifecycleQueue.async { [weak self] in
             guard let self else { return }
-            let stillIdle = self.state.withLock { state in
-                state.stopGraceGeneration == generation
-                    && !(state.isSessionAudioEnabled
-                        || state.isDirectLiveStreamingActive
-                        || state.activeClipToken != nil)
-            } && !self.mixer.hasActiveClip
-            if stillIdle {
-                self.backend.stop()
+            self.backendLifecycleLock.withLock {
+                let stillIdle = self.state.withLock { state in
+                    state.stopGraceGeneration == generation
+                        && !(state.isSessionAudioEnabled
+                            || state.isDirectLiveStreamingActive
+                            || state.activeClipToken != nil)
+                } && !self.mixer.hasActiveClip
+                if stillIdle {
+                    self.backend.stop()
+                }
             }
         }
     }
@@ -1386,7 +1410,7 @@ final class CoreAudioVoiceProcessingUnitBackend: VoiceProcessingUnitBackend, @un
         let desiredOptions: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP]
         if session.category != .playAndRecord
             || session.mode != .videoChat
-            || !session.categoryOptions.contains(.defaultToSpeaker)
+            || !session.categoryOptions.isSuperset(of: desiredOptions)
         {
             do {
                 try session.setCategory(

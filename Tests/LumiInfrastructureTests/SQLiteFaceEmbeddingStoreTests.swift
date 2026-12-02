@@ -685,6 +685,109 @@ struct SQLiteFaceEmbeddingStoreTests {
         #expect(try await restoredStore.sFaceSamples(for: memberID).isEmpty)
     }
 
+    @Test("merging a legacy v1 snapshot without metadata fields preserves existing local coach metadata")
+    func mergingLegacySnapshotPreservesLocalCoachMetadata() async throws {
+        let databaseURL = try temporaryDatabaseURL()
+        defer { try? FileManager.default.removeItem(at: databaseURL) }
+        let store = try SQLiteFaceEmbeddingStore(databaseURL: databaseURL)
+        let memberID = try MemberID(rawValue: "member-legacy-merge")
+        let address = try VoiceMemberAddress(spokenLabel: "美玲")
+        let embeddings = try [0, 1, 2].map(makeEmbedding)
+
+        try await store.commitVisitorEnrollment(
+            memberID: memberID,
+            address: address,
+            consentedAt: Date(timeIntervalSince1970: 100),
+            completedAt: Date(timeIntervalSince1970: 200),
+            embeddings: embeddings
+        )
+        try await store.updateMemberProfile(
+            for: memberID,
+            address: address,
+            details: MemberProfileDetails(
+                memberNumber: try MemberNumber(rawValue: "M-2048"),
+                realName: "王美玲",
+                birthday: try MemberBirthday(month: 6, day: 18),
+                coachNotes: "每週一三五來店"
+            )
+        )
+
+        // Legacy snapshot from v1.0 (5) decoded without metadata fields
+        let legacySnapshot = MemberIdentityBackupSnapshot(
+            memberID: memberID.rawValue,
+            spokenLabel: "美玲",
+            consentedAt: Date(timeIntervalSince1970: 100),
+            completedAt: Date(timeIntervalSince1970: 200),
+            samples: []
+        )
+
+        let changed = try await store.mergeIdentityBackup(legacySnapshot)
+        #expect(changed == false)
+        #expect(try await store.localMemberProfiles() == [
+            MemberMemoryProfile(
+                memberID: memberID,
+                spokenLabel: "美玲",
+                memberNumber: try MemberNumber(rawValue: "M-2048"),
+                realName: "王美玲",
+                birthday: try MemberBirthday(month: 6, day: 18),
+                coachNotes: "每週一三五來店"
+            )
+        ])
+    }
+
+    @Test("merging a snapshot with one invalid metadata field still imports sibling valid fields")
+    func mergingSnapshotValidatesMetadataFieldsIndependently() async throws {
+        let databaseURL = try temporaryDatabaseURL()
+        defer { try? FileManager.default.removeItem(at: databaseURL) }
+        let store = try SQLiteFaceEmbeddingStore(databaseURL: databaseURL)
+        let memberID = try MemberID(rawValue: "member-partial-valid")
+
+        let partiallyInvalidSnapshot = MemberIdentityBackupSnapshot(
+            memberID: memberID.rawValue,
+            spokenLabel: "小玉",
+            memberNumber: "B-7788",
+            realName: "林小玉",
+            birthdayMonth: 8,
+            birthdayDay: 12,
+            coachNotes: String(repeating: "超", count: MemberProfileDetails.maxCoachNotesLength + 10),
+            consentedAt: Date(timeIntervalSince1970: 100),
+            completedAt: Date(timeIntervalSince1970: 200),
+            samples: []
+        )
+
+        let changed = try await store.mergeIdentityBackup(partiallyInvalidSnapshot)
+        #expect(changed == true)
+        #expect(try await store.localMemberProfiles() == [
+            MemberMemoryProfile(
+                memberID: memberID,
+                spokenLabel: "小玉",
+                memberNumber: try MemberNumber(rawValue: "B-7788"),
+                realName: "林小玉",
+                birthday: try MemberBirthday(month: 8, day: 12),
+                coachNotes: nil
+            )
+        ])
+
+        // A metadata-versioned snapshot with explicit nil fields clears those fields cleanly.
+        let clearedSnapshot = MemberIdentityBackupSnapshot(
+            memberID: memberID.rawValue,
+            spokenLabel: "小玉",
+            profileMetadataVersion: MemberIdentityBackupSnapshot.currentProfileMetadataVersion,
+            memberNumber: nil,
+            realName: nil,
+            birthdayMonth: nil,
+            birthdayDay: nil,
+            coachNotes: nil,
+            consentedAt: Date(timeIntervalSince1970: 100),
+            completedAt: Date(timeIntervalSince1970: 200),
+            samples: []
+        )
+        #expect(try await store.mergeIdentityBackup(clearedSnapshot) == true)
+        #expect(try await store.localMemberProfiles() == [
+            MemberMemoryProfile(memberID: memberID, spokenLabel: "小玉")
+        ])
+    }
+
     private func makeEmbedding(axis: Int) throws -> FaceEmbedding {
         var components = Array(repeating: Float.zero, count: SFaceEmbeddingRecordCodec.componentCount)
         components[axis] = 1

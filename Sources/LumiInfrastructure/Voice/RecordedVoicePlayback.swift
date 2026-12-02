@@ -435,7 +435,9 @@ public final class AVFoundationRecordedVoicePlayer: NSObject, RecordedVoicePlaye
         activeGeneration = nil
         let pending = completion
         completion = nil
-        driver.stop()
+        if error != nil {
+            driver.stop()
+        }
         if let error {
             pending?.resume(throwing: error)
         } else {

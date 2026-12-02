@@ -3,7 +3,7 @@ import LumiApplication
 import LumiDomain
 import Observation
 
-/// The lifecycle shown by the DEBUG-Live member-memory management surface.
+/// The lifecycle shown by the Live (`Debug-Live` / `Release-Live`) member-memory management surface.
 public enum MemberMemoryManagementState: Equatable, Sendable {
     case idle
     case loading
@@ -115,7 +115,7 @@ public struct MemberProfileUpdateOutcome: Equatable, Sendable {
     }
 }
 
-/// DEBUG-Live operator model for enrolled members and interaction memory.
+/// Live (`Debug-Live` / `Release-Live`) operator model for enrolled members and interaction memory.
 ///
 /// This model is the only surface used by `LumiUI`. It maps Application
 /// profiles into presentation rows, keeps the opaque member IDs internal, and
@@ -147,18 +147,24 @@ public final class MemberMemoryManagementModel {
     public private(set) var statusMessage: String?
 
     public var filteredRows: [MemberMemoryManagementRow] {
-        let query = searchQuery
+        let normalized = MemberNumber.normalizeFullWidthASCII(searchQuery)
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        guard !query.isEmpty else { return rows }
+        guard !normalized.isEmpty else { return rows }
+        let numberQuery = normalized.hasPrefix("#")
+            ? String(normalized.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            : normalized
         return rows.filter { row in
-            if row.spokenLabel.lowercased().contains(query) {
+            if row.spokenLabel.lowercased().contains(normalized) {
                 return true
             }
-            if let number = row.memberNumber?.lowercased(), number.contains(query) {
+            if !numberQuery.isEmpty,
+               let number = row.memberNumber?.lowercased(),
+               number.contains(numberQuery)
+            {
                 return true
             }
-            if let realName = row.realName?.lowercased(), realName.contains(query) {
+            if let realName = row.realName?.lowercased(), realName.contains(normalized) {
                 return true
             }
             return false

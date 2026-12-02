@@ -474,7 +474,9 @@ final class SessionSimulationModel: ObservableObject {
     func wakeUp() async {
         guard !isAwake, !isWakingUp else { return }
         isWakingUp = true
-        await coordinator.prewarmVoiceSession()
+        if calendarAutomationModel?.isSilentModeActive != true {
+            await coordinator.prewarmVoiceSession()
+        }
         isAwake = true
         isWakingUp = false
         if supportsContinuousExperience {
@@ -1005,9 +1007,12 @@ final class SessionSimulationModel: ObservableObject {
     ) async throws {
         guard assistantState == .idle else { return }
 
-        let prewarmTask = Task { [coordinator] in
-            await coordinator.prewarmVoiceSession()
-        }
+        let shouldPrewarmVoice = calendarAutomationModel?.isSilentModeActive != true
+        let prewarmTask: Task<Void, Never>? = shouldPrewarmVoice
+            ? Task { [coordinator] in
+                await coordinator.prewarmVoiceSession()
+            }
+            : nil
 
         let detected = try await Self.runContinuousOperation(
             .confirmPresence,
@@ -1044,7 +1049,7 @@ final class SessionSimulationModel: ObservableObject {
         await applyRecognitionResult(result)
         _ = await authorizationRegistrationTask?.value
         try Task.checkCancellation()
-        _ = await prewarmTask.value
+        _ = await prewarmTask?.value
 
         let speaking = try await Self.runContinuousOperation(
             .startVoiceSession,

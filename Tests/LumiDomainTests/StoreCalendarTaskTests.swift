@@ -179,22 +179,6 @@ struct StoreCalendarTaskTests {
         #expect(StoreCalendarPolicy.isTaskActive(allDayMeasurement, at: Self.taipeiDate(2026, 12, 1, 8, 0)))
         #expect(StoreCalendarPolicy.isTaskActive(allDayMeasurement, at: Self.taipeiDate(2026, 12, 10, 21, 30)))
         #expect(!StoreCalendarPolicy.isTaskActive(allDayMeasurement, at: Self.taipeiDate(2026, 12, 11, 0, 0)))
-
-        let broadcast = StoreCalendarTask(
-            id: "bc-1",
-            eventIdentifier: "bc-1",
-            externalIdentifier: "ext-bc-1",
-            tag: .broadcast,
-            targetNickname: nil,
-            sanitizedNotes: "記得補充水分喔！",
-            startDate: Self.taipeiDate(2026, 12, 1, 14, 0, 0),
-            endDate: Self.taipeiDate(2026, 12, 1, 14, 15, 0),
-            isAllDay: false
-        )
-        #expect(!StoreCalendarPolicy.isBroadcastDue(broadcast, at: Self.taipeiDate(2026, 12, 1, 13, 59, 59)))
-        #expect(StoreCalendarPolicy.isBroadcastDue(broadcast, at: Self.taipeiDate(2026, 12, 1, 14, 0, 0)))
-        #expect(StoreCalendarPolicy.isBroadcastDue(broadcast, at: Self.taipeiDate(2026, 12, 1, 14, 3, 0)))
-        #expect(!StoreCalendarPolicy.isBroadcastDue(broadcast, at: Self.taipeiDate(2026, 12, 1, 14, 3, 1)))
     }
 
     @Test("enforces strict unique nickname matching and flags duplicate nicknames as ambiguous")
@@ -259,7 +243,7 @@ struct StoreCalendarTaskTests {
             ) == .unique(m1)
         )
 
-        // Explicit #number with human-readable nickname
+        // Explicit #number with human-readable nickname (with or without spaces)
         #expect(
             StoreCalendarPolicy.resolveMemberMatch(
                 target: "小美 #A-1002",
@@ -272,11 +256,41 @@ struct StoreCalendarTaskTests {
                 directory: directory
             ) == .unique(m1)
         )
+        #expect(
+            StoreCalendarPolicy.resolveMemberMatch(
+                target: "#A-1001小美",
+                directory: directory
+            ) == .unique(m1)
+        )
+        #expect(
+            StoreCalendarPolicy.resolveMemberMatch(
+                target: "小美#A-1002",
+                directory: directory
+            ) == .unique(m2)
+        )
+        #expect(
+            StoreCalendarPolicy.resolveMemberMatch(
+                target: "小美 # A-1002",
+                directory: directory
+            ) == .unique(m2)
+        )
+        #expect(
+            StoreCalendarPolicy.resolveMemberMatch(
+                target: "＃ A-1001 小美",
+                directory: directory
+            ) == .unique(m1)
+        )
 
-        // Explicit #number that does not exist must fail closed instead of falling back to nickname
+        // Explicit #number that does not exist or is blank must fail closed instead of falling back to nickname
         #expect(
             StoreCalendarPolicy.resolveMemberMatch(
                 target: "Amy #NO-SUCH",
+                directory: directory
+            ) == .notFound
+        )
+        #expect(
+            StoreCalendarPolicy.resolveMemberMatch(
+                target: "Amy #   ",
                 directory: directory
             ) == .notFound
         )
