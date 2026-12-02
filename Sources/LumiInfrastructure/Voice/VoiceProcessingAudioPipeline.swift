@@ -1424,6 +1424,7 @@ final class CoreAudioVoiceProcessingUnitBackend: VoiceProcessingUnitBackend, @un
                 )
             }
         }
+        configureDirectionalInput(on: session)
         do {
             try session.setActive(true)
         } catch {
@@ -1464,10 +1465,15 @@ final class CoreAudioVoiceProcessingUnitBackend: VoiceProcessingUnitBackend, @un
         }
 
         let outputs = session.currentRoute.outputs.map(\.portType.rawValue).joined(separator: ",")
+        let activeInput = session.currentRoute.inputs.first
+        let micSource = activeInput?.selectedDataSource?.dataSourceName
+            ?? activeInput?.portType.rawValue
+            ?? "unknown"
+        let polarPattern = activeInput?.selectedDataSource?.selectedPolarPattern?.rawValue ?? "none"
         let modeName = session.mode.rawValue
         let volume = session.outputVolume
         Self.audioLogger.notice(
-            "vpio started: mode=\(modeName, privacy: .public) route=\(outputs, privacy: .public) sampleRate=\(Int(resolvedRate), privacy: .public) outputVolume=\(volume, format: .fixed(precision: 2), privacy: .public)"
+            "vpio started: mode=\(modeName, privacy: .public) route=\(outputs, privacy: .public) micSource=\(micSource, privacy: .public) polar=\(polarPattern, privacy: .public) sampleRate=\(Int(resolvedRate), privacy: .public) outputVolume=\(volume, format: .fixed(precision: 2), privacy: .public)"
         )
 
         if rateChanged, let delegate = delegateStore.currentDelegate() {
@@ -1498,6 +1504,29 @@ final class CoreAudioVoiceProcessingUnitBackend: VoiceProcessingUnitBackend, @un
                 delegate.notifyAudioInputInterrupted()
                 delegate.notifyAudioOutputInterrupted()
             }
+        }
+    }
+
+    private func configureDirectionalInput(on session: AVAudioSession) {
+        try? session.setPreferredInputOrientation(.portrait)
+
+        guard let inputs = session.availableInputs else { return }
+        for input in inputs where input.portType == .builtInMic {
+            if let dataSources = input.dataSources,
+               let frontSource = dataSources.first(where: {
+                   $0.orientation == .front
+                       || $0.dataSourceName.localizedCaseInsensitiveContains("Front")
+               })
+            {
+                if let patterns = frontSource.supportedPolarPatterns,
+                   patterns.contains(.cardioid)
+                {
+                    try? frontSource.setPreferredPolarPattern(.cardioid)
+                }
+                try? input.setPreferredDataSource(frontSource)
+            }
+            try? session.setPreferredInput(input)
+            break
         }
     }
 

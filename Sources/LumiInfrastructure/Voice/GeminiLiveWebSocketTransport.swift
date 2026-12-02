@@ -104,6 +104,7 @@ actor URLSessionGeminiLiveTransport: GeminiLiveTransport {
     private var hasEmittedUserSpeechEnded = false
     private var consecutiveSpeechFrames = 0
     private var consecutiveSilenceFrames = 0
+    private var acousticTelemetry = VoiceAcousticTelemetryTracker()
 
     private static let speechOnsetFrameCount = 3   // ~120 ms of sustained speech
     private static let speechOffsetFrameCount = 15 // ~600 ms of post-speech silence
@@ -186,6 +187,7 @@ actor URLSessionGeminiLiveTransport: GeminiLiveTransport {
     func setMicrophoneEnabled(_ enabled: Bool) async {
         guard !isClosed else { return }
         isMicrophoneEnabled = enabled
+        Self.logger.notice("mic state: enabled=\(enabled, privacy: .public)")
         if enabled {
             audioPipeline.setLiveMicrophoneInputEnabled(true) { [weak self] pcm16kChunk in
                 Task { [weak self] in
@@ -234,6 +236,10 @@ actor URLSessionGeminiLiveTransport: GeminiLiveTransport {
     func close() async {
         guard !isClosed else { return }
         isClosed = true
+        if acousticTelemetry.hasSamples {
+            let line = acousticTelemetry.snapshot().formattedLogLine
+            Self.logger.notice("\(line, privacy: .public)")
+        }
         isMicrophoneEnabled = false
         resetUserSpeechTracking()
         receiveTask?.cancel()
@@ -249,17 +255,21 @@ actor URLSessionGeminiLiveTransport: GeminiLiveTransport {
 
     private func sendAudioChunk(_ pcm16kChunk: Data) async {
         guard isMicrophoneEnabled, !isClosed, setupCompleted, let task = webSocketTask else { return }
+        let rms = VoiceAcousticTelemetryTracker.computeRMS(pcm16kChunk)
         if suppressesAudioDuringAssistantOutput, assistantOutputIsActive {
+            acousticTelemetry.recordSuppressedFrame(rms: rms)
             return
         }
         if !assistantOutputIsActive {
-            if isAudibleSpeechEnergy(pcm16kChunk) {
+            acousticTelemetry.recordListeningFrame(rms: rms)
+            if rms > VoiceAcousticTelemetryTracker.defaultSpeechThresholdRMS {
                 consecutiveSilenceFrames = 0
                 if !hasEmittedUserSpeechStarted {
                     consecutiveSpeechFrames += 1
                     if consecutiveSpeechFrames >= Self.speechOnsetFrameCount {
                         hasEmittedUserSpeechStarted = true
                         hasEmittedUserSpeechEnded = false
+                        acousticTelemetry.recordSpeechStarted()
                         continuation.yield(.userSpeechStarted)
                     }
                 }
@@ -269,6 +279,7 @@ actor URLSessionGeminiLiveTransport: GeminiLiveTransport {
                     consecutiveSilenceFrames += 1
                     if consecutiveSilenceFrames >= Self.speechOffsetFrameCount {
                         hasEmittedUserSpeechEnded = true
+                        acousticTelemetry.recordSpeechEnded()
                         continuation.yield(.userSpeechEnded)
                         if let endData = try? GeminiLiveWireEncoder.audioStreamEnd() {
                             let endText = String(decoding: endData, as: UTF8.self)
@@ -283,21 +294,6 @@ actor URLSessionGeminiLiveTransport: GeminiLiveTransport {
         }
         let text = String(decoding: encoded, as: UTF8.self)
         try? await task.send(.string(text))
-    }
-
-    private func isAudibleSpeechEnergy(_ pcm16kData: Data) -> Bool {
-        let count = pcm16kData.count / 2
-        guard count > 0 else { return false }
-        var sumSq: Double = 0
-        pcm16kData.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            for i in 0 ..< count {
-                let s = Double(Int16(littleEndian: base.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)))
-                sumSq += s * s
-            }
-        }
-        let rms = (sumSq / Double(count)).squareRoot()
-        return rms > 800.0 // ~-32 dBFS speech threshold after VPIO hardware AEC
     }
 
     private func runReceiveLoop(task: URLSessionWebSocketTask) async {
@@ -355,8 +351,10 @@ actor URLSessionGeminiLiveTransport: GeminiLiveTransport {
                 hasEmittedUserSpeechEnded = false
                 consecutiveSpeechFrames = 0
                 consecutiveSilenceFrames = 0
+                acousticTelemetry.recordInterrupted()
                 if assistantOutputIsActive {
                     assistantOutputIsActive = false
+                    Self.logger.notice("gemini interrupted active assistant output")
                     continuation.yield(.assistantInterrupted)
                 }
 
@@ -371,6 +369,7 @@ actor URLSessionGeminiLiveTransport: GeminiLiveTransport {
                     }
                 } else if hasEmittedUserSpeechStarted {
                     resetUserSpeechTracking()
+                    acousticTelemetry.recordSilentTurn()
                     continuation.yield(.turnCompletedWithoutAudio)
                 }
 

@@ -651,7 +651,10 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
                 case .assistantOutputEnded:
                     publish(.assistantOutputEnded)
                     if enrollmentCompletedAwaitingFarewell {
-                        await closeLiveConnectionQuietly(generation: acceptedGeneration)
+                        await closeLiveConnectionQuietly(
+                            generation: acceptedGeneration,
+                            reason: "enrollment_farewell_done"
+                        )
                         return
                     }
                     await unmuteAfterEnrollmentPromptIfNeeded(generation: acceptedGeneration)
@@ -687,7 +690,10 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
                 case .turnCompletedWithoutAudio:
                     await recoverFromSilentTurn(generation: acceptedGeneration)
                     if enrollmentCompletedAwaitingFarewell {
-                        await closeLiveConnectionQuietly(generation: acceptedGeneration)
+                        await closeLiveConnectionQuietly(
+                            generation: acceptedGeneration,
+                            reason: "enrollment_farewell_silent"
+                        )
                         return
                     }
 
@@ -705,6 +711,7 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
                     if sessionHasTools, phase == .active {
                         if Self.isEnrollmentToolCall(call.kind) {
                             microphoneMutedForEnrollmentPrompt = true
+                            Self.logger.notice("enrollment mic muted")
                             await setMicrophoneEnabled(false, on: currentTransport)
                         }
                         pendingToolNamesByCallID[call.callID] = functionName
@@ -780,6 +787,7 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
         else { return }
 
         microphoneEnabledAfterGreeting = true
+        Self.logger.notice("handoff: local greeting completed -> mic enabled")
         await setMicrophoneEnabled(true, on: transport)
         guard acceptedGeneration == generation, phase == .active, !liveConnectionQuietlyClosed else {
             return
@@ -1100,6 +1108,7 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
               microphoneMutedForEnrollmentPrompt
         else { return }
         microphoneMutedForEnrollmentPrompt = false
+        Self.logger.notice("enrollment mic unmuted")
         await setMicrophoneEnabled(true, on: currentTransport)
     }
 
@@ -1136,7 +1145,10 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
                 } catch {
                     return
                 }
-                await self?.closeLiveConnectionQuietly(generation: acceptedGeneration)
+                await self?.closeLiveConnectionQuietly(
+                    generation: acceptedGeneration,
+                    reason: "initial_silence_timeout"
+                )
             }
         }
 
@@ -1148,7 +1160,10 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
                 } catch {
                     return
                 }
-                await self?.closeLiveConnectionQuietly(generation: acceptedGeneration)
+                await self?.closeLiveConnectionQuietly(
+                    generation: acceptedGeneration,
+                    reason: "max_duration_timeout"
+                )
             }
         }
     }
@@ -1162,7 +1177,10 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
             } catch {
                 return
             }
-            await self?.closeLiveConnectionQuietly(generation: acceptedGeneration)
+            await self?.closeLiveConnectionQuietly(
+                generation: acceptedGeneration,
+                reason: "post_enrollment_timeout"
+            )
         }
     }
 
@@ -1180,12 +1198,16 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
         postEnrollmentCloseTask = nil
     }
 
-    private func closeLiveConnectionQuietly(generation acceptedGeneration: UInt64) async {
+    private func closeLiveConnectionQuietly(
+        generation acceptedGeneration: UInt64,
+        reason: String
+    ) async {
         guard acceptedGeneration == generation,
               phase == .active,
               !liveConnectionQuietlyClosed
         else { return }
 
+        Self.logger.notice("live connection closed quietly: reason=\(reason, privacy: .public)")
         liveConnectionQuietlyClosed = true
         cancelThinkingRecovery()
         cancelCostControlTimers()
