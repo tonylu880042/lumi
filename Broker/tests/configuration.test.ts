@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   BrokerConfigurationError,
   parseBrokerConfiguration,
+  parseGeminiBrokerConfiguration,
 } from "../src/configuration.ts";
 
 const firstDigest = "a".repeat(64);
@@ -110,4 +111,57 @@ test("configuration errors never expose supplied markers", () => {
   };
 
   assertConfigurationError(() => parseBrokerConfiguration(environment));
+});
+
+test("optional LUMI_PREVIEW_SHARED_TOKEN_SHA256 appends a valid digest without altering existing allowlist", () => {
+  const sharedDigest = "c".repeat(64);
+  const environment = {
+    ...validEnvironment(),
+    GEMINI_API_KEY: "  gemini-placeholder  ",
+    LUMI_PREVIEW_SHARED_TOKEN_SHA256: ` ${sharedDigest} `,
+  };
+
+  const brokerConfig = parseBrokerConfiguration(environment);
+  const geminiConfig = parseGeminiBrokerConfiguration(environment);
+
+  assert.deepEqual(brokerConfig.deviceTokenDigests, [
+    firstDigest,
+    secondDigest,
+    sharedDigest,
+  ]);
+  assert.deepEqual(geminiConfig.deviceTokenDigests, [
+    firstDigest,
+    secondDigest,
+    sharedDigest,
+  ]);
+});
+
+test("optional LUMI_PREVIEW_SHARED_TOKEN_SHA256 deduplicates if already in allowlist and ignores blank", () => {
+  const blankEnv = {
+    ...validEnvironment(),
+    LUMI_PREVIEW_SHARED_TOKEN_SHA256: "   ",
+  };
+  assert.deepEqual(parseBrokerConfiguration(blankEnv).deviceTokenDigests, [
+    firstDigest,
+    secondDigest,
+  ]);
+
+  const duplicateEnv = {
+    ...validEnvironment(),
+    LUMI_PREVIEW_SHARED_TOKEN_SHA256: firstDigest,
+  };
+  assert.deepEqual(parseBrokerConfiguration(duplicateEnv).deviceTokenDigests, [
+    firstDigest,
+    secondDigest,
+  ]);
+});
+
+test("optional LUMI_PREVIEW_SHARED_TOKEN_SHA256 rejects malformed values", () => {
+  for (const invalid of ["not-a-digest", "C".repeat(64), `${firstDigest},${secondDigest}`]) {
+    const environment = {
+      ...validEnvironment(),
+      LUMI_PREVIEW_SHARED_TOKEN_SHA256: invalid,
+    };
+    assertConfigurationError(() => parseBrokerConfiguration(environment));
+  }
 });

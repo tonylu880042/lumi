@@ -11,6 +11,8 @@ DerivedData/
 !**/.env.example
 *.token
 token.md
+App/LumiApp/Config/Local*.xcconfig
+!App/LumiApp/Config/Local*.xcconfig.example
 node_modules/
 coverage/
 Broker/dist/

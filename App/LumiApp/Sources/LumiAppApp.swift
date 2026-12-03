@@ -148,7 +148,10 @@ struct AppCompositionFactory {
             // The service namespace comes only from the validated pure plan.
             // Every App root receives a fresh store and fresh voice graph.
             let store = try KeychainDeviceAuthorizationStore(service: keychainService)
-            let controller = DeviceAuthorizationController(store: store)
+            let controller = DeviceAuthorizationController(
+                store: store,
+                defaultToken: AppRuntimeConfiguration.defaultDeviceToken(for: environment)
+            )
             let setupModel = DeviceSetupModel(controller: controller)
             guard let geminiEndpoint = VercelGeminiEphemeralTokenSource.endpointURL(
                 fromBrokerEndpoint: brokerEndpoint

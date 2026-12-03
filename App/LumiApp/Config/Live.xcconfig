@@ -1,0 +1,5 @@
+// Shared Live build configuration (tracked in Git; contains no secrets).
+// An optional local override supplies LUMI_DEFAULT_DEVICE_TOKEN for
+// zero-setup Preview/TestFlight builds while keeping credentials out of Git.
+LUMI_DEFAULT_DEVICE_TOKEN =
+#include? "LocalPreviewAuthorization.xcconfig"

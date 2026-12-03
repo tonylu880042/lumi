@@ -439,6 +439,59 @@ struct AppCompositionTests {
         }
     }
 
+    @Test("Default device token is accepted only for preview builds with a valid token")
+    func defaultDeviceTokenOnlyAppliesToValidPreviewValues() {
+        let validRaw = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY"
+
+        let previewToken = AppRuntimeConfiguration.defaultDeviceToken(
+            for: .preview,
+            rawValue: "  \(validRaw)\n"
+        )
+        #expect(previewToken?.rawValue == validRaw)
+
+        // Production must never auto-provision a bundled token.
+        #expect(
+            AppRuntimeConfiguration.defaultDeviceToken(
+                for: .production,
+                rawValue: validRaw
+            ) == nil
+        )
+
+        // Empty, unresolved, or malformed build settings fail safely to nil.
+        #expect(AppRuntimeConfiguration.defaultDeviceToken(for: .preview, rawValue: nil) == nil)
+        #expect(AppRuntimeConfiguration.defaultDeviceToken(for: .preview, rawValue: "   ") == nil)
+        #expect(
+            AppRuntimeConfiguration.defaultDeviceToken(
+                for: .preview,
+                rawValue: "$(LUMI_DEFAULT_DEVICE_TOKEN)"
+            ) == nil
+        )
+        #expect(
+            AppRuntimeConfiguration.defaultDeviceToken(
+                for: .preview,
+                rawValue: "not-a-valid-token"
+            ) == nil
+        )
+    }
+
+    @Test("Live Info plist declares LUMI_DEFAULT_DEVICE_TOKEN and Live configs include Live.xcconfig")
+    func liveConfigurationWiresOptionalDefaultDeviceToken() throws {
+        let infoPlistURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("LumiApp/Info-Live.plist")
+        let infoPlist = try String(contentsOf: infoPlistURL, encoding: .utf8)
+        #expect(infoPlist.contains("<key>LUMI_DEFAULT_DEVICE_TOKEN</key>"))
+        #expect(infoPlist.contains("<string>$(LUMI_DEFAULT_DEVICE_TOKEN)</string>"))
+
+        let projectURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("LumiApp.xcodeproj/project.pbxproj")
+        let project = try String(contentsOf: projectURL, encoding: .utf8)
+        #expect(project.contains("Live.xcconfig"))
+    }
+
     private func appBuildSettings(named configuration: String) -> String? {
         let projectURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

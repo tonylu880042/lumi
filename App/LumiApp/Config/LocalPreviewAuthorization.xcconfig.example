@@ -1,0 +1,3 @@
+// Copy to LocalPreviewAuthorization.xcconfig (gitignored) and paste a valid
+// 43-character Preview device token to produce zero-setup TestFlight builds.
+LUMI_DEFAULT_DEVICE_TOKEN =

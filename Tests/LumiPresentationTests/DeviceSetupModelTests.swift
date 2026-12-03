@@ -35,6 +35,21 @@ struct DeviceSetupModelTests {
         #expect(model.tokenInput.isEmpty)
     }
 
+    @Test("first load auto-provisions default token on empty store and enters ready directly")
+    func firstLoadWithDefaultTokenEntersReadyDirectly() async throws {
+        let token = try #require(DeviceAuthorizationToken(rawValue: validToken))
+        let store = RecordingDeviceAuthorizationStore()
+        let model = DeviceSetupModel(
+            controller: DeviceAuthorizationController(store: store, defaultToken: token)
+        )
+
+        await model.load()
+
+        #expect(model.state == .ready)
+        #expect(model.tokenInput.isEmpty)
+        #expect(await store.storedToken == token)
+    }
+
     @Test("save transitions through saving, reaches ready, and clears transient input")
     func saveTransitionsAndClearsInput() async throws {
         let store = SuspendingDeviceAuthorizationStore()

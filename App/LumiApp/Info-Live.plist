@@ -10,5 +10,7 @@
 	<string>$(LUMI_BROKER_ENDPOINT)</string>
 	<key>LUMI_BROKER_ENVIRONMENT</key>
 	<string>$(LUMI_BROKER_ENVIRONMENT)</string>
+	<key>LUMI_DEFAULT_DEVICE_TOKEN</key>
+	<string>$(LUMI_DEFAULT_DEVICE_TOKEN)</string>
 </dict>
 </plist>

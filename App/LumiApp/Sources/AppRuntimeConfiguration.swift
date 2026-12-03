@@ -1,4 +1,5 @@
 import Foundation
+import LumiApplication
 
 enum AppRuntimeEnvironment: String, Equatable, Sendable {
     case preview
@@ -32,6 +33,7 @@ enum AppRuntimeConfigurationError: Error, Equatable, Sendable {
 enum AppRuntimeConfiguration {
     private static let endpointInfoKey = "LUMI_BROKER_ENDPOINT"
     private static let environmentInfoKey = "LUMI_BROKER_ENVIRONMENT"
+    private static let defaultDeviceTokenInfoKey = "LUMI_DEFAULT_DEVICE_TOKEN"
 
     static let liveUnavailableMessage = "語音服務尚未完成設定，請聯絡管理員。"
 
@@ -111,6 +113,29 @@ enum AppRuntimeConfiguration {
         case .production:
             "com.curves.lumi.live.production"
         }
+    }
+
+    static func defaultDeviceToken(
+        for environment: AppRuntimeEnvironment
+    ) -> DeviceAuthorizationToken? {
+        defaultDeviceToken(
+            for: environment,
+            rawValue: Bundle.main.object(
+                forInfoDictionaryKey: defaultDeviceTokenInfoKey
+            ) as? String
+        )
+    }
+
+    /// Returns a validated default device authorization token only for Preview
+    /// builds. Production builds always return `nil`.
+    static func defaultDeviceToken(
+        for environment: AppRuntimeEnvironment,
+        rawValue: String?
+    ) -> DeviceAuthorizationToken? {
+        guard environment == .preview, let rawValue else { return nil }
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return DeviceAuthorizationToken(rawValue: trimmed)
     }
 
     private static func validatedEndpoint(_ rawValue: String?) throws -> URL {
