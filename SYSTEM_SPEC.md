@@ -1,5 +1,52 @@
 # Curves Lumi — System Specification
 
+## Owner amendment — 2026-12-22 (iOS automatic recovery)
+
+This supersedes only the "stops the automatic attempt" part of the 2026-11-10
+amendment. Three-second detection, the visible message, the manual retry button
+and the rule that a stall is never an unknown visitor or a confirmed departure
+all remain.
+
+- The continuous loop stays alive and retries by itself after 2, 5, 10, then
+  every 30 seconds. A stage resets its count and clears its message once it works
+  again; for the camera that is the first successful probe, not a visitor.
+- Camera stalls, voice start timeouts and departure-monitor errors show a message
+  at once. Other loop errors show it from the third consecutive failure.
+- Denied or restricted camera access shows
+  「請到「設定」開啟 Lumi 的相機權限。」 from the first failure.
+- A departure-monitor error keeps the active conversation and resumes monitoring
+  the same visit, or waits for a new arrival if the session has ended.
+- Entering the background stops the loop and ends the session without recording
+  a departure. Returning resumes an awake kiosk; a fresh launch still needs the
+  manual wake-up.
+- After an audio interruption or media-services reset the audio unit is rebuilt.
+  A recorded clip not finished 3 seconds after its own duration counts as failed.
+- If a new visitor's recorded opening fails, the live conversation still opens.
+  Face enrollment is refused for that visit because the face-feature explanation
+  was not heard, and no calendar task is marked done for unplayed audio.
+- Authorization-required still opens device setup and is never retried.
+
+## Owner amendment — 2026-12-18 (Preview setup and enrollment farewell)
+
+For TestFlight builds targeting Preview, a configured default device token may
+initialize a previously unconfigured Keychain namespace once. Preserve valid
+stored credentials across upgrades. A confirmed reset or broker rejection
+requires manual setup, even after relaunch. Storage errors must never trigger
+a replacement. Production has no automatic provisioning.
+
+In Gemini enrollment-only sessions, keep the 10-second initial silence limit
+and 30-second interaction limit from microphone handoff. A successful local
+enrollment switches to a separate farewell window immediately, including time
+spent sending the tool result. Allow up to 5 seconds for the first audio, then
+up to 12 seconds for playback. Close on actual playback completion or clear
+active output on forced closure. Repeated events cannot renew either deadline.
+Speech already playing when enrollment commits is not the farewell: within the
+12-second limit, its end (or interruption) starts the 5-second first-audio wait.
+
+Birthday celebration runs at most once per member per day, even without audio.
+In `[暫停語音]` mode, birthday, reminder, and broadcast subtitles/cards also show
+once per day; otherwise they accompany the still-unplayed voice directive.
+
 ## Owner amendment — 2026-12-02 (Member profile metadata & calendar disambiguation)
 
 Enrolled member profiles retain their immutable internal UUID `MemberID` and

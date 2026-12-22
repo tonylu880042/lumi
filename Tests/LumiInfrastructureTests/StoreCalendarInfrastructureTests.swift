@@ -263,6 +263,84 @@ struct StoreCalendarInfrastructureTests {
         #expect(await transportFactory.makeCount == 0)
         await adapter.stop()
     }
+
+    @Test("RecordedGreetingCoordinator and GeminiLiveAdapter report only calendar directives whose cached audio actually played")
+    func reportsOnlyPlayedCalendarDirectivesWhenSomeAudioIsMissing() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lumi-cal-played-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let tts = MockCalendarTTSSource(wavData: Self.makeSampleWAVData())
+        let cache = PersonalizedGreetingVoiceCache(directoryURL: dir, ttsSource: tts)
+        // Warm ONLY the member greeting and store broadcast; leave memberReminder uncached!
+        await cache.warm(spokenLabel: "小美", weeklyCount: 3)
+        let now = Date()
+        let broadcastTask = StoreCalendarTask(
+            id: "b1",
+            eventIdentifier: "b1",
+            tag: .broadcast,
+            sanitizedNotes: "記得多補充水分喔！",
+            startDate: now.addingTimeInterval(-60),
+            endDate: now.addingTimeInterval(3600),
+            isAllDay: false
+        )
+        await cache.warmCalendarAudio(tasks: [broadcastTask])
+
+        let recorder = RecordingVoicePlayer()
+        let coordinator = RecordedGreetingCoordinator(
+            playback: RecordedVoicePlayback(player: recorder),
+            vitalityProvider: { .happy },
+            personalizedVoiceCache: cache
+        )
+
+        let directives = VoiceCalendarDirectives(
+            memberReminderMessage: "這句提醒沒有合成快取",
+            storeBroadcastMessage: "記得多補充水分喔！"
+        )
+
+        let played = try await coordinator.playReportingCalendarDirectives(
+            opening: .weeklyArrival(count: 3),
+            spokenLabel: "小美",
+            calendarDirectives: directives
+        )
+        #expect(played == Set<CalendarDirectivePlaybackKind>([.storeBroadcast]))
+
+        let adapter = GeminiLiveAdapter(
+            configuration: GeminiLiveConfiguration(
+                usesExternalGreeting: true,
+                interactionPolicy: .enrollmentOnly
+            ),
+            tokenSource: FailingTokenSource(),
+            transportFactory: SpyForbiddenTransportFactory(),
+            enablesVisitorEnrollmentTools: false,
+            recordedGreeting: coordinator
+        )
+        let stream = await adapter.eventUpdates()
+        let address = try VoiceMemberAddress(spokenLabel: "小美")
+        try await adapter.start(
+            context: .returningMember,
+            direction: .general,
+            memberAddress: address,
+            memoryContext: VoiceMemberMemoryContext(
+                highlight: nil,
+                exerciseMemoryEnabled: false,
+                calendarDirectives: directives
+            )
+        )
+
+        var collected: [VoiceSessionEvent] = []
+        for await event in stream {
+            collected.append(event)
+            if event == .greetingCompleted { break }
+        }
+        #expect(collected == [
+            .assistantOutputStarted,
+            .assistantOutputEnded,
+            .calendarDirectivesPlayed([.storeBroadcast]),
+            .greetingCompleted,
+        ])
+        await adapter.stop()
+    }
 }
 
 private actor SpyDirectiveGreetingPlayer: RecordedGreetingPlayer {

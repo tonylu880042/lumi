@@ -597,10 +597,11 @@ private final class CompositionBuilderRecorder {
     }
 }
 
-private struct InMemoryDeviceAuthorizationStore: DeviceAuthorizationStore {
-    func load() async throws -> DeviceAuthorizationToken? { nil }
+private struct InMemoryDeviceAuthorizationStore: DeviceAuthorizationSetupStore {
+    func setupState() async throws -> DeviceAuthorizationSetupState { .unconfigured }
+    func insertDefaultIfAbsent(_: DeviceAuthorizationToken) async throws -> Bool { false }
     func save(_: DeviceAuthorizationToken) async throws {}
-    func remove() async throws {}
+    func clearAuthorization(_: DeviceAuthorizationClearReason) async throws {}
 }
 
 private struct EmptyDiagnosticLogExportPort: DiagnosticLogExportPort {

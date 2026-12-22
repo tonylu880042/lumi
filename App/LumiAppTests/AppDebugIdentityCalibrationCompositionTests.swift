@@ -78,6 +78,25 @@ struct AppDebugIdentityCalibrationCompositionTests {
         #expect(await monitor.stopCallCount == 1)
     }
 
+    @Test("presence proxy forwards the frames-flowing signal of both waits")
+    func presenceProxyForwardsFramesFlowing() async throws {
+        let signals = FramesSignalCounter()
+        let proxy = AppVisitorPresenceMonitoringPortProxy {
+            FramesReportingPresenceMonitor()
+        }
+
+        try await proxy.waitForVisitor(
+            onGuidanceChange: { _ in },
+            onFramesFlowing: { await signals.increment() }
+        )
+        try await proxy.waitForDeparture(
+            allowsPersonChangeDetection: { false },
+            onFramesFlowing: { await signals.increment() }
+        )
+
+        #expect(await signals.count == 2)
+    }
+
     @Test("stop before first start does not invoke the lazy loader")
     func stopBeforeLoadIsNoOp() async throws {
         let recorder = DebugCalibrationLoaderRecorder()
@@ -1046,6 +1065,31 @@ private actor RecordingDebugIdentityCalibrationPort: IdentityCalibrationPort {
 
 private enum DebugCalibrationMarkerError: Error {
     case marker
+}
+
+private actor FramesSignalCounter {
+    private(set) var count = 0
+    func increment() { count += 1 }
+}
+
+private struct FramesReportingPresenceMonitor: VisitorPresenceMonitoringPort {
+    func waitForVisitor() async throws {}
+    func waitForDeparture() async throws {}
+    func stop() async {}
+
+    func waitForVisitor(
+        onGuidanceChange _: @escaping @Sendable (VisitorPresenceGuidance) async -> Void,
+        onFramesFlowing: @escaping @Sendable () async -> Void
+    ) async throws {
+        await onFramesFlowing()
+    }
+
+    func waitForDeparture(
+        allowsPersonChangeDetection _: @escaping @Sendable () async -> Bool,
+        onFramesFlowing: @escaping @Sendable () async -> Void
+    ) async throws {
+        await onFramesFlowing()
+    }
 }
 
 #endif

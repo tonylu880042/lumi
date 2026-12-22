@@ -212,12 +212,20 @@ public actor PilotVisitorPresenceMonitor: VisitorPresenceMonitoringPort {
     public func waitForVisitor(
         onGuidanceChange: @escaping @Sendable (VisitorPresenceGuidance) async -> Void
     ) async throws {
+        try await waitForVisitor(onGuidanceChange: onGuidanceChange, onFramesFlowing: {})
+    }
+
+    public func waitForVisitor(
+        onGuidanceChange: @escaping @Sendable (VisitorPresenceGuidance) async -> Void,
+        onFramesFlowing: @escaping @Sendable () async -> Void
+    ) async throws {
         let context = RecognitionTimingContext(emitStageLogs: false)
         let pollInterval = arrivalPollInterval
         let maskedConfirmationRequired = 2
         try await runCameraOperation(.arrival) { [source] in
             var consecutiveMaskedCount = 0
             var activeGuidance: VisitorPresenceGuidance = .none
+            var framesReported = false
             do {
                 while true {
                     try Task.checkCancellation()
@@ -230,6 +238,10 @@ public actor PilotVisitorPresenceMonitor: VisitorPresenceMonitoringPort {
                             .presenceProbe, started.duration(to: .now)
                         )
                         return result
+                    }
+                    if !framesReported {
+                        framesReported = true
+                        await onFramesFlowing()
                     }
                     switch outcome {
                     case .usableFace:
@@ -280,6 +292,16 @@ public actor PilotVisitorPresenceMonitor: VisitorPresenceMonitoringPort {
     public func waitForDeparture(
         allowsPersonChangeDetection: @escaping @Sendable () async -> Bool
     ) async throws {
+        try await waitForDeparture(
+            allowsPersonChangeDetection: allowsPersonChangeDetection,
+            onFramesFlowing: {}
+        )
+    }
+
+    public func waitForDeparture(
+        allowsPersonChangeDetection: @escaping @Sendable () async -> Bool,
+        onFramesFlowing: @escaping @Sendable () async -> Void
+    ) async throws {
         let clock = self.clock
         let absenceDuration = departureAbsenceDuration
         let pollInterval = departurePollInterval
@@ -291,6 +313,12 @@ public actor PilotVisitorPresenceMonitor: VisitorPresenceMonitoringPort {
                 var absenceStartedAt: Duration?
                 var lastIdentityProbeAt: Duration?
                 var consecutiveDifferentPersonCount = 0
+                var framesReported = false
+                func reportFrames() async {
+                    guard !framesReported else { return }
+                    framesReported = true
+                    await onFramesFlowing()
+                }
                 while true {
                     try Task.checkCancellation()
                     let canCheckPersonChange = await allowsPersonChangeDetection()
@@ -316,6 +344,7 @@ public actor PilotVisitorPresenceMonitor: VisitorPresenceMonitoringPort {
                         let probe = try await source.probeActiveVisitorIdentity(
                             differentPersonThreshold: similarityThreshold
                         )
+                        await reportFrames()
                         switch probe {
                         case .samePerson:
                             absenceStartedAt = nil
@@ -341,6 +370,7 @@ public actor PilotVisitorPresenceMonitor: VisitorPresenceMonitoringPort {
                         }
                     } else {
                         let hasUsableFace = try await source.captureUsableFace()
+                        await reportFrames()
                         if hasUsableFace {
                             if absenceStartedAt != nil {
                                 // A face returned after a brief (< 3 s) gap; probe
@@ -401,6 +431,9 @@ public actor PilotVisitorPresenceMonitor: VisitorPresenceMonitoringPort {
                 throw CancellationError()
             }
             diagnosticSink(kind.cameraStartFailed)
+            if error as? IdentityCalibrationError == .cameraPermissionDenied {
+                throw VisitorPresenceMonitoringError.cameraPermissionDenied
+            }
             throw VisitorPresenceMonitoringError.failed
         }
 

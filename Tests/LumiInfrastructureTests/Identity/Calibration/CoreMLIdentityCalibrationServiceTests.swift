@@ -176,6 +176,20 @@ struct CoreMLIdentityCalibrationServiceTests {
         await service.stopCamera()
     }
 
+    @Test("denied or restricted camera access stays distinct from other start failures", arguments: [
+        CameraCaptureAdapterError.permissionDenied, .permissionRestricted,
+    ])
+    func startCameraReportsPermission(error: CameraCaptureAdapterError) async throws {
+        let service = CoreMLIdentityCalibrationService(
+            frameSource: FailingStartCalibrationFrameSource(error: error),
+            embeddingPipeline: RecordingCalibrationEmbeddingPipeline(.success(try makeEmbedding(axis: 0))),
+            store: RecordingCalibrationStore()
+        )
+        await #expect(throws: IdentityCalibrationError.cameraPermissionDenied) {
+            try await service.startCamera()
+        }
+    }
+
     @Test("stopping concrete camera source cancels its pending fresh frame")
     func concreteFrameSourceStopCancelsPendingFrame() async throws {
         let adapter = BufferedCameraAdapter()
@@ -1409,6 +1423,13 @@ private final class IdentityFactoryDiagnosticRecorder: @unchecked Sendable {
         defer { lock.unlock() }
         storage.append(event)
     }
+}
+
+private struct FailingStartCalibrationFrameSource: IdentityCalibrationFrameSource {
+    let error: CameraCaptureAdapterError
+    func start() async throws { throw error }
+    func stop() async {}
+    func nextFrame() async throws -> CameraFrame { throw error }
 }
 
 private actor StalledCalibrationFrameSource: IdentityCalibrationFrameSource {

@@ -479,7 +479,7 @@ struct AppCompositionFactory {
                 identityEnrollmentSummary: identityServiceLoader,
                 calendarAutomationModel: calendarAutomationModel,
                 onAuthorizationRequired: {
-                    setupModel.authorizationInvalidated()
+                    await setupModel.authorizationInvalidated()
                 }
             )
 #if LUMI_LIVE
@@ -542,7 +542,7 @@ struct AppCompositionFactory {
                 voiceSimulationControls: nil,
                 storeArrivalVitalityService: storeArrivalVitalityService,
                 onAuthorizationRequired: {
-                    setupModel.authorizationInvalidated()
+                    await setupModel.authorizationInvalidated()
                 }
             )
             let memberMemoryManagementModel: MemberMemoryManagementModel? = nil

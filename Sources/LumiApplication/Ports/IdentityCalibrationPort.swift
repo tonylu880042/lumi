@@ -15,6 +15,7 @@ public enum IdentityCalibrationError:
 {
     case failed
     case stalled
+    case cameraPermissionDenied
 
     public var description: String {
         "Identity calibration failed."

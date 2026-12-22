@@ -220,8 +220,9 @@ final class SessionSimulationModel: ObservableObject {
     private let storeArrivalVitalityService: StoreArrivalVitalityService?
     private let identityEnrollmentSummary: (any IdentityEnrollmentSummaryPort)?
     private let calendarAutomationModel: CalendarAutomationModel?
-    private let onAuthorizationRequired: @MainActor () -> Void
+    private let onAuthorizationRequired: @MainActor () async -> Void
     private let rearmDelay: Duration
+    private let retryDelays: [Duration]
     private let onContinuousExperienceDiagnostic:
         @MainActor (ContinuousExperienceDiagnostic) -> Void
     private let mapper: AvatarStateMapper
@@ -244,6 +245,26 @@ final class SessionSimulationModel: ObservableObject {
         }
     }()
 
+    nonisolated static let defaultRetryDelays: [Duration] = [
+        .seconds(2), .seconds(5), .seconds(10), .seconds(30),
+    ]
+
+    nonisolated static func retryDelay(
+        afterFailure count: Int,
+        delays: [Duration]
+    ) -> Duration {
+        guard !delays.isEmpty else { return .zero }
+        return delays[min(max(count, 1), delays.count) - 1]
+    }
+
+    /// The loop fault currently on screen. It stays until the stage that
+    /// raised it works again, whatever the session does meanwhile.
+    private struct ContinuousFault {
+        let stage: ContinuousExperienceStage
+        let message: String
+        let clearsWhenFramesFlow: Bool
+    }
+
     private static let maxPendingRequestYields = 128
     private static let continuousExperienceLogger = Logger(
         subsystem: "com.curves.lumi",
@@ -261,7 +282,13 @@ final class SessionSimulationModel: ObservableObject {
     private var continuousExperienceTeardownGeneration: UInt64 = 0
     private var actionGeneration: UInt64 = 0
     private var continuousExperienceGeneration: UInt64 = 0
-    private var retryDepartureAfterStall = false
+    /// A departure monitor failed: the next loop goes back to the same visit.
+    private var isDepartureInterrupted = false
+    private var continuousFault: ContinuousFault?
+    private var consecutiveFailures: [ContinuousExperienceStage: Int] = [:]
+    private var isInBackground = false
+    private var lifecycleGeneration: UInt64 = 0
+    private var backgroundShutdownTask: Task<Void, Never>?
     private var isWaitingForDeparture = false
     private var manualRearmRequested = false
 
@@ -278,13 +305,15 @@ final class SessionSimulationModel: ObservableObject {
         calendarAutomationModel: CalendarAutomationModel? = nil,
         mapper: AvatarStateMapper = AvatarStateMapper(),
         eventMapper: AvatarEventCommandMapper = AvatarEventCommandMapper(),
-        onAuthorizationRequired: @escaping @MainActor () -> Void = {},
+        onAuthorizationRequired: @escaping @MainActor () async -> Void = {},
         rearmDelay: Duration = .seconds(30),
+        retryDelays: [Duration] = SessionSimulationModel.defaultRetryDelays,
         onContinuousExperienceDiagnostic: @escaping @MainActor
             (ContinuousExperienceDiagnostic) -> Void =
                 SessionSimulationModel.logContinuousExperienceDiagnostic
     ) {
         self.rearmDelay = rearmDelay
+        self.retryDelays = retryDelays
         self.coordinator = coordinator
         self.hardware = hardware
         self.manualIdentity = manualIdentity
@@ -312,7 +341,7 @@ final class SessionSimulationModel: ObservableObject {
         voiceSimulationControls: VoiceSimulationControls? = nil,
         mapper: AvatarStateMapper = AvatarStateMapper(),
         eventMapper: AvatarEventCommandMapper = AvatarEventCommandMapper(),
-        onAuthorizationRequired: @escaping @MainActor () -> Void = {},
+        onAuthorizationRequired: @escaping @MainActor () async -> Void = {},
         onContinuousExperienceDiagnostic: @escaping @MainActor
             (ContinuousExperienceDiagnostic) -> Void =
                 SessionSimulationModel.logContinuousExperienceDiagnostic
@@ -343,8 +372,9 @@ final class SessionSimulationModel: ObservableObject {
         calendarAutomationModel: CalendarAutomationModel? = nil,
         mapper: AvatarStateMapper = AvatarStateMapper(),
         eventMapper: AvatarEventCommandMapper = AvatarEventCommandMapper(),
-        onAuthorizationRequired: @escaping @MainActor () -> Void = {},
+        onAuthorizationRequired: @escaping @MainActor () async -> Void = {},
         rearmDelay: Duration = .seconds(30),
+        retryDelays: [Duration] = SessionSimulationModel.defaultRetryDelays,
         onContinuousExperienceDiagnostic: @escaping @MainActor
             (ContinuousExperienceDiagnostic) -> Void =
                 SessionSimulationModel.logContinuousExperienceDiagnostic
@@ -363,6 +393,7 @@ final class SessionSimulationModel: ObservableObject {
             eventMapper: eventMapper,
             onAuthorizationRequired: onAuthorizationRequired,
             rearmDelay: rearmDelay,
+            retryDelays: retryDelays,
             onContinuousExperienceDiagnostic: onContinuousExperienceDiagnostic
         )
     }
@@ -376,7 +407,7 @@ final class SessionSimulationModel: ObservableObject {
         voice: MockVoiceSessionPort,
         mapper: AvatarStateMapper = AvatarStateMapper(),
         eventMapper: AvatarEventCommandMapper = AvatarEventCommandMapper(),
-        onAuthorizationRequired: @escaping @MainActor () -> Void = {}
+        onAuthorizationRequired: @escaping @MainActor () async -> Void = {}
     ) {
         self.init(
             coordinator: coordinator,
@@ -479,7 +510,10 @@ final class SessionSimulationModel: ObservableObject {
         }
         isAwake = true
         isWakingUp = false
-        if supportsContinuousExperience {
+        if isInBackground {
+            // Backgrounded while pre-warming: release the warmed voice again.
+            await enterBackground().value
+        } else if supportsContinuousExperience {
             startContinuousExperience()
         }
     }
@@ -489,15 +523,16 @@ final class SessionSimulationModel: ObservableObject {
     /// before another welcome can be armed.
     func startContinuousExperience() {
         guard supportsContinuousExperience, continuousExperienceTask == nil,
+              !isInBackground,
               let visitorPresenceMonitor else { return }
 
         isAwake = true
+        resetContinuousFaults()
         errorMessage = nil
         isContinuousExperienceRunning = true
         continuousExperienceGeneration &+= 1
         let acceptedGeneration = continuousExperienceGeneration
-        let resumesDeparture = retryDepartureAfterStall && assistantState != .idle
-        retryDepartureAfterStall = false
+        let resumesDeparture = consumeInterruptedDeparture()
         startVitalityRefresh(generation: acceptedGeneration)
         let predecessor = continuousExperienceTeardownTask
         continuousExperienceTask = Task { [weak self, storeArrivalVitalityService] in
@@ -527,35 +562,44 @@ final class SessionSimulationModel: ObservableObject {
                             .waitForArrival,
                             record: recordDiagnostic
                         ) {
-                            try await visitorPresenceMonitor.waitForVisitor { [weak self] guidance in
-                                await MainActor.run {
-                                    guard let self,
-                                          self.continuousExperienceGeneration == acceptedGeneration else {
-                                        return
+                            try await visitorPresenceMonitor.waitForVisitor(
+                                onGuidanceChange: { [weak self] guidance in
+                                    await MainActor.run { [weak self] in
+                                        guard let self,
+                                              self.continuousExperienceGeneration == acceptedGeneration else {
+                                            return
+                                        }
+                                        self.visitorPresenceGuidance = guidance
                                     }
-                                    self.visitorPresenceGuidance = guidance
+                                },
+                                onFramesFlowing: { [weak self] in
+                                    await self?.cameraFramesFlowed(generation: acceptedGeneration)
                                 }
-                            }
+                            )
                         }
                         self?.visitorPresenceGuidance = .none
                     } catch is CancellationError {
                         self?.visitorPresenceGuidance = .none
                         break
-                    } catch VisitorPresenceMonitoringError.stalled {
+                    } catch {
                         self?.visitorPresenceGuidance = .none
                         guard !Task.isCancelled else { break }
                         self?.recordContinuousExperienceDiagnostic(.stageFailed(.waitForArrival))
                         await visitorPresenceMonitor.stop()
-                        guard let self, self.continuousExperienceGeneration == acceptedGeneration else { break }
-                        self.errorMessage = "自動辨識暫時無法使用，請再試一次。"
-                        break
-                    } catch {
-                        guard !Task.isCancelled else { break }
-                        self?.recordContinuousExperienceDiagnostic(.stageFailed(.waitForArrival))
-                        await visitorPresenceMonitor.stop()
-                        try? await Task.sleep(for: .seconds(1))
+                        let failure = error as? VisitorPresenceMonitoringError
+                        let isDenied = failure == .cameraPermissionDenied
+                        guard let delay = self?.registerFailure(
+                            at: .waitForArrival,
+                            message: isDenied
+                                ? Self.cameraPermissionMessage
+                                : Self.automaticFailureMessage,
+                            showsAtOnce: isDenied || failure == .stalled,
+                            clearsWhenFramesFlow: true,
+                            generation: acceptedGeneration
+                        ), await Self.backOff(delay) else { break }
                         continue
                     }
+                    self?.cameraFramesFlowed(generation: acceptedGeneration)
                     guard !Task.isCancelled else { break }
 
                     if let vitalityService = storeArrivalVitalityService {
@@ -568,41 +612,41 @@ final class SessionSimulationModel: ObservableObject {
                     self?.recordContinuousExperienceDiagnostic(.stageStarted(stage))
                     guard self != nil else { break }
 
+                    let welcomeFailure: (
+                        message: String, showsAtOnce: Bool, clearsWhenFramesFlow: Bool
+                    )?
                     do {
-                        try await self?.runAutomaticWelcome(
+                        let didWelcome = try await self?.runAutomaticWelcome(
                             recordDiagnostic: recordDiagnostic
                         )
+                        if didWelcome == true {
+                            self?.stageSucceeded(.welcomeIdentityAndVoice)
+                        }
+                        welcomeFailure = nil
                     } catch is CancellationError {
                         break
                     } catch IdentityRecognitionError.cameraStalled {
-                        guard !Task.isCancelled else { break }
-                        self?.recordContinuousExperienceDiagnostic(.stageFailed(.welcomeIdentityAndVoice))
-                        if self?.canEndSession == true {
-                            try? await self?.finishAutomaticVisit()
-                        }
-                        await visitorPresenceMonitor.stop()
-                        guard let self, self.continuousExperienceGeneration == acceptedGeneration else { break }
-                        self.errorMessage = "自動辨識暫時無法使用，請再試一次。"
-                        break
+                        welcomeFailure = (Self.automaticFailureMessage, true, true)
                     } catch OpenAIRealtimeAdapterError.startTimedOut,
                             GeminiLiveAdapterError.startTimedOut {
-                        guard !Task.isCancelled else { break }
-                        self?.recordContinuousExperienceDiagnostic(.stageFailed(.welcomeIdentityAndVoice))
-                        if self?.canEndSession == true {
-                            try? await self?.finishAutomaticVisit()
-                        }
-                        await visitorPresenceMonitor.stop()
-                        guard let self, self.continuousExperienceGeneration == acceptedGeneration else { break }
-                        self.errorMessage = Self.voiceStartErrorMessage
-                        break
+                        welcomeFailure = (Self.voiceStartErrorMessage, true, false)
                     } catch {
+                        welcomeFailure = (Self.automaticFailureMessage, false, false)
+                    }
+                    if let welcomeFailure {
                         guard !Task.isCancelled else { break }
                         self?.recordContinuousExperienceDiagnostic(.stageFailed(.welcomeIdentityAndVoice))
                         if self?.canEndSession == true {
                             try? await self?.finishAutomaticVisit()
                         }
                         await visitorPresenceMonitor.stop()
-                        try? await Task.sleep(for: .seconds(1))
+                        guard let delay = self?.registerFailure(
+                            at: .welcomeIdentityAndVoice,
+                            message: welcomeFailure.message,
+                            showsAtOnce: welcomeFailure.showsAtOnce,
+                            clearsWhenFramesFlow: welcomeFailure.clearsWhenFramesFlow,
+                            generation: acceptedGeneration
+                        ), await Self.backOff(delay) else { break }
                         continue
                     }
                     guard !Task.isCancelled else { break }
@@ -615,6 +659,7 @@ final class SessionSimulationModel: ObservableObject {
                     try await self?.waitForDepartureAndRefreshVitality(
                         monitor: visitorPresenceMonitor,
                         service: storeArrivalVitalityService,
+                        generation: acceptedGeneration,
                         recordDiagnostic: recordDiagnostic
                     )
                 } catch is CancellationError {
@@ -623,14 +668,21 @@ final class SessionSimulationModel: ObservableObject {
                     guard !Task.isCancelled else { break }
                     self?.recordContinuousExperienceDiagnostic(.stageFailed(stage))
                     await visitorPresenceMonitor.stop()
-                    guard let self,
-                          self.continuousExperienceGeneration == acceptedGeneration else {
-                        break
-                    }
-                    self.retryDepartureAfterStall =
-                        (error as? VisitorPresenceMonitoringError) == .stalled
-                    self.errorMessage = "自動辨識暫時無法使用，請再試一次。"
-                    break
+                    // Never a departure: the conversation stays as it is.
+                    self?.isDepartureInterrupted = true
+                    let isDenied = (error as? VisitorPresenceMonitoringError)
+                        == .cameraPermissionDenied
+                    guard let delay = self?.registerFailure(
+                        at: .waitForDeparture,
+                        message: isDenied
+                            ? Self.cameraPermissionMessage
+                            : Self.automaticFailureMessage,
+                        showsAtOnce: true,
+                        clearsWhenFramesFlow: true,
+                        generation: acceptedGeneration
+                    ), await Self.backOff(delay) else { break }
+                    resumeDeparture = self?.consumeInterruptedDeparture() ?? false
+                    continue
                 }
                 guard !Task.isCancelled else { break }
 
@@ -644,13 +696,24 @@ final class SessionSimulationModel: ObservableObject {
                         guard let self else { throw CancellationError() }
                         try await self.finishAutomaticVisit()
                     }
+                    self?.stageSucceeded(.finishSession)
                 } catch is CancellationError {
                     break
                 } catch {
                     guard !Task.isCancelled else { break }
                     self?.recordContinuousExperienceDiagnostic(.stageFailed(.finishSession))
                     await visitorPresenceMonitor.stop()
-                    try? await Task.sleep(for: .seconds(1))
+                    guard let delay = self?.registerFailure(
+                        at: .finishSession,
+                        message: Self.automaticFailureMessage,
+                        showsAtOnce: false,
+                        clearsWhenFramesFlow: false,
+                        generation: acceptedGeneration
+                    ), await Self.backOff(delay) else { break }
+                    // Retry this visit's end; a new arrival cannot be greeted
+                    // until the old session is over.
+                    self?.isDepartureInterrupted = true
+                    resumeDeparture = self?.consumeInterruptedDeparture() ?? false
                     continue
                 }
             }
@@ -660,6 +723,67 @@ final class SessionSimulationModel: ObservableObject {
             }
             self?.finishContinuousExperience(generation: acceptedGeneration)
         }
+    }
+
+    /// Counts one consecutive failure of `stage`, shows it when due, and
+    /// returns the wait before the automatic retry.
+    private func registerFailure(
+        at stage: ContinuousExperienceStage,
+        message: String,
+        showsAtOnce: Bool,
+        clearsWhenFramesFlow: Bool,
+        generation: UInt64
+    ) -> Duration? {
+        guard continuousExperienceGeneration == generation else { return nil }
+        let count = consecutiveFailures[stage, default: 0] + 1
+        consecutiveFailures[stage] = count
+        if showsAtOnce || count >= 3 {
+            continuousFault = ContinuousFault(
+                stage: stage,
+                message: message,
+                clearsWhenFramesFlow: clearsWhenFramesFlow
+            )
+            errorMessage = message
+        }
+        return Self.retryDelay(afterFailure: count, delays: retryDelays)
+    }
+
+    /// False when the loop was cancelled during the wait.
+    private static func backOff(_ delay: Duration) async -> Bool {
+        (try? await Task.sleep(for: delay)) != nil
+    }
+
+    private func stageSucceeded(_ stage: ContinuousExperienceStage) {
+        consecutiveFailures[stage] = nil
+        if continuousFault?.stage == stage {
+            clearContinuousFault()
+        }
+    }
+
+    private func cameraFramesFlowed(generation: UInt64) {
+        guard continuousExperienceGeneration == generation else { return }
+        consecutiveFailures[.waitForArrival] = nil
+        consecutiveFailures[.waitForDeparture] = nil
+        if continuousFault?.clearsWhenFramesFlow == true {
+            clearContinuousFault()
+        }
+    }
+
+    private func clearContinuousFault() {
+        continuousFault = nil
+        errorMessage = nil
+    }
+
+    private func resetContinuousFaults() {
+        consecutiveFailures = [:]
+        if continuousFault != nil {
+            clearContinuousFault()
+        }
+    }
+
+    private func consumeInterruptedDeparture() -> Bool {
+        defer { isDepartureInterrupted = false }
+        return isDepartureInterrupted && assistantState != .idle
     }
 
     private func recordContinuousExperienceDiagnostic(
@@ -730,6 +854,7 @@ final class SessionSimulationModel: ObservableObject {
         continuousExperienceGeneration &+= 1
         isContinuousExperienceRunning = false
         visitorPresenceGuidance = .none
+        resetContinuousFaults()
         vitalityRefreshTask?.cancel()
         vitalityRefreshTask = nil
         guard continuousExperienceTask != nil else { return }
@@ -828,6 +953,51 @@ final class SessionSimulationModel: ObservableObject {
         }
     }
 
+    /// iOS is about to suspend the app: the camera, audio unit and provider
+    /// socket cannot survive that, so stop the loop and end the session without
+    /// a departure. Synchronous bookkeeping keeps quick phase flips ordered.
+    @discardableResult
+    func enterBackground() -> Task<Void, Never> {
+        guard supportsContinuousExperience else { return Task {} }
+        isInBackground = true
+        lifecycleGeneration &+= 1
+        stopContinuousExperience()
+        let predecessor = backgroundShutdownTask
+        let shutdown = Task { [weak self] in
+            await predecessor?.value
+            await self?.endSessionForBackground()
+        }
+        backgroundShutdownTask = shutdown
+        return shutdown
+    }
+
+    /// Resumes an awake kiosk once the background shutdown has finished. The
+    /// settings sheet resumes by itself when it is dismissed.
+    @discardableResult
+    func returnToForeground(isHomeSettingsPresented: Bool) -> Task<Void, Never> {
+        guard isInBackground else { return Task {} }
+        isInBackground = false
+        lifecycleGeneration &+= 1
+        let acceptedGeneration = lifecycleGeneration
+        let shutdown = backgroundShutdownTask
+        return Task { [weak self] in
+            await shutdown?.value
+            guard let self,
+                  self.lifecycleGeneration == acceptedGeneration,
+                  !isHomeSettingsPresented else { return }
+            await self.resumeContinuousExperienceIfAwake()
+        }
+    }
+
+    private func endSessionForBackground() async {
+        // An end already in flight owns the return-home transaction.
+        if isEndSessionPending {
+            await actionTask?.value
+        }
+        _ = await prepareForMemberMemoryMutation()
+        receive(await coordinator.state)
+    }
+
     private func scheduleContinuousExperienceTeardown(
         monitor: any VisitorPresenceMonitoringPort,
         activeTask: Task<Void, Never>? = nil
@@ -865,6 +1035,7 @@ final class SessionSimulationModel: ObservableObject {
     private func waitForDepartureAndRefreshVitality(
         monitor: any VisitorPresenceMonitoringPort,
         service: StoreArrivalVitalityService?,
+        generation: UInt64,
         recordDiagnostic:
             @MainActor (ContinuousExperienceDiagnostic) -> Void
     ) async throws {
@@ -876,12 +1047,18 @@ final class SessionSimulationModel: ObservableObject {
             .waitForDeparture,
             record: recordDiagnostic
         ) {
-            try await withThrowingTaskGroup(of: RearmReason?.self) { group in
+            let onFramesFlowing: @Sendable () async -> Void = { [weak self] in
+                await self?.cameraFramesFlowed(generation: generation)
+            }
+            return try await withThrowingTaskGroup(of: RearmReason?.self) { group in
                 let coordinator = self.coordinator
                 group.addTask {
-                    try await monitor.waitForDeparture {
-                        await coordinator.canEndWithoutTruncatingVoice
-                    }
+                    try await monitor.waitForDeparture(
+                        allowsPersonChangeDetection: {
+                            await coordinator.canEndWithoutTruncatingVoice
+                        },
+                        onFramesFlowing: onFramesFlowing
+                    )
                     return nil
                 }
                 group.addTask { @MainActor [weak self] in
@@ -1001,11 +1178,12 @@ final class SessionSimulationModel: ObservableObject {
         }
     }
 
+    /// Returns false when a session is still active and nothing was done.
     private func runAutomaticWelcome(
         recordDiagnostic:
             @MainActor (ContinuousExperienceDiagnostic) -> Void
-    ) async throws {
-        guard assistantState == .idle else { return }
+    ) async throws -> Bool {
+        guard assistantState == .idle else { return false }
 
         let shouldPrewarmVoice = calendarAutomationModel?.isSilentModeActive != true
         let prewarmTask: Task<Void, Never>? = shouldPrewarmVoice
@@ -1059,7 +1237,7 @@ final class SessionSimulationModel: ObservableObject {
                 return try await coordinator.startVoiceSession(direction: .general)
             } catch let error as VoiceSessionAuthorizationError {
                 guard error == .authorizationRequired else { throw error }
-                onAuthorizationRequired()
+                await onAuthorizationRequired()
                 throw CancellationError()
             }
         }
@@ -1075,24 +1253,22 @@ final class SessionSimulationModel: ObservableObject {
         } else if calendarResolution.voiceDirectives.isTrialDay {
             visitorGreeting = "歡迎參加 Curves 體驗日！"
         }
+        return true
     }
 
     private func finishAutomaticVisit() async throws {
         guard canEndSession else { return }
-        let updates = await coordinator.stateUpdates()
         // Face presence is required for interaction: once continuous absence or
         // person change is confirmed, immediately stop active voice and return idle.
         endSession(cause: .visitorLeft, protectsVoiceOutput: false)
         await hardware.completeCurrentOrNextReturnHome()
 
-        for await state in updates {
-            try Task.checkCancellation()
-            if state == .idle {
-                receive(state)
-                return
-            }
-        }
-        throw VisitorPresenceMonitoringError.failed
+        // Wait for the end action itself: a failed end never publishes idle.
+        await actionTask?.value
+        try Task.checkCancellation()
+        let state = await coordinator.state
+        guard state == .idle else { throw VisitorPresenceMonitoringError.failed }
+        receive(state)
     }
 
     /// The Simulator exposes each lifecycle event as an explicit action. A
@@ -1334,7 +1510,7 @@ final class SessionSimulationModel: ObservableObject {
                                 self?.finishAction(operationID)
                                 return
                             }
-                            self?.onAuthorizationRequired()
+                            await self?.onAuthorizationRequired()
                             self?.finishAction(operationID)
                             return
                         }
@@ -1372,7 +1548,7 @@ final class SessionSimulationModel: ObservableObject {
                         self?.finishAction(operationID)
                         return
                     }
-                    self?.onAuthorizationRequired()
+                    await self?.onAuthorizationRequired()
                     self?.finishAction(operationID)
                 } catch is CancellationError {
                     startTask.cancel()
@@ -1404,7 +1580,7 @@ final class SessionSimulationModel: ObservableObject {
                     self?.finishAction(operationID)
                     return
                 }
-                self?.onAuthorizationRequired()
+                await self?.onAuthorizationRequired()
                 self?.finishAction(operationID)
             } catch is CancellationError {
                 self?.finishAction(operationID)
@@ -1585,7 +1761,7 @@ final class SessionSimulationModel: ObservableObject {
             for await _ in updates {
                 guard !Task.isCancelled else { return }
                 guard let self else { return }
-                self.onAuthorizationRequired()
+                await self.onAuthorizationRequired()
             }
         }
     }
@@ -1618,7 +1794,7 @@ final class SessionSimulationModel: ObservableObject {
 
         if state == .idle, previousState != .idle {
             visitorGreeting = nil
-            errorMessage = nil
+            errorMessage = continuousFault?.message
             pendingAvatarEvent = nil
             calendarAutomationModel?.clearVisitBanners()
         }
@@ -1677,7 +1853,7 @@ final class SessionSimulationModel: ObservableObject {
         actionGeneration &+= 1
         actionTask?.cancel()
         pendingAction = action
-        errorMessage = nil
+        errorMessage = continuousFault?.message
         return actionGeneration
     }
 
@@ -1688,7 +1864,7 @@ final class SessionSimulationModel: ObservableObject {
     private func beginEndAction(_ action: PendingAction) -> UInt64 {
         actionGeneration &+= 1
         pendingAction = action
-        errorMessage = nil
+        errorMessage = continuousFault?.message
         return actionGeneration
     }
 
@@ -1742,6 +1918,8 @@ final class SessionSimulationModel: ObservableObject {
         }
     }
 
+    private static let automaticFailureMessage = "自動辨識暫時無法使用，請再試一次。"
+    private static let cameraPermissionMessage = "請到「設定」開啟 Lumi 的相機權限。"
     private static let voiceStartErrorMessage = "語音啟動失敗，請再試一次。"
     private static let voiceRetryErrorMessage = "語音發生問題，請再試一次。"
     private static let returnHomeErrorMessage = "無法回到原位，請再試一次。"

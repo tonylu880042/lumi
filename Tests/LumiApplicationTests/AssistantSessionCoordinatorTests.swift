@@ -2092,6 +2092,114 @@ struct AssistantSessionCoordinatorTests {
         for _ in 0 ..< 64 { await Task.yield() }
         #expect(await committedBatches.batches == [pendingKeys])
     }
+
+    @Test("coordinator commits only calendar execution keys whose directive actually played")
+    func commitsOnlyPlayedCalendarExecutionKeysWhenSomeAnnouncementsAreMissing() async throws {
+        let memberID = try MemberID(rawValue: "member-sherry")
+        let hardware = TestHardware()
+        let identity = TestIdentity()
+        let voice = TestVoice()
+        let committedBatches = CalendarCommitRecorder()
+
+        let reminderKey = "memberReminder:member-sherry:2026-12-02"
+        let broadcastKey = "broadcast:member-sherry:2026-12-02"
+        let resolution = StoreCalendarVisitResolution(
+            voiceDirectives: VoiceCalendarDirectives(
+                memberReminderMessage: "記得報名女神比賽喔！",
+                storeBroadcastMessage: "今天有免費體驗活動！"
+            ),
+            triggersCelebrationEvent: false,
+            showsTrialCoachNotifyButton: false,
+            showsMemberCoachReminderCard: true,
+            birthdaySubtitle: nil,
+            memberReminderSubtitle: "記得報名女神比賽喔！",
+            storeBroadcastSubtitle: "今天有免費體驗活動！",
+            pendingExecutionKeys: [reminderKey, broadcastKey],
+            pendingExecutionKeysByKind: [
+                .memberReminder: reminderKey,
+                .storeBroadcast: broadcastKey,
+            ]
+        )
+
+        let coordinator = AssistantSessionCoordinator(
+            hardware: hardware,
+            identity: identity,
+            voice: voice,
+            calendarVisitResolver: { _, _ in resolution },
+            calendarVisitExecutionCommitter: { keys in
+                await committedBatches.record(keys)
+            }
+        )
+
+        // 1. Only storeBroadcast audio was cached and played -> MUST commit only broadcastKey!
+        try await enterSpeaking(
+            coordinator: coordinator,
+            hardware: hardware,
+            identity: identity,
+            voice: voice,
+            result: .known(memberID: memberID, confidence: try RecognitionConfidence(value: 0.95))
+        )
+        await voice.emit(.calendarDirectivesPlayed([.storeBroadcast]))
+        await voice.emit(.greetingCompleted)
+        #expect(await waitUntil { await committedBatches.batches.count == 1 })
+        #expect(await committedBatches.batches == [[broadcastKey]])
+        #expect(try await coordinator.endSession() == .idle)
+
+        // 2. Neither directive clip was cached -> MUST NOT commit anything!
+        try await enterSpeaking(
+            coordinator: coordinator,
+            hardware: hardware,
+            identity: identity,
+            voice: voice,
+            result: .known(memberID: memberID, confidence: try RecognitionConfidence(value: 0.95))
+        )
+        await voice.emit(.calendarDirectivesPlayed([]))
+        await voice.emit(.greetingCompleted)
+        for _ in 0 ..< 64 { await Task.yield() }
+        #expect(await committedBatches.batches == [[broadcastKey]])
+    }
+    @Test("visual execution keys commit on greetingCompleted even when no directive audio played")
+    func visualKeysCommitWithoutPlayedAudio() async throws {
+        let memberID = try MemberID(rawValue: "member-amy")
+        let hardware = TestHardware()
+        let identity = TestIdentity()
+        let voice = TestVoice()
+        let committedBatches = CalendarCommitRecorder()
+        let resolution = StoreCalendarVisitResolution(
+            voiceDirectives: VoiceCalendarDirectives(birthdayGreetingMessage: "生日快樂"),
+            triggersCelebrationEvent: true,
+            showsTrialCoachNotifyButton: false,
+            showsMemberCoachReminderCard: false,
+            birthdaySubtitle: "生日快樂",
+            pendingExecutionKeys: ["birthday"],
+            pendingExecutionKeysByKind: [.birthdayGreeting: "birthday"],
+            pendingVisualExecutionKeys: ["birthday:visual"]
+        )
+        let coordinator = AssistantSessionCoordinator(
+            hardware: hardware,
+            identity: identity,
+            voice: voice,
+            calendarVisitResolver: { _, _ in resolution },
+            calendarVisitExecutionCommitter: { await committedBatches.record($0) }
+        )
+        let known = RecognitionResult.known(
+            memberID: memberID, confidence: try RecognitionConfidence(value: 0.95)
+        )
+
+        try await enterSpeaking(
+            coordinator: coordinator, hardware: hardware, identity: identity, voice: voice, result: known
+        )
+        #expect(try await coordinator.endSession() == .idle)
+        #expect(await committedBatches.batches.isEmpty)
+
+        try await enterSpeaking(
+            coordinator: coordinator, hardware: hardware, identity: identity, voice: voice, result: known
+        )
+        await voice.emit(.calendarDirectivesPlayed([]))
+        await voice.emit(.greetingCompleted)
+        #expect(await waitUntil { await committedBatches.batches.count == 1 })
+        #expect(await committedBatches.batches == [["birthday:visual"]])
+    }
 }
 
 private actor CalendarCommitRecorder {

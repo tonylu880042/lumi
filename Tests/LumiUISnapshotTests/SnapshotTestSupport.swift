@@ -271,11 +271,17 @@ private enum SnapshotError: Error, CustomStringConvertible {
     }
 }
 
-private struct PixelImage {
+struct PixelImage {
     static let allowedChannelDelta = 2
     let width: Int
     let height: Int
     let data: [UInt8]
+
+    init(width: Int, height: Int, data: [UInt8]) {
+        self.width = width
+        self.height = height
+        self.data = data
+    }
 
     init(image: CGImage) throws {
         self.width = image.width
@@ -306,6 +312,8 @@ private struct PixelImage {
         try self.init(image: image)
     }
 
+    /// Compares the avatar rows only. The caption under each tile is system
+    /// text whose rasterisation changes with macOS releases.
     func compare(with other: PixelImage) -> PixelComparison {
         guard width == other.width, height == other.height else {
             return PixelComparison(
@@ -315,9 +323,14 @@ private struct PixelImage {
                 allowedPixels: 0
             )
         }
+        let tileRows = Int(SnapshotLayout.tileHeight * SnapshotLayout.scale)
+        let avatarRows = Int(SnapshotLayout.avatarHeight * SnapshotLayout.scale)
         var differentPixels = 0
+        var comparedPixels = 0
         var maxChannelDelta = 0
         for index in stride(from: 0, to: data.count, by: 4) {
+            guard (index / 4 / width) % tileRows < avatarRows else { continue }
+            comparedPixels += 1
             var pixelDifferent = false
             for channel in 0 ..< 4 {
                 let delta = abs(Int(data[index + channel]) - Int(other.data[index + channel]))
@@ -330,14 +343,14 @@ private struct PixelImage {
         }
         return PixelComparison(
             differentPixels: differentPixels,
-            pixelCount: width * height,
+            pixelCount: comparedPixels,
             maxChannelDelta: maxChannelDelta,
-            allowedPixels: max(8, (width * height) / 10_000)
+            allowedPixels: max(8, comparedPixels / 10_000)
         )
     }
 }
 
-private struct PixelComparison {
+struct PixelComparison {
     let differentPixels: Int
     let pixelCount: Int
     let maxChannelDelta: Int

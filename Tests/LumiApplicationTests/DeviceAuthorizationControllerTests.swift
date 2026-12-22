@@ -185,6 +185,15 @@ struct DeviceAuthorizationControllerTests {
         }
     }
 
+    @Test("status queries never initialize an empty store")
+    func statusIsReadOnly() async throws {
+        let token = try #require(DeviceAuthorizationToken(rawValue: validRawValue))
+        let store = RecordingDeviceAuthorizationStore()
+        let controller = DeviceAuthorizationController(store: store, defaultToken: token)
+        #expect(try await controller.authorizationStatus() == .missing)
+        #expect(await store.saveCallCount == 0)
+    }
+
     @Test("seeds default token when store is empty and reports provisioned")
     func seedsDefaultTokenWhenStoreIsEmpty() async throws {
         let defaultToken = try #require(DeviceAuthorizationToken(rawValue: validRawValue))
@@ -194,7 +203,7 @@ struct DeviceAuthorizationControllerTests {
             defaultToken: defaultToken
         )
 
-        #expect(try await controller.authorizationStatus() == .provisioned)
+        #expect(try await controller.prepareForLaunch() == .provisioned)
         #expect(await store.saveCallCount == 1)
         #expect(await store.storedToken == defaultToken)
     }
@@ -208,30 +217,30 @@ struct DeviceAuthorizationControllerTests {
             defaultToken: defaultToken
         )
 
-        #expect(try await controller.authorizationStatus() == .provisioned)
+        #expect(try await controller.prepareForLaunch() == .provisioned)
         #expect(await store.saveCallCount == 0)
         #expect(await store.storedToken == defaultToken)
     }
 
-    @Test("replaces stale stored token with default token on authorization status check")
-    func replacesStaleTokenWithDefaultToken() async throws {
-        let staleToken = try #require(
+    @Test("preserves a different existing token during authorization status check")
+    func preservesExistingToken() async throws {
+        let existingToken = try #require(
             DeviceAuthorizationToken(rawValue: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
         )
         let defaultToken = try #require(DeviceAuthorizationToken(rawValue: validRawValue))
-        let store = RecordingDeviceAuthorizationStore(token: staleToken)
+        let store = RecordingDeviceAuthorizationStore(token: existingToken)
         let controller = DeviceAuthorizationController(
             store: store,
             defaultToken: defaultToken
         )
 
-        #expect(try await controller.authorizationStatus() == .provisioned)
-        #expect(await store.saveCallCount == 1)
-        #expect(await store.storedToken == defaultToken)
+        #expect(try await controller.prepareForLaunch() == .provisioned)
+        #expect(await store.storedToken == existingToken)
+        #expect(await store.saveCallCount == 0)
     }
 
-    @Test("heals unreadable stored data by saving default token")
-    func healsUnreadableStoreWithDefaultToken() async throws {
+    @Test("unreadable data must not be overwritten by the default")
+    func doesNotOverwriteUnreadableStore() async throws {
         let defaultToken = try #require(DeviceAuthorizationToken(rawValue: validRawValue))
         let store = RecordingDeviceAuthorizationStore()
         await store.setLoadFailure(TestStorageFailure(marker: marker))
@@ -240,9 +249,10 @@ struct DeviceAuthorizationControllerTests {
             defaultToken: defaultToken
         )
 
-        #expect(try await controller.authorizationStatus() == .provisioned)
-        #expect(await store.saveCallCount == 1)
-        #expect(await store.storedToken == defaultToken)
+        await #expect(throws: DeviceAuthorizationControllerError.storageFailure) {
+            _ = try await controller.prepareForLaunch()
+        }
+        #expect(await store.saveCallCount == 0)
     }
 
     @Test("maps default-token save failure to redacted storageFailure")
@@ -256,7 +266,7 @@ struct DeviceAuthorizationControllerTests {
         )
 
         do {
-            _ = try await controller.authorizationStatus()
+            _ = try await controller.prepareForLaunch()
             Issue.record("Expected save failure to be mapped")
         } catch let error as DeviceAuthorizationControllerError {
             #expect(error == .storageFailure)
@@ -265,7 +275,7 @@ struct DeviceAuthorizationControllerTests {
     }
 }
 
-private actor RecordingDeviceAuthorizationStore: DeviceAuthorizationStore {
+private actor RecordingDeviceAuthorizationStore: DeviceAuthorizationSetupStore {
     private(set) var storedToken: DeviceAuthorizationToken?
     private(set) var savedTokens: [DeviceAuthorizationToken] = []
     private(set) var saveCallCount = 0
@@ -280,9 +290,18 @@ private actor RecordingDeviceAuthorizationStore: DeviceAuthorizationStore {
         storedToken = token
     }
 
-    func load() async throws -> DeviceAuthorizationToken? {
+    private var cleared: DeviceAuthorizationClearReason?
+
+    func setupState() async throws -> DeviceAuthorizationSetupState {
         if let loadFailure { throw loadFailure }
-        return storedToken
+        if storedToken != nil { return .manual }
+        return cleared.map(DeviceAuthorizationSetupState.cleared) ?? .unconfigured
+    }
+
+    func insertDefaultIfAbsent(_ token: DeviceAuthorizationToken) async throws -> Bool {
+        guard storedToken == nil, cleared == nil else { return false }
+        try await save(token)
+        return true
     }
 
     func save(_ token: DeviceAuthorizationToken) async throws {
@@ -293,10 +312,11 @@ private actor RecordingDeviceAuthorizationStore: DeviceAuthorizationStore {
         savedTokens.append(token)
     }
 
-    func remove() async throws {
+    func clearAuthorization(_ reason: DeviceAuthorizationClearReason) async throws {
         removeCallCount += 1
         if let removeFailure { throw removeFailure }
         storedToken = nil
+        cleared = reason
     }
 
     func setLoadFailure(_ failure: TestStorageFailure) {
@@ -316,7 +336,7 @@ private actor RecordingDeviceAuthorizationStore: DeviceAuthorizationStore {
     }
 }
 
-private actor SuspendingDeviceAuthorizationStore: DeviceAuthorizationStore {
+private actor SuspendingDeviceAuthorizationStore: DeviceAuthorizationSetupStore {
     private(set) var savedTokens: [DeviceAuthorizationToken] = []
     private var pendingSave: CheckedContinuation<Void, any Error>?
 
@@ -324,9 +344,8 @@ private actor SuspendingDeviceAuthorizationStore: DeviceAuthorizationStore {
         pendingSave != nil
     }
 
-    func load() async throws -> DeviceAuthorizationToken? {
-        nil
-    }
+    func setupState() async throws -> DeviceAuthorizationSetupState { .unconfigured }
+    func insertDefaultIfAbsent(_: DeviceAuthorizationToken) async throws -> Bool { false }
 
     func save(_ token: DeviceAuthorizationToken) async throws {
         try await withCheckedThrowingContinuation {
@@ -336,7 +355,7 @@ private actor SuspendingDeviceAuthorizationStore: DeviceAuthorizationStore {
         savedTokens.append(token)
     }
 
-    func remove() async throws {}
+    func clearAuthorization(_: DeviceAuthorizationClearReason) async throws {}
 
     func releaseSave(with error: any Error) {
         guard let pendingSave else { return }

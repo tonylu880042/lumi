@@ -63,12 +63,18 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
 
     private var transportReady = false
     private var localGreetingCompleted = false
+    /// The visitor's recorded opening did not play: nothing in it was heard.
+    private var localGreetingFailed = false
     private var microphoneEnabledAfterGreeting = false
     private var isMicrophoneCurrentlyEnabled = false
     private var microphoneMutedForEnrollmentPrompt = false
     private var oneWayLocalOnly = false
-    private var enrollmentCompletedAwaitingFarewell = false
+    private enum FarewellPhase { case precedingSpeech, waitingForAudio, playing }
+    private var farewellPhase: FarewellPhase?
     private var liveConnectionQuietlyClosed = false
+    private var assistantOutputIsActive = false
+    private var sessionHasTrackableCalendarDirectives = false
+    private var lastPlayedCalendarDirectives: Set<CalendarDirectivePlaybackKind>?
     private var backgroundConnectionFailed = false
     private var backgroundAuthRequired = false
     private var acceptedUserTurnForClosing = false
@@ -207,6 +213,7 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
         generation &+= 1
         let acceptedGeneration = generation
         resetSessionFlags()
+        sessionHasTrackableCalendarDirectives = calendarDirectives.hasTrackableMemberDirectives
 
         // Silent subtitle mode ([暫停語音]): mute all audio playback and avoid
         // opening any live voice connection, completing cleanly for UI subtitles.
@@ -370,8 +377,23 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
         else {
             throw GeminiLiveAdapterError.toolTransportUnavailable
         }
+        let acceptedGeneration = generation
         let functionName = pendingToolNamesByCallID.removeValue(forKey: result.callID)
             ?? fallbackFunctionName(for: result)
+
+        // Enrollment is already committed locally. A WebSocket send can suspend
+        // while the server starts (or even finishes) the farewell.
+        if case .enrollmentCompleted = result.payload,
+           baseConfiguration.interactionPolicy == .enrollmentOnly,
+           farewellPhase == nil {
+            cancelThinkingRecovery()
+            cancelCostControlTimers()
+            // Speech already playing here is pre-tool speech, not the farewell.
+            armPostEnrollmentClose(
+                generation: acceptedGeneration,
+                phase: assistantOutputIsActive ? .precedingSpeech : .waitingForAudio
+            )
+        }
         do {
             try await transport.sendToolResult(result, functionName: functionName)
             if case let .enrollmentCompleted(address) = result.payload {
@@ -379,17 +401,16 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
                     spokenLabel: address.spokenLabel,
                     weeklyCount: 1
                 )
-                if baseConfiguration.interactionPolicy == .enrollmentOnly {
-                    enrollmentCompletedAwaitingFarewell = true
-                    armPostEnrollmentClose(generation: generation)
-                }
-            } else if turnPhase == .thinking || microphoneMutedForEnrollmentPrompt {
-                armThinkingRecovery(generation: generation)
+            } else if acceptedGeneration == generation, phase == .active,
+                      !liveConnectionQuietlyClosed, farewellPhase == nil,
+                      turnPhase == .thinking || microphoneMutedForEnrollmentPrompt {
+                armThinkingRecovery(generation: acceptedGeneration)
             }
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            await unmuteAfterEnrollmentPromptIfNeeded(generation: generation)
+            guard acceptedGeneration == generation, !liveConnectionQuietlyClosed else { return }
+            await unmuteAfterEnrollmentPromptIfNeeded(generation: acceptedGeneration)
             throw GeminiLiveAdapterError.toolResultSendFailed
         }
     }
@@ -551,9 +572,10 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
         }
 
         publish(.assistantOutputStarted)
+        let playedDirectives: Set<CalendarDirectivePlaybackKind>
         do {
             try Task.checkCancellation()
-            try await player.play(
+            playedDirectives = try await player.playReportingCalendarDirectives(
                 opening: opening,
                 spokenLabel: spokenLabel,
                 calendarDirectives: calendarDirectives
@@ -567,13 +589,23 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
         } catch {
             guard acceptedGeneration == generation, phase == .active else { return }
             publish(.assistantOutputEnded)
-            publish(.failure)
+            let isNewVisitor = opening == .visitorEnrollInvite
+                || opening == .standard(.visitor)
+            guard isNewVisitor, !oneWayLocalOnly else {
+                publish(.failure)
+                return
+            }
+            // Silence would strand the visitor: open the conversation anyway.
+            localGreetingFailed = true
+            localGreetingCompleted = true
+            await completeHandoffIfReady(generation: acceptedGeneration)
             return
         }
 
         guard acceptedGeneration == generation, phase == .active, !Task.isCancelled else {
             return
         }
+        lastPlayedCalendarDirectives = playedDirectives
         publish(.assistantOutputEnded)
         localGreetingCompleted = true
         await completeHandoffIfReady(generation: acceptedGeneration)
@@ -617,7 +649,8 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
             }
 
             for await event in events {
-                guard acceptedGeneration == generation, !Task.isCancelled else { return }
+                guard acceptedGeneration == generation, !Task.isCancelled,
+                      !liveConnectionQuietlyClosed else { return }
                 if conversationClosingActive { continue }
 
                 switch event {
@@ -638,11 +671,10 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
                 case .assistantOutputStarted:
                     cancelInitialSilenceTimer()
                     cancelThinkingRecovery()
-                    if enrollmentCompletedAwaitingFarewell {
-                        armPostEnrollmentClose(
-                            generation: acceptedGeneration,
-                            timeout: postEnrollmentPlaybackTimeout
-                        )
+                    if farewellPhase == .waitingForAudio {
+                        armPostEnrollmentClose(generation: acceptedGeneration, phase: .playing)
+                    } else if farewellPhase != nil {
+                        continue
                     }
                     switch turnPhase {
                     case .listening:
@@ -659,7 +691,11 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
 
                 case .assistantOutputEnded:
                     publish(.assistantOutputEnded)
-                    if enrollmentCompletedAwaitingFarewell {
+                    if farewellPhase == .precedingSpeech {
+                        armPostEnrollmentClose(generation: acceptedGeneration, phase: .waitingForAudio)
+                        continue
+                    }
+                    if farewellPhase != nil {
                         await closeLiveConnectionQuietly(
                             generation: acceptedGeneration,
                             reason: "enrollment_farewell_done"
@@ -669,6 +705,10 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
                     await unmuteAfterEnrollmentPromptIfNeeded(generation: acceptedGeneration)
 
                 case .assistantInterrupted:
+                    // Interruption clears playout without an output-ended event.
+                    if farewellPhase == .precedingSpeech {
+                        armPostEnrollmentClose(generation: acceptedGeneration, phase: .waitingForAudio)
+                    }
                     if microphoneMutedForEnrollmentPrompt { continue }
                     acceptedUserTurnForClosing = true
                     cancelInitialSilenceTimer()
@@ -698,7 +738,7 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
 
                 case .turnCompletedWithoutAudio:
                     await recoverFromSilentTurn(generation: acceptedGeneration)
-                    if enrollmentCompletedAwaitingFarewell {
+                    if farewellPhase != nil, farewellPhase != .precedingSpeech {
                         await closeLiveConnectionQuietly(
                             generation: acceptedGeneration,
                             reason: "enrollment_farewell_silent"
@@ -707,6 +747,7 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
                     }
 
                 case .toolCall(let call, let functionName):
+                    guard farewellPhase == nil else { continue }
                     cancelInitialSilenceTimer()
                     cancelThinkingRecovery()
                     if call.kind == .endConversation {
@@ -715,6 +756,18 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
                               phase == .active
                         else { continue }
                         beginConversationClosing(generation: acceptedGeneration)
+                        continue
+                    }
+                    if localGreetingFailed, Self.isEnrollmentToolCall(call.kind) {
+                        // The face-feature explanation was never heard, so
+                        // nothing may be captured in this visit.
+                        try? await currentTransport?.sendToolResult(
+                            VoiceToolResult(
+                                callID: call.callID,
+                                payload: .failure(.enrollmentUnavailable)
+                            ),
+                            functionName: functionName
+                        )
                         continue
                     }
                     if sessionHasTools, phase == .active {
@@ -775,6 +828,7 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
         guard acceptedGeneration == generation, phase == .active else { return }
 
         if oneWayLocalOnly, localGreetingCompleted {
+            publishCalendarDirectivesPlayedIfNeeded()
             publish(.greetingCompleted)
             return
         }
@@ -802,7 +856,15 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
             return
         }
         armCostControlTimers(generation: acceptedGeneration)
+        // Calendar tasks are never marked done for audio that did not play.
+        guard !localGreetingFailed else { return }
+        publishCalendarDirectivesPlayedIfNeeded()
         publish(.greetingCompleted)
+    }
+
+    private func publishCalendarDirectivesPlayedIfNeeded() {
+        guard sessionHasTrackableCalendarDirectives else { return }
+        publish(.calendarDirectivesPlayed(lastPlayedCalendarDirectives ?? []))
     }
 
     private func handleConnectionFailure(
@@ -979,12 +1041,16 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
         cancelCostControlTimers()
         transportReady = false
         localGreetingCompleted = false
+        localGreetingFailed = false
         microphoneEnabledAfterGreeting = false
         isMicrophoneCurrentlyEnabled = false
         microphoneMutedForEnrollmentPrompt = false
         oneWayLocalOnly = false
-        enrollmentCompletedAwaitingFarewell = false
+        farewellPhase = nil
         liveConnectionQuietlyClosed = false
+        assistantOutputIsActive = false
+        sessionHasTrackableCalendarDirectives = false
+        lastPlayedCalendarDirectives = nil
         backgroundConnectionFailed = false
         backgroundAuthRequired = false
         acceptedUserTurnForClosing = false
@@ -1011,6 +1077,18 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
     }
 
     private func publish(_ event: VoiceSessionEvent) {
+        switch event {
+        case .assistantOutputStarted:
+            assistantOutputIsActive = true
+        case .assistantOutputEnded,
+             .assistantOutputCleared,
+             .assistantInterrupted,
+             .userSpeechStarted,
+             .responseReady:
+            assistantOutputIsActive = false
+        default:
+            break
+        }
         var terminated: [UInt64] = []
         for (id, continuation) in subscribers {
             if case .terminated = continuation.yield(event) {
@@ -1113,7 +1191,7 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
               phase == .active,
               !conversationClosingActive,
               !liveConnectionQuietlyClosed,
-              !enrollmentCompletedAwaitingFarewell,
+              farewellPhase == nil,
               microphoneMutedForEnrollmentPrompt
         else { return }
         microphoneMutedForEnrollmentPrompt = false
@@ -1179,10 +1257,12 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
 
     private func armPostEnrollmentClose(
         generation acceptedGeneration: UInt64,
-        timeout: Duration? = nil
+        phase: FarewellPhase
     ) {
+        farewellPhase = phase
         postEnrollmentCloseTask?.cancel()
-        let effectiveTimeout = timeout ?? baseConfiguration.postEnrollmentClosingTimeout
+        let effectiveTimeout = phase == .waitingForAudio
+            ? baseConfiguration.postEnrollmentClosingTimeout : postEnrollmentPlaybackTimeout
         postEnrollmentCloseTask = Task { [weak self] in
             do {
                 try await Task.sleep(for: effectiveTimeout)
@@ -1214,9 +1294,9 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
         generation acceptedGeneration: UInt64,
         reason: String
     ) async {
-        guard acceptedGeneration == generation,
-              phase == .active,
-              !liveConnectionQuietlyClosed
+        // A superseded timer may have finished sleeping before it could enter the actor.
+        guard !Task.isCancelled, acceptedGeneration == generation,
+              phase == .active, !liveConnectionQuietlyClosed
         else { return }
 
         Self.logger.notice("live connection closed quietly: reason=\(reason, privacy: .public)")
@@ -1224,7 +1304,9 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
         cancelThinkingRecovery()
         cancelCostControlTimers()
 
-        if turnPhase != .speaking {
+        if assistantOutputIsActive {
+            publish(.assistantOutputCleared)
+        } else if turnPhase != .speaking {
             await recoverFromSilentTurn(generation: acceptedGeneration)
         }
 

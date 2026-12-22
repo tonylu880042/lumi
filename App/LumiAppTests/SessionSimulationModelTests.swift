@@ -8,7 +8,7 @@ import Testing
 @testable import LumiApp
 
 @MainActor
-@Suite("Session simulation dual-mode wrapper", .serialized)
+@Suite("Session simulation dual-mode wrapper", .serialized, .timeLimit(.minutes(1)))
 struct SessionSimulationModelTests {
     @Test("returning to ready resumes an awake kiosk but preserves initial manual wake")
     func returningToReadyResumesOnlyAwakeKiosk() async throws {
@@ -659,7 +659,8 @@ struct SessionSimulationModelTests {
         await presence.signalArrival()
         try #require(await waitUntilCurrent { model.assistantState == .speaking })
         await presence.waitForDepartureRequest()
-        await presence.failDeparture()
+        // Cancellation is the one monitor outcome that still ends the loop.
+        await presence.failDeparture(with: CancellationError())
         try #require(await waitUntilCurrent {
             model.isContinuousExperienceRunning == false
         })
@@ -1053,6 +1054,274 @@ struct SessionSimulationModelTests {
         await presence.releaseAllVisitorsAsCancellation()
     }
 
+    @Test("automatic retry delays back off and cap")
+    func retryDelaysBackOffAndCap() {
+        let delays = SessionSimulationModel.defaultRetryDelays
+        #expect((1...6).map {
+            SessionSimulationModel.retryDelay(afterFailure: $0, delays: delays)
+        } == [2, 5, 10, 30, 30, 30].map { Duration.seconds($0) })
+    }
+
+    @Test("repeated camera stalls retry on their own and flowing frames clear and reset them")
+    func repeatedStallsRecoverAutomatically() async throws {
+        let kiosk = makeKiosk(retryDelays: [.zero, .seconds(3600)])
+        kiosk.model.startContinuousExperience()
+        await kiosk.presence.waitForArrivalRequest()
+        await kiosk.presence.stallArrival()
+        await kiosk.presence.waitForArrivalRequest(count: 2)
+        #expect(kiosk.model.errorMessage != nil)
+
+        await kiosk.presence.reportArrivalFrames()
+        #expect(kiosk.model.errorMessage == nil)
+
+        // The reset count makes the next failure use the first delay again.
+        await kiosk.presence.stallArrival()
+        await kiosk.presence.waitForArrivalRequest(count: 3)
+
+        // A second consecutive failure takes the next, longer delay.
+        await kiosk.presence.stallArrival()
+        for _ in 0..<512 { await Task.yield() }
+        #expect(await kiosk.presence.arrivalRequestCount == 3)
+        #expect(kiosk.model.errorMessage != nil)
+        #expect(kiosk.model.isContinuousExperienceRunning)
+        kiosk.model.stopContinuousExperience()
+    }
+
+    @Test("a failed return home is retried instead of hanging the kiosk")
+    func failedVisitEndIsRetried() async throws {
+        let modelHardware = MockHardwareControlPort()
+        let hardware = FailingOnceReturnHomePort()
+        let presence = ControlledVisitorPresenceMonitor()
+        let coordinator = AssistantSessionCoordinator(
+            hardware: hardware,
+            identity: ImmediateIdentityRecognitionPort(result: .unknown),
+            voice: ImmediateVoiceSessionPort()
+        )
+        let model = SessionSimulationModel(
+            coordinator: coordinator, hardware: modelHardware,
+            voiceSimulationControls: nil, visitorPresenceMonitor: presence,
+            retryDelays: [.zero]
+        )
+        model.startContinuousExperience()
+        await presence.waitForArrivalRequest()
+        await presence.signalArrival()
+        await presence.waitForDepartureRequest()
+        await presence.signalDeparture()
+
+        // The same visit is finished again; no new arrival is needed.
+        try #require(await waitUntilCurrent { model.errorMessage != nil })
+        await presence.waitForDepartureRequest()
+        #expect(await presence.arrivalRequestCount == 1)
+        await presence.signalDeparture()
+        await presence.waitForArrivalRequest(count: 2)
+        #expect(model.assistantState == .idle)
+        #expect(model.errorMessage == nil)
+        #expect(await hardware.returnHomeCallCount == 2)
+        model.stopContinuousExperience()
+    }
+
+    @Test("stopping during a backoff cancels it at once")
+    func stopDuringBackoffCancelsIt() async throws {
+        let kiosk = makeKiosk(retryDelays: [.seconds(3600)])
+        kiosk.model.startContinuousExperience()
+        await kiosk.presence.waitForArrivalRequest()
+        await kiosk.presence.stallArrival()
+        try #require(await waitUntilCurrent { kiosk.model.errorMessage != nil })
+
+        #expect(await kiosk.model.prepareForMemberMemoryMutation())
+
+        #expect(!kiosk.model.isContinuousExperienceRunning)
+        #expect(kiosk.model.errorMessage == nil)
+        #expect(await kiosk.presence.arrivalRequestCount == 1)
+    }
+
+    @Test("unexplained failures stay silent until the third consecutive one")
+    func genericFailuresSurfaceOnThirdAttempt() async throws {
+        let kiosk = makeKiosk(retryDelays: [.zero])
+        kiosk.model.startContinuousExperience()
+        for attempt in 1...2 {
+            await kiosk.presence.waitForArrivalRequest(count: attempt)
+            await kiosk.presence.failArrival()
+        }
+        await kiosk.presence.waitForArrivalRequest(count: 3)
+        #expect(kiosk.model.errorMessage == nil)
+        await kiosk.presence.failArrival()
+        await kiosk.presence.waitForArrivalRequest(count: 4)
+        #expect(kiosk.model.errorMessage == "自動辨識暫時無法使用，請再試一次。")
+        await kiosk.presence.reportArrivalFrames()
+        #expect(kiosk.model.errorMessage == nil)
+        kiosk.model.stopContinuousExperience()
+    }
+
+    @Test("denied camera access is named from the first failure and still retried")
+    func deniedCameraAccessIsSurfaced() async throws {
+        let kiosk = makeKiosk(retryDelays: [.zero])
+        kiosk.model.startContinuousExperience()
+        await kiosk.presence.waitForArrivalRequest()
+        await kiosk.presence.failArrival(
+            with: VisitorPresenceMonitoringError.cameraPermissionDenied
+        )
+        await kiosk.presence.waitForArrivalRequest(count: 2)
+        #expect(kiosk.model.errorMessage == "請到「設定」開啟 Lumi 的相機權限。")
+        kiosk.model.stopContinuousExperience()
+    }
+
+    @Test("a voice fault is not cleared by camera frames but by the next successful welcome")
+    func voiceFaultClearsAfterSuccessfulWelcome() async throws {
+        let kiosk = makeKiosk(retryDelays: [.zero], voiceStart: .timedOutOnce)
+        kiosk.model.startContinuousExperience()
+        await kiosk.presence.waitForArrivalRequest()
+        await kiosk.presence.signalArrival()
+        await kiosk.presence.waitForArrivalRequest(count: 2)
+        await kiosk.presence.reportArrivalFrames()
+        #expect(kiosk.model.errorMessage == "語音啟動失敗，請再試一次。")
+
+        await kiosk.presence.signalArrival()
+        await kiosk.presence.waitForDepartureRequest()
+        #expect(kiosk.model.errorMessage == nil)
+        #expect(await kiosk.voice.startCallCount == 2)
+        kiosk.model.stopContinuousExperience()
+    }
+
+    @Test("an ended conversation keeps the camera fault visible and waits for a fresh arrival")
+    func departureFaultSurvivesIdleAndRearms() async throws {
+        let kiosk = makeKiosk(retryDelays: [.milliseconds(200)])
+        kiosk.model.startContinuousExperience()
+        await kiosk.presence.waitForArrivalRequest()
+        await kiosk.presence.signalArrival()
+        await kiosk.presence.waitForDepartureRequest()
+        await kiosk.presence.stallDeparture()
+        try #require(await waitUntilCurrent { kiosk.model.errorMessage != nil })
+
+        await kiosk.voice.emit(.conversationEndRequested)
+        try #require(await waitUntilCurrent { kiosk.model.assistantState == .idle })
+        #expect(kiosk.model.errorMessage != nil)
+
+        await kiosk.presence.waitForArrivalRequest(count: 2)
+        #expect(await kiosk.presence.departureRequestCount == 1)
+        await kiosk.presence.reportArrivalFrames()
+        #expect(kiosk.model.errorMessage == nil)
+        kiosk.model.stopContinuousExperience()
+    }
+
+    @Test("background during the arrival wait stops the loop and return resumes it")
+    func backgroundDuringArrivalWait() async throws {
+        let kiosk = makeKiosk()
+        await kiosk.model.wakeUp()
+        await kiosk.presence.waitForArrivalRequest()
+
+        await kiosk.model.enterBackground().value
+        #expect(!kiosk.model.isContinuousExperienceRunning)
+        #expect(await kiosk.voice.stopCallCount == 1)
+
+        await kiosk.model.returnToForeground(isHomeSettingsPresented: false).value
+        await kiosk.presence.waitForArrivalRequest(count: 2)
+        #expect(kiosk.model.isContinuousExperienceRunning)
+        #expect(kiosk.model.errorMessage == nil)
+        kiosk.model.stopContinuousExperience()
+    }
+
+    @Test("background during speech ends the session without recording a departure")
+    func backgroundDuringSpeech() async throws {
+        var diagnostics: [SessionSimulationModel.ContinuousExperienceDiagnostic] = []
+        let kiosk = makeKiosk(diagnostic: { diagnostics.append($0) })
+        await kiosk.model.wakeUp()
+        await kiosk.presence.waitForArrivalRequest()
+        await kiosk.presence.signalArrival()
+        await kiosk.presence.waitForDepartureRequest()
+        try #require(await waitUntilCurrent { kiosk.model.assistantState == .speaking })
+
+        await kiosk.model.enterBackground().value
+
+        #expect(kiosk.model.assistantState == .idle)
+        #expect(!kiosk.model.isContinuousExperienceRunning)
+        #expect(await kiosk.voice.stopCallCount == 1)
+        #expect(!diagnostics.contains(.operationSucceeded(.waitForDeparture)))
+
+        await kiosk.model.returnToForeground(isHomeSettingsPresented: false).value
+        await kiosk.presence.waitForArrivalRequest(count: 2)
+        #expect(kiosk.model.errorMessage == nil)
+        kiosk.model.stopContinuousExperience()
+    }
+
+    @Test("background during recognition abandons the visit and resumes cleanly")
+    func backgroundDuringRecognition() async throws {
+        let identity = SuspendingIdentityRecognitionPort()
+        let kiosk = makeKiosk(identity: identity)
+        await kiosk.model.wakeUp()
+        await kiosk.presence.waitForArrivalRequest()
+        await kiosk.presence.signalArrival()
+        try #require(await waitUntilCurrent { kiosk.model.assistantState == .recognizing })
+
+        await kiosk.model.enterBackground().value
+        #expect(kiosk.model.assistantState == .idle)
+        #expect(await kiosk.voice.startCallCount == 0)
+
+        await kiosk.model.returnToForeground(isHomeSettingsPresented: false).value
+        await kiosk.presence.waitForArrivalRequest(count: 2)
+        #expect(kiosk.model.isContinuousExperienceRunning)
+        #expect(kiosk.model.errorMessage == nil)
+        kiosk.model.stopContinuousExperience()
+    }
+
+    @Test("quick background and active flips never run two loops")
+    func quickForegroundFlips() async throws {
+        let kiosk = makeKiosk()
+        await kiosk.model.wakeUp()
+        await kiosk.presence.waitForArrivalRequest()
+
+        let first = kiosk.model.enterBackground()
+        let second = kiosk.model.returnToForeground(isHomeSettingsPresented: false)
+        await first.value
+        await second.value
+        await kiosk.presence.waitForArrivalRequest(count: 2)
+        for _ in 0..<512 { await Task.yield() }
+        #expect(await kiosk.presence.arrivalRequestCount == 2)
+        #expect(kiosk.model.isContinuousExperienceRunning)
+
+        let third = kiosk.model.enterBackground()
+        let fourth = kiosk.model.returnToForeground(isHomeSettingsPresented: false)
+        let fifth = kiosk.model.enterBackground()
+        await third.value
+        await fourth.value
+        await fifth.value
+        for _ in 0..<512 { await Task.yield() }
+        #expect(!kiosk.model.isContinuousExperienceRunning)
+        #expect(await kiosk.presence.arrivalRequestCount == 2)
+    }
+
+    @Test("return never resumes behind the settings sheet or before the first wake-up")
+    func returnDoesNotResumeWhenNotReady() async throws {
+        let kiosk = makeKiosk()
+        await kiosk.model.enterBackground().value
+        await kiosk.model.returnToForeground(isHomeSettingsPresented: false).value
+        #expect(!kiosk.model.isContinuousExperienceRunning)
+        #expect(!kiosk.model.isAwake)
+
+        await kiosk.model.wakeUp()
+        await kiosk.presence.waitForArrivalRequest()
+        kiosk.model.stopContinuousExperience()
+        await kiosk.model.enterBackground().value
+        await kiosk.model.returnToForeground(isHomeSettingsPresented: true).value
+        #expect(!kiosk.model.isContinuousExperienceRunning)
+        #expect(await kiosk.presence.arrivalRequestCount == 1)
+    }
+
+    @Test("return during a fault retry resumes without the old message")
+    func returnAfterBackoffClearsMessage() async throws {
+        let kiosk = makeKiosk(retryDelays: [.seconds(3600)])
+        await kiosk.model.wakeUp()
+        await kiosk.presence.waitForArrivalRequest()
+        await kiosk.presence.stallArrival()
+        try #require(await waitUntilCurrent { kiosk.model.errorMessage != nil })
+
+        await kiosk.model.enterBackground().value
+        await kiosk.model.returnToForeground(isHomeSettingsPresented: false).value
+        await kiosk.presence.waitForArrivalRequest(count: 2)
+        #expect(kiosk.model.errorMessage == nil)
+        kiosk.model.stopContinuousExperience()
+    }
+
     @Test("continuous failures report a privacy-safe lifecycle stage")
     func continuousFailureReportsPrivacySafeStage() async throws {
         var diagnostics: [SessionSimulationModel.ContinuousExperienceDiagnostic] = []
@@ -1070,6 +1339,7 @@ struct SessionSimulationModelTests {
             hardware: hardware,
             voiceSimulationControls: nil,
             visitorPresenceMonitor: presence,
+            retryDelays: [.seconds(3600)],
             onContinuousExperienceDiagnostic: { diagnostic in
                 diagnostics.append(diagnostic)
             }
@@ -1108,10 +1378,11 @@ struct SessionSimulationModelTests {
             return false
         }
         #expect(failureDiagnostics == [.stageFailed(.waitForDeparture)])
+        #expect(model.isContinuousExperienceRunning)
         model.stopContinuousExperience()
     }
 
-    @Test("departure monitor failure preserves the active conversation")
+    @Test("departure monitor failure preserves the conversation and resumes monitoring")
     func continuousDepartureFailurePreservesConversation() async throws {
         let hardware = MockHardwareControlPort()
         let identity = ImmediateIdentityRecognitionPort(result: .unknown)
@@ -1126,7 +1397,8 @@ struct SessionSimulationModelTests {
             coordinator: coordinator,
             hardware: hardware,
             voiceSimulationControls: nil,
-            visitorPresenceMonitor: presence
+            visitorPresenceMonitor: presence,
+            retryDelays: [.zero]
         )
 
         model.startContinuousExperience()
@@ -1134,19 +1406,20 @@ struct SessionSimulationModelTests {
         await presence.signalArrival()
         try #require(await waitUntilCurrent { model.assistantState == .speaking })
         await presence.waitForDepartureRequest()
-        let stopped = Task { @MainActor in
-            for await running in model.$isContinuousExperienceRunning.values {
-                if !running { return }
-            }
-        }
         await presence.failDeparture()
-        await presence.waitForStopCall()
-        await stopped.value
+        try #require(await waitUntilCurrent { model.errorMessage != nil })
+        await presence.waitForDepartureRequest()
 
-        #expect(model.errorMessage != nil)
+        #expect(await presence.departureRequestCount == 2)
+        #expect(await presence.arrivalRequestCount == 1)
+        #expect(model.isContinuousExperienceRunning)
         #expect(model.assistantState == .speaking)
         #expect(await voice.stopCallCount == 0)
         #expect(await hardware.returnHomeCallCount == 0)
+
+        await presence.reportDepartureFrames()
+        #expect(model.errorMessage == nil)
+        model.stopContinuousExperience()
     }
 
     @Test("manual retry after a departure camera stall resumes monitoring the active visit")
@@ -1159,15 +1432,17 @@ struct SessionSimulationModelTests {
         )
         let model = SessionSimulationModel(
             coordinator: coordinator, hardware: hardware,
-            voiceSimulationControls: nil, visitorPresenceMonitor: presence
+            voiceSimulationControls: nil, visitorPresenceMonitor: presence,
+            retryDelays: [.seconds(3600)]
         )
         model.startContinuousExperience()
         await presence.waitForArrivalRequest()
         await presence.signalArrival()
         await presence.waitForDepartureRequest()
         await presence.stallDeparture()
-        try #require(await waitUntilCurrent { !model.isContinuousExperienceRunning })
-        #expect(model.errorMessage != nil)
+        try #require(await waitUntilCurrent { model.errorMessage != nil })
+        #expect(model.isContinuousExperienceRunning)
+        #expect(await presence.departureRequestCount == 1)
         await model.restartContinuousExperience()
         try #require(await waitUntilCurrent { model.isContinuousExperienceRunning })
         for _ in 0..<4_096 {
@@ -1180,8 +1455,8 @@ struct SessionSimulationModelTests {
         model.stopContinuousExperience()
     }
 
-    @Test("camera stall shows a retry action and does not automatically restart")
-    func cameraStallRequiresManualRetry() async throws {
+    @Test("camera stall shows a retry action at once and the button restarts during backoff")
+    func cameraStallOffersImmediateManualRetry() async throws {
         let hardware = MockHardwareControlPort()
         let presence = ControlledVisitorPresenceMonitor()
         let coordinator = AssistantSessionCoordinator(
@@ -1191,13 +1466,16 @@ struct SessionSimulationModelTests {
         )
         let model = SessionSimulationModel(
             coordinator: coordinator, hardware: hardware,
-            voiceSimulationControls: nil, visitorPresenceMonitor: presence
+            voiceSimulationControls: nil, visitorPresenceMonitor: presence,
+            retryDelays: [.seconds(3600)]
         )
         model.startContinuousExperience()
         await presence.waitForArrivalRequest()
         await presence.stallArrival()
-        try #require(await waitUntilCurrent { !model.isContinuousExperienceRunning })
-        #expect(model.errorMessage == "自動辨識暫時無法使用，請再試一次。")
+        try #require(await waitUntilCurrent {
+            model.errorMessage == "自動辨識暫時無法使用，請再試一次。"
+        })
+        #expect(model.isContinuousExperienceRunning)
         #expect(await presence.arrivalRequestCount == 1)
         await model.restartContinuousExperience()
         await presence.waitForArrivalRequest(count: 2)
@@ -1205,8 +1483,8 @@ struct SessionSimulationModelTests {
         model.stopContinuousExperience()
     }
 
-    @Test("voice startup timeout shows a retry action and stops automatic restart")
-    func voiceTimeoutRequiresManualRetry() async throws {
+    @Test("voice startup timeout shows a retry action and keeps the loop waiting")
+    func voiceTimeoutShowsRetryActionWhileBackingOff() async throws {
         let hardware = MockHardwareControlPort()
         let presence = ControlledVisitorPresenceMonitor()
         let voice = ImmediateVoiceSessionPort(startBehavior: .timedOut)
@@ -1215,13 +1493,16 @@ struct SessionSimulationModelTests {
         )
         let model = SessionSimulationModel(
             coordinator: coordinator, hardware: hardware,
-            voiceSimulationControls: nil, visitorPresenceMonitor: presence
+            voiceSimulationControls: nil, visitorPresenceMonitor: presence,
+            retryDelays: [.seconds(3600)]
         )
         model.startContinuousExperience()
         await presence.waitForArrivalRequest()
         await presence.signalArrival()
-        try #require(await waitUntilCurrent { !model.isContinuousExperienceRunning })
-        #expect(model.errorMessage == "語音啟動失敗，請再試一次。")
+        try #require(await waitUntilCurrent {
+            model.errorMessage == "語音啟動失敗，請再試一次。"
+        })
+        #expect(model.isContinuousExperienceRunning)
         #expect(await voice.startCallCount == 1)
         #expect(await presence.arrivalRequestCount == 1)
         model.stopContinuousExperience()
@@ -1357,6 +1638,43 @@ struct SessionSimulationModelTests {
         })
         #expect(routing.requested == 0)
         #expect(model.assistantState == .greeting)
+    }
+}
+
+@MainActor
+private func makeKiosk(
+    retryDelays: [Duration] = SessionSimulationModel.defaultRetryDelays,
+    voiceStart: ImmediateVoiceSessionPort.StartBehavior = .success,
+    identity: any IdentityRecognitionPort =
+        ImmediateIdentityRecognitionPort(result: .unknown),
+    diagnostic: @escaping @MainActor
+        (SessionSimulationModel.ContinuousExperienceDiagnostic) -> Void = { _ in }
+) -> (
+    model: SessionSimulationModel,
+    presence: ControlledVisitorPresenceMonitor,
+    voice: ImmediateVoiceSessionPort
+) {
+    let hardware = MockHardwareControlPort()
+    let voice = ImmediateVoiceSessionPort(startBehavior: voiceStart)
+    let presence = ControlledVisitorPresenceMonitor()
+    let coordinator = AssistantSessionCoordinator(
+        hardware: hardware, identity: identity, voice: voice
+    )
+    let model = SessionSimulationModel(
+        coordinator: coordinator,
+        hardware: hardware,
+        voiceSimulationControls: nil,
+        visitorPresenceMonitor: presence,
+        retryDelays: retryDelays,
+        onContinuousExperienceDiagnostic: diagnostic
+    )
+    return (model, presence, voice)
+}
+
+private actor SuspendingIdentityRecognitionPort: IdentityRecognitionPort {
+    func recognizeCurrentVisitor() async throws -> RecognitionResult {
+        try await Task.sleep(for: .seconds(3600))
+        return .unknown
     }
 }
 
@@ -1545,12 +1863,26 @@ private actor MockControlsRecorder {
     }
 }
 
+private actor FailingOnceReturnHomePort: HardwareControlPort {
+    private(set) var returnHomeCallCount = 0
+
+    func rotate(to angle: RotationAngle) async throws {}
+
+    func returnHome() async throws {
+        returnHomeCallCount += 1
+        if returnHomeCallCount == 1 { throw TestVoiceFailure.injected }
+    }
+
+    func stop() async {}
+}
+
 private actor ImmediateVoiceSessionPort: VoiceSessionPort {
     enum StartBehavior: Sendable {
         case success
         case authorizationRequired
         case ordinaryFailure
         case timedOut
+        case timedOutOnce
     }
 
     private let startBehavior: StartBehavior
@@ -1590,6 +1922,12 @@ private actor ImmediateVoiceSessionPort: VoiceSessionPort {
             throw TestVoiceFailure.injected
         case .timedOut:
             throw OpenAIRealtimeAdapterError.startTimedOut
+        case .timedOutOnce:
+            if startCallCount == 1 {
+                throw OpenAIRealtimeAdapterError.startTimedOut
+            }
+            continuation?.yield(.assistantOutputStarted)
+            continuation?.yield(.assistantOutputEnded)
         }
     }
 
@@ -1755,6 +2093,32 @@ private actor ControlledVisitorPresenceMonitor: VisitorPresenceMonitoringPort {
     private var stopWaiters: [CheckedContinuation<Void, Never>] = []
     private(set) var departureRequestCount = 0
     private(set) var departureCancelCount = 0
+    private var arrivalFrames: (@Sendable () async -> Void)?
+    private var departureFrames: (@Sendable () async -> Void)?
+
+    func waitForVisitor(
+        onGuidanceChange _: @escaping @Sendable (VisitorPresenceGuidance) async -> Void,
+        onFramesFlowing: @escaping @Sendable () async -> Void
+    ) async throws {
+        arrivalFrames = onFramesFlowing
+        try await waitForVisitor()
+    }
+
+    func waitForDeparture(
+        allowsPersonChangeDetection _: @escaping @Sendable () async -> Bool,
+        onFramesFlowing: @escaping @Sendable () async -> Void
+    ) async throws {
+        departureFrames = onFramesFlowing
+        try await waitForDeparture()
+    }
+
+    func reportArrivalFrames() async { await arrivalFrames?() }
+    func reportDepartureFrames() async { await departureFrames?() }
+
+    func failArrival(with error: any Error) {
+        arrivalContinuation?.resume(throwing: error)
+        arrivalContinuation = nil
+    }
 
     func waitForVisitor() async throws {
         arrivalRequestCount += 1
@@ -1838,6 +2202,11 @@ private actor ControlledVisitorPresenceMonitor: VisitorPresenceMonitoringPort {
 
     func failDeparture() {
         departureContinuation?.resume(throwing: TestVoiceFailure.injected)
+        departureContinuation = nil
+    }
+
+    func failDeparture(with error: any Error) {
+        departureContinuation?.resume(throwing: error)
         departureContinuation = nil
     }
 

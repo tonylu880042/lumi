@@ -8,6 +8,7 @@ import LumiUI
 @MainActor
 struct ContentView: View {
     @ObservedObject private var simulationModel: SessionSimulationModel
+    @Environment(\.scenePhase) private var scenePhase
 
     @AppStorage(LumiHomeViewIntent.hintsStorageKey)
     private var showsApplicationHints = LumiHomeViewIntent.showsHintsByDefault
@@ -278,6 +279,19 @@ struct ContentView: View {
         .task {
             calendarAutomationModel?.startMonitoring()
             await simulationModel.resumeContinuousExperienceIfAwake()
+        }
+        // `.inactive` (Control Center, alerts) keeps the kiosk running.
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            switch phase {
+            case .background:
+                AppBackgroundExecution.uiKit.protect(simulationModel.enterBackground())
+            case .active:
+                simulationModel.returnToForeground(
+                    isHomeSettingsPresented: isHomeSettingsPresented
+                )
+            default:
+                break
+            }
         }
         .onDisappear {
             calendarAutomationModel?.stopMonitoring()

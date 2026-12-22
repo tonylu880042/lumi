@@ -11,6 +11,10 @@ public struct StoreCalendarVisitResolution: Equatable, Sendable {
     public let memberReminderSubtitle: String?
     public let storeBroadcastSubtitle: String?
     public let pendingExecutionKeys: [String]
+    public let pendingExecutionKeysByKind: [CalendarDirectivePlaybackKind: String]
+    /// Once-per-day celebration/subtitle keys, committed with the completed
+    /// greeting regardless of which audio played.
+    public let pendingVisualExecutionKeys: [String]
 
     public static let standard = StoreCalendarVisitResolution(
         voiceDirectives: .none,
@@ -20,7 +24,9 @@ public struct StoreCalendarVisitResolution: Equatable, Sendable {
         birthdaySubtitle: nil,
         memberReminderSubtitle: nil,
         storeBroadcastSubtitle: nil,
-        pendingExecutionKeys: []
+        pendingExecutionKeys: [],
+        pendingExecutionKeysByKind: [:],
+        pendingVisualExecutionKeys: []
     )
 
     public init(
@@ -31,7 +37,9 @@ public struct StoreCalendarVisitResolution: Equatable, Sendable {
         birthdaySubtitle: String?,
         memberReminderSubtitle: String? = nil,
         storeBroadcastSubtitle: String? = nil,
-        pendingExecutionKeys: [String] = []
+        pendingExecutionKeys: [String] = [],
+        pendingExecutionKeysByKind: [CalendarDirectivePlaybackKind: String] = [:],
+        pendingVisualExecutionKeys: [String] = []
     ) {
         self.voiceDirectives = voiceDirectives
         self.triggersCelebrationEvent = triggersCelebrationEvent
@@ -41,6 +49,8 @@ public struct StoreCalendarVisitResolution: Equatable, Sendable {
         self.memberReminderSubtitle = memberReminderSubtitle
         self.storeBroadcastSubtitle = storeBroadcastSubtitle
         self.pendingExecutionKeys = pendingExecutionKeys
+        self.pendingExecutionKeysByKind = pendingExecutionKeysByKind
+        self.pendingVisualExecutionKeys = pendingVisualExecutionKeys
     }
 }
 
@@ -257,6 +267,11 @@ public actor StoreCalendarDispatcher: Sendable {
         var showsCoachReminderCue = false
         var showsMemberReminderCard = false
         var pendingExecutionKeys: [String] = []
+        var pendingExecutionKeysByKind: [CalendarDirectivePlaybackKind: String] = [:]
+        var pendingVisualExecutionKeys: [String] = []
+        var birthdaySubtitle: String?
+        var memberReminderSubtitle: String?
+        var storeBroadcastSubtitle: String?
 
         let activeMemberTasks = cachedTasks.filter {
             ($0.tag == .birthdayGreeting || $0.tag == .memberReminder)
@@ -281,10 +296,18 @@ public actor StoreCalendarDispatcher: Sendable {
                         await executionLogStore.markExecuted(key: key, at: evaluationDate)
                     } else {
                         pendingExecutionKeys.append(key)
+                        pendingExecutionKeysByKind[.birthdayGreeting] = key
                     }
                     birthdayMessage = task.sanitizedNotes
                         ?? StoreCalendarTagParser.defaultBirthdayMessage
-                    triggersCelebration = true
+                    triggersCelebration = await claimVisual(
+                        for: key, at: evaluationDate,
+                        commitsImmediately: commitsExecutionImmediately, pending: &pendingVisualExecutionKeys
+                    )
+                    // With audio pending, the subtitle accompanies it; muted, it shows once.
+                    if triggersCelebration || !modes.isSilentModeActive {
+                        birthdaySubtitle = birthdayMessage
+                    }
                     break
                 }
             }
@@ -301,18 +324,29 @@ public actor StoreCalendarDispatcher: Sendable {
                     targetMemberID: memberID,
                     at: evaluationDate
                 )
+                if modes.isSilentModeActive,
+                   await executionLogStore.hasExecuted(key: key + ":visual")
+                {
+                    continue
+                }
                 if !(await executionLogStore.hasExecuted(key: key)) {
                     if commitsExecutionImmediately {
                         await executionLogStore.markExecuted(key: key, at: evaluationDate)
                     } else {
                         pendingExecutionKeys.append(key)
+                        pendingExecutionKeysByKind[.memberReminder] = key
                     }
-                    showsMemberReminderCard = true
                     if let spokenText = task.sanitizedNotes, !spokenText.isEmpty {
                         memberReminderMessage = spokenText
                     } else {
                         showsCoachReminderCue = true
                     }
+                    _ = await claimVisual(
+                        for: key, at: evaluationDate,
+                        commitsImmediately: commitsExecutionImmediately, pending: &pendingVisualExecutionKeys
+                    )
+                    showsMemberReminderCard = true
+                    memberReminderSubtitle = memberReminderMessage
                     break
                 }
             }
@@ -328,13 +362,24 @@ public actor StoreCalendarDispatcher: Sendable {
                     targetMemberID: memberID,
                     at: evaluationDate
                 )
+                if modes.isSilentModeActive,
+                   await executionLogStore.hasExecuted(key: key + ":visual")
+                {
+                    continue
+                }
                 if !(await executionLogStore.hasExecuted(key: key)) {
                     if commitsExecutionImmediately {
                         await executionLogStore.markExecuted(key: key, at: evaluationDate)
                     } else {
                         pendingExecutionKeys.append(key)
+                        pendingExecutionKeysByKind[.storeBroadcast] = key
                     }
                     storeBroadcastMessage = spokenText
+                    _ = await claimVisual(
+                        for: key, at: evaluationDate,
+                        commitsImmediately: commitsExecutionImmediately, pending: &pendingVisualExecutionKeys
+                    )
+                    storeBroadcastSubtitle = spokenText
                     break
                 }
             }
@@ -357,6 +402,7 @@ public actor StoreCalendarDispatcher: Sendable {
                         await executionLogStore.markExecuted(key: key, at: evaluationDate)
                     } else {
                         pendingExecutionKeys.append(key)
+                        pendingExecutionKeysByKind[.measurementWeek] = key
                     }
                     appendsMeasurementWeek = true
                 }
@@ -376,10 +422,12 @@ public actor StoreCalendarDispatcher: Sendable {
             triggersCelebrationEvent: triggersCelebration,
             showsTrialCoachNotifyButton: false,
             showsMemberCoachReminderCard: showsMemberReminderCard,
-            birthdaySubtitle: birthdayMessage,
-            memberReminderSubtitle: memberReminderMessage,
-            storeBroadcastSubtitle: storeBroadcastMessage,
-            pendingExecutionKeys: pendingExecutionKeys
+            birthdaySubtitle: birthdaySubtitle,
+            memberReminderSubtitle: memberReminderSubtitle,
+            storeBroadcastSubtitle: storeBroadcastSubtitle,
+            pendingExecutionKeys: pendingExecutionKeys,
+            pendingExecutionKeysByKind: pendingExecutionKeysByKind,
+            pendingVisualExecutionKeys: pendingVisualExecutionKeys
         )
     }
 
@@ -470,6 +518,23 @@ public actor StoreCalendarDispatcher: Sendable {
             )
         }
         return previews
+    }
+
+    /// Returns whether this delivery's visuals are still unseen today.
+    private func claimVisual(
+        for voiceKey: String,
+        at date: Date,
+        commitsImmediately: Bool,
+        pending: inout [String]
+    ) async -> Bool {
+        let key = voiceKey + ":visual"
+        guard !(await executionLogStore.hasExecuted(key: key)) else { return false }
+        if commitsImmediately {
+            await executionLogStore.markExecuted(key: key, at: date)
+        } else {
+            pending.append(key)
+        }
+        return true
     }
 
     private func loadInitialCacheIfNeeded() async {

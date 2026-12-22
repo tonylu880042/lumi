@@ -85,6 +85,8 @@ protected completion operation.
 A departure-monitor error is not departure evidence: it stops the automatic
 presence loop and exposes the existing privacy-safe retry UI while preserving
 the active conversation and device orientation.
+(2026-12-22: the loop is no longer stopped; it retries monitoring the same visit
+automatically. See "iOS automatic recovery" in `SYSTEM_SPEC.md`.)
 
 ### 5. Unexpected disconnect reconnects once
 

@@ -745,6 +745,79 @@ struct GeminiLiveTests {
         await adapter.stop()
     }
 
+    @Test("a failed greeting still hands a new visitor's live conversation off, without enrollment or calendar commit")
+    func failedVisitorGreetingStillOpensMicrophone() async throws {
+        let transport = MockGeminiLiveTransport(holdConnectUntilReleased: true)
+        let greeting = MockGeminiGreetingPlayer()
+        let adapter = GeminiLiveAdapter(
+            tokenSource: StubGeminiTokenSource(),
+            transportFactory: MockGeminiTransportFactory(transports: [transport]),
+            enablesVisitorEnrollmentTools: true,
+            recordedGreeting: greeting
+        )
+        let stream = await adapter.eventUpdates()
+        let log = GeminiEventLog()
+        let collector = Task { for await event in stream { await log.append(event) } }
+        let toolStream = await adapter.toolCallUpdates()
+        let toolCalls = Task {
+            var count = 0
+            for await _ in toolStream { count += 1 }
+            return count
+        }
+
+        try await adapter.start(context: .visitor)
+        await greeting.waitForPlay()
+        await greeting.failPlay()
+        #expect(await waitForCondition { await log.contains(.assistantOutputEnded) })
+        #expect(await transport.microphoneHistory.isEmpty)
+        await transport.releaseConnect()
+        #expect(await waitForCondition { await transport.microphoneHistory == [true] })
+
+        // The visitor never heard the face-feature explanation.
+        await transport.emit(.toolCall(
+            VoiceToolCall(callID: "unheard-1", kind: .beginVisitorEnrollment),
+            functionName: "begin_visitor_enrollment"
+        ))
+        #expect(await waitForCondition {
+            await transport.sentToolResponses.map(\.callID) == ["unheard-1"]
+        })
+        #expect(await transport.microphoneHistory == [true])
+        #expect(await !log.contains(.greetingCompleted))
+        #expect(await !log.contains(.failure))
+
+        await adapter.stop()
+        #expect(await toolCalls.value == 0)
+        collector.cancel()
+        await collector.value
+    }
+
+    @Test("a failed greeting leaves a returning member quiet")
+    func failedMemberGreetingStaysQuiet() async throws {
+        let transport = MockGeminiLiveTransport(holdConnectUntilReleased: false)
+        let greeting = MockGeminiGreetingPlayer()
+        let adapter = GeminiLiveAdapter(
+            tokenSource: StubGeminiTokenSource(),
+            transportFactory: MockGeminiTransportFactory(transports: [transport]),
+            recordedGreeting: greeting
+        )
+        let stream = await adapter.eventUpdates()
+        let log = GeminiEventLog()
+        let collector = Task { for await event in stream { await log.append(event) } }
+
+        try await adapter.start(context: .returningMember)
+        await greeting.waitForPlay()
+        await greeting.failPlay()
+
+        #expect(await waitForCondition { await log.contains(.failure) })
+        #expect(await !log.contains(.greetingCompleted))
+        #expect(await transport.connectCount == 0)
+        #expect(await transport.microphoneHistory.isEmpty)
+
+        await adapter.stop()
+        collector.cancel()
+        await collector.value
+    }
+
     @Test("enrollment mutes mic during begin capture and Lumi's name question, re-enabling only after Lumi finishes asking")
     func enrollmentMutesMicDuringBeginCaptureAndNameQuestion() async throws {
         let transport = MockGeminiLiveTransport(holdConnectUntilReleased: false)
@@ -884,6 +957,272 @@ struct GeminiLiveTests {
         await greeting.finishPlay()
         await adapter.stop()
     }
+
+    @Test("enrollment completion cancels max-duration timer so farewell is not cut off near the 30 s cap")
+    func enrollmentCompletedNearMaxDurationIsNotCutOffByMaxDurationTimer() async throws {
+        let transport = MockGeminiLiveTransport(holdConnectUntilReleased: false)
+        let greeting = MockGeminiGreetingPlayer()
+        let adapter = GeminiLiveAdapter(
+            configuration: GeminiLiveConfiguration(
+                interactionPolicy: .enrollmentOnly,
+                initialSilenceTimeout: .seconds(10),
+                maxLiveConversationDuration: .milliseconds(120),
+                postEnrollmentClosingTimeout: .milliseconds(400)
+            ),
+            tokenSource: StubGeminiTokenSource(),
+            transportFactory: MockGeminiTransportFactory(transports: [transport]),
+            enablesVisitorEnrollmentTools: true,
+            recordedGreeting: greeting
+        )
+
+        try await adapter.start(context: .visitor)
+        await greeting.waitForPlay()
+        await greeting.finishPlay()
+        #expect(await waitForCondition { await transport.microphoneHistory == [true] })
+
+        // Finish enrollment shortly before maxLiveConversationDuration would fire.
+        try await Task.sleep(for: .milliseconds(50))
+        let address = try VoiceMemberAddress(spokenLabel: "小美")
+        try await adapter.sendToolResult(
+            VoiceToolResult(
+                callID: "enroll-near-cap",
+                payload: .enrollmentCompleted(address)
+            )
+        )
+        await transport.emit(.assistantOutputStarted)
+
+        // Wait past the original 120 ms maxLiveConversationDuration cap;
+        // farewell playback must remain uninterrupted.
+        try await Task.sleep(for: .milliseconds(130))
+        #expect(await transport.closeCount == 0)
+
+        // Once the farewell finishes naturally, the connection closes.
+        await transport.emit(.assistantOutputEnded)
+        #expect(await waitForCondition { await transport.closeCount == 1 })
+        await adapter.stop()
+    }
+
+    @Test("forced quiet close while assistant is speaking emits assistantOutputCleared so coordinator does not stall")
+    func forcedQuietCloseDuringAssistantSpeechEmitsAssistantOutputCleared() async throws {
+        let transport = MockGeminiLiveTransport(holdConnectUntilReleased: false)
+        let greeting = MockGeminiGreetingPlayer()
+        let adapter = GeminiLiveAdapter(
+            configuration: GeminiLiveConfiguration(
+                interactionPolicy: .enrollmentOnly,
+                initialSilenceTimeout: .seconds(10),
+                maxLiveConversationDuration: .milliseconds(80)
+            ),
+            tokenSource: StubGeminiTokenSource(),
+            transportFactory: MockGeminiTransportFactory(transports: [transport]),
+            enablesVisitorEnrollmentTools: true,
+            recordedGreeting: greeting
+        )
+
+        let events = await adapter.eventUpdates()
+        let log = GeminiEventLog()
+        let consumer = Task {
+            for await event in events {
+                await log.append(event)
+            }
+        }
+        defer { consumer.cancel() }
+
+        try await adapter.start(context: .visitor)
+        await greeting.waitForPlay()
+        await greeting.finishPlay()
+        #expect(await waitForCondition { await transport.microphoneHistory == [true] })
+
+        // Assistant starts speaking and is still speaking when maxLiveConversationDuration fires.
+        await transport.emit(.assistantOutputStarted)
+        #expect(await waitForCondition { await transport.closeCount == 1 })
+        #expect(await waitForCondition { await log.contains(.assistantOutputCleared) })
+
+        await adapter.stop()
+    }
+    @Test("local enrollment completion protects farewell while tool response is in flight")
+    func farewellDuringSuspendedSend() async throws {
+        let transport = MockGeminiLiveTransport(holdConnectUntilReleased: false)
+        let greeting = MockGeminiGreetingPlayer()
+        let adapter = GeminiLiveAdapter(
+            configuration: .init(maxLiveConversationDuration: .seconds(2)),
+            tokenSource: StubGeminiTokenSource(),
+            transportFactory: MockGeminiTransportFactory(transports: [transport]),
+            enablesVisitorEnrollmentTools: true,
+            recordedGreeting: greeting
+        )
+        try await adapter.start(context: .visitor)
+        await greeting.waitForPlay()
+        await greeting.finishPlay()
+        try #require(await waitForCondition { await transport.microphoneHistory == [true] })
+        let address = try VoiceMemberAddress(spokenLabel: "小美")
+        let call = VoiceToolCall(callID: "pending", kind: .completeVisitorEnrollment(address))
+        await transport.emit(.toolCall(call, functionName: "complete_visitor_enrollment"))
+        try #require(await waitForCondition { await transport.microphoneHistory == [true, false] })
+        await transport.suspendToolSend()
+        let send = Task {
+            try await adapter.sendToolResult(.init(callID: call.callID, payload: .enrollmentCompleted(address)))
+        }
+        #expect(await waitForCondition { await transport.isSendPending })
+        await transport.emit(.assistantOutputStarted)
+        await transport.emit(.assistantOutputEnded)
+        #expect(await waitForCondition { await transport.closeCount == 1 })
+        #expect(await transport.microphoneHistory == [true, false])
+        await transport.releaseToolSend()
+        _ = await send.result
+        await adapter.stop()
+    }
+
+    @Test("no farewell audio closes on the pre-speech deadline even if the tool response hangs")
+    func stalledEnrollmentSendIsBounded() async throws {
+        let transport = MockGeminiLiveTransport(holdConnectUntilReleased: false)
+        let greeting = MockGeminiGreetingPlayer()
+        let adapter = GeminiLiveAdapter(
+            configuration: .init(maxLiveConversationDuration: .seconds(2),
+                                 postEnrollmentClosingTimeout: .milliseconds(50)),
+            tokenSource: StubGeminiTokenSource(),
+            transportFactory: MockGeminiTransportFactory(transports: [transport]),
+            enablesVisitorEnrollmentTools: true,
+            recordedGreeting: greeting
+        )
+        try await adapter.start(context: .visitor)
+        await greeting.waitForPlay()
+        await greeting.finishPlay()
+        try #require(await waitForCondition { await transport.microphoneHistory == [true] })
+        let address = try VoiceMemberAddress(spokenLabel: "小美")
+        await transport.suspendToolSend()
+        let send = Task {
+            try await adapter.sendToolResult(.init(callID: "pending", payload: .enrollmentCompleted(address)))
+        }
+        #expect(await waitForCondition { await transport.isSendPending })
+        #expect(await waitForCondition { await transport.closeCount == 1 })
+        await transport.releaseToolSend()
+        _ = await send.result
+        await adapter.stop()
+    }
+
+    @Test("duplicate enrollment completion and repeated audio starts cannot extend the playback deadline")
+    func duplicateFarewellEventsCannotExtendDeadline() async throws {
+        let transport = MockGeminiLiveTransport(holdConnectUntilReleased: false)
+        let greeting = MockGeminiGreetingPlayer()
+        let adapter = GeminiLiveAdapter(
+            configuration: .init(postEnrollmentClosingTimeout: .seconds(2)),
+            tokenSource: StubGeminiTokenSource(),
+            transportFactory: MockGeminiTransportFactory(transports: [transport]),
+            enablesVisitorEnrollmentTools: true,
+            recordedGreeting: greeting,
+            postEnrollmentPlaybackTimeout: .milliseconds(80)
+        )
+        try await adapter.start(context: .visitor)
+        await greeting.waitForPlay()
+        await greeting.finishPlay()
+        try #require(await waitForCondition { await transport.microphoneHistory == [true] })
+        let address = try VoiceMemberAddress(spokenLabel: "小美")
+        let result = VoiceToolResult(callID: "dup", payload: .enrollmentCompleted(address))
+        try await adapter.sendToolResult(result)
+        await transport.emit(.assistantOutputStarted)
+        for _ in 0 ..< 20 {
+            if await transport.closeCount > 0 { break }
+            try? await adapter.sendToolResult(result)
+            await transport.emit(.assistantOutputStarted)
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(await transport.closeCount == 1)
+        await adapter.stop()
+    }
+
+    /// Commits enrollment while the model's pre-tool speech is still playing.
+    private func commitEnrollmentWhileSpeaking(
+        closingTimeout: Duration,
+        playbackTimeout: Duration
+    ) async throws -> (GeminiLiveAdapter, MockGeminiLiveTransport, VoiceToolResult) {
+        let transport = MockGeminiLiveTransport(holdConnectUntilReleased: false)
+        let greeting = MockGeminiGreetingPlayer()
+        let adapter = GeminiLiveAdapter(
+            configuration: .init(postEnrollmentClosingTimeout: closingTimeout),
+            tokenSource: StubGeminiTokenSource(),
+            transportFactory: MockGeminiTransportFactory(transports: [transport]),
+            enablesVisitorEnrollmentTools: true,
+            recordedGreeting: greeting,
+            postEnrollmentPlaybackTimeout: playbackTimeout
+        )
+        try await adapter.start(context: .visitor)
+        await greeting.waitForPlay()
+        await greeting.finishPlay()
+        try #require(await waitForCondition { await transport.microphoneHistory == [true] })
+        let address = try VoiceMemberAddress(spokenLabel: "小美")
+        let call = VoiceToolCall(callID: "mid-speech", kind: .completeVisitorEnrollment(address))
+        await transport.emit(.assistantOutputStarted)
+        await transport.emit(.toolCall(call, functionName: "complete_visitor_enrollment"))
+        // The mic mute proves the preceding output start was consumed too.
+        try #require(await waitForCondition { await transport.microphoneHistory == [true, false] })
+        let result = VoiceToolResult(callID: call.callID, payload: .enrollmentCompleted(address))
+        try await adapter.sendToolResult(result)
+        return (adapter, transport, result)
+    }
+
+    @Test("end of speech already playing at enrollment commit is not mistaken for the farewell")
+    func precedingSpeechEndDoesNotCloseBeforeFarewell() async throws {
+        let (adapter, transport, _) = try await commitEnrollmentWhileSpeaking(
+            closingTimeout: .milliseconds(500), playbackTimeout: .seconds(5)
+        )
+        await transport.emit(.assistantOutputEnded)
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(await transport.closeCount == 0)
+        await transport.emit(.assistantOutputStarted)
+        try await Task.sleep(for: .milliseconds(600))
+        #expect(await transport.closeCount == 0)
+        await transport.emit(.assistantOutputEnded)
+        #expect(await waitForCondition { await transport.closeCount == 1 })
+        await adapter.stop()
+    }
+
+    @Test("continuous output spanning enrollment commit is not cut at the first-audio deadline")
+    func continuousOutputOutlivesFirstAudioDeadline() async throws {
+        let (adapter, transport, _) = try await commitEnrollmentWhileSpeaking(
+            closingTimeout: .milliseconds(50), playbackTimeout: .seconds(5)
+        )
+        await transport.emit(.turnCompletedWithoutAudio)
+        await transport.emit(.assistantInterrupted)
+        await transport.emit(.assistantOutputStarted)
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(await transport.closeCount == 0)
+        await adapter.stop()
+
+        let (second, secondTransport, _) = try await commitEnrollmentWhileSpeaking(
+            closingTimeout: .milliseconds(50), playbackTimeout: .seconds(5)
+        )
+        await secondTransport.emit(.turnCompletedWithoutAudio)
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(await secondTransport.closeCount == 0)
+        await second.stop()
+    }
+
+    @Test("preceding speech with no farewell closes on the first-audio deadline")
+    func precedingSpeechWithoutFarewellClosesAfterFirstAudioDeadline() async throws {
+        let (adapter, transport, _) = try await commitEnrollmentWhileSpeaking(
+            closingTimeout: .milliseconds(50), playbackTimeout: .seconds(30)
+        )
+        await transport.emit(.assistantOutputEnded)
+        #expect(await waitForCondition { await transport.closeCount == 1 })
+        await adapter.stop()
+    }
+
+    @Test("repeated events cannot extend the preceding-speech deadline")
+    func repeatedEventsCannotExtendPrecedingSpeechDeadline() async throws {
+        let (adapter, transport, result) = try await commitEnrollmentWhileSpeaking(
+            closingTimeout: .seconds(30), playbackTimeout: .milliseconds(80)
+        )
+        for _ in 0 ..< 20 {
+            if await transport.closeCount > 0 { break }
+            try? await adapter.sendToolResult(result)
+            await transport.emit(.assistantOutputStarted)
+            await transport.emit(.turnCompletedWithoutAudio)
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(await transport.closeCount == 1)
+        await adapter.stop()
+    }
+
 }
 
 // MARK: - Test Doubles
@@ -962,6 +1301,15 @@ private actor MockGeminiLiveTransport: GeminiLiveTransport {
     private let stream: AsyncStream<GeminiLiveTransportEvent>
     private let continuation: AsyncStream<GeminiLiveTransportEvent>.Continuation
     private var holdConnectUntilReleased: Bool
+    private var sendGate: CheckedContinuation<Void, Never>?
+    private var shouldSuspendSend = false
+    var isSendPending: Bool { sendGate != nil }
+    func suspendToolSend() { shouldSuspendSend = true }
+    func releaseToolSend() {
+        shouldSuspendSend = false
+        sendGate?.resume()
+        sendGate = nil
+    }
     private var connectGate: CheckedContinuation<Void, Never>?
     private(set) var microphoneHistory: [Bool] = []
     private(set) var sentToolResponses: [SentToolResponse] = []
@@ -1010,6 +1358,9 @@ private actor MockGeminiLiveTransport: GeminiLiveTransport {
     }
 
     func sendToolResult(_ result: VoiceToolResult, functionName: String) async throws {
+        if shouldSuspendSend {
+            await withCheckedContinuation { sendGate = $0 }
+        }
         sentToolResponses.append(SentToolResponse(callID: result.callID, functionName: functionName))
     }
 
@@ -1064,6 +1415,11 @@ private actor MockGeminiGreetingPlayer: RecordedGreetingPlayer {
 
     func waitForPlay() async {
         while playContinuation == nil { await Task.yield() }
+    }
+
+    func failPlay() {
+        playContinuation?.resume(throwing: RecordedVoicePlaybackError.playbackFailed)
+        playContinuation = nil
     }
 
     func finishPlay() {

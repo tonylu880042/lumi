@@ -50,3 +50,47 @@ struct AppDisplayWakeModifier: ViewModifier {
             }
     }
 }
+
+/// Holds a UIKit background task open while Lumi shuts its session down, so the
+/// audio unit and camera really stop before iOS suspends the process.
+@MainActor
+struct AppBackgroundExecution {
+    typealias Begin = @MainActor (
+        _ expiration: @escaping @MainActor () -> Void
+    ) -> UIBackgroundTaskIdentifier
+    typealias End = @MainActor (UIBackgroundTaskIdentifier) -> Void
+
+    private let begin: Begin
+    private let end: End
+
+    init(begin: @escaping Begin, end: @escaping End) {
+        self.begin = begin
+        self.end = end
+    }
+
+    static let uiKit = AppBackgroundExecution(
+        begin: { expiration in
+            UIApplication.shared.beginBackgroundTask(withName: "lumi-session-shutdown") {
+                MainActor.assumeIsolated { expiration() }
+            }
+        },
+        end: { UIApplication.shared.endBackgroundTask($0) }
+    )
+
+    /// Ends the background task exactly once: after `work`, or on expiration.
+    @discardableResult
+    func protect(_ work: Task<Void, Never>) -> Task<Void, Never> {
+        var identifier = UIBackgroundTaskIdentifier.invalid
+        let end = end
+        let finish: @MainActor () -> Void = {
+            guard identifier != .invalid else { return }
+            end(identifier)
+            identifier = .invalid
+        }
+        identifier = begin(finish)
+        return Task {
+            await work.value
+            finish()
+        }
+    }
+}

@@ -143,6 +143,9 @@ public actor AssistantSessionCoordinator {
     private var memberMemoryContext: VoiceMemberMemoryContext?
     private var memberMemoryMutationInProgress = false
     private var pendingCalendarExecutionKeys: [String] = []
+    private var pendingCalendarExecutionKeysByKind: [CalendarDirectivePlaybackKind: String] = [:]
+    private var playedCalendarDirectives: Set<CalendarDirectivePlaybackKind>?
+    private var pendingCalendarVisualExecutionKeys: [String] = []
 
     public init(
         hardware: any HardwareControlPort,
@@ -624,6 +627,9 @@ public actor AssistantSessionCoordinator {
             memberMemoryContext = preparation.memoryContext
             activeCalendarResolution = preparation.calendarResolution
             pendingCalendarExecutionKeys = preparation.calendarResolution.pendingExecutionKeys
+            pendingCalendarExecutionKeysByKind = preparation.calendarResolution.pendingExecutionKeysByKind
+            playedCalendarDirectives = nil
+            pendingCalendarVisualExecutionKeys = preparation.calendarResolution.pendingVisualExecutionKeys
             voiceWasStoppedForConversationEnd = false
             assistantOutputHasStarted = false
             assistantOutputIsActive = false
@@ -742,6 +748,9 @@ public actor AssistantSessionCoordinator {
         memberMemoryContext = nil
         activeCalendarResolution = .standard
         pendingCalendarExecutionKeys = []
+        pendingCalendarExecutionKeysByKind = [:]
+        playedCalendarDirectives = nil
+        pendingCalendarVisualExecutionKeys = []
         voiceRequiresRetry = false
         return state
     }
@@ -940,13 +949,28 @@ public actor AssistantSessionCoordinator {
         case .assistantOutputCleared:
             assistantOutputIsActive = false
             publishVoiceTurnCompletionReadiness()
+        case let .calendarDirectivesPlayed(played):
+            playedCalendarDirectives = played
         case .greetingCompleted:
-            if !pendingCalendarExecutionKeys.isEmpty {
-                let keysToCommit = pendingCalendarExecutionKeys
-                pendingCalendarExecutionKeys = []
-                if let committer = calendarVisitExecutionCommitter {
-                    await committer(keysToCommit)
-                }
+            var keysToCommit = pendingCalendarExecutionKeys
+            if let played = playedCalendarDirectives,
+               !pendingCalendarExecutionKeysByKind.isEmpty
+            {
+                let allowedKeys = Set(
+                    pendingCalendarExecutionKeysByKind
+                        .filter { played.contains($0.key) }
+                        .values
+                )
+                keysToCommit = keysToCommit.filter { allowedKeys.contains($0) }
+            }
+            // Subtitles and celebration were shown whether or not audio played.
+            keysToCommit += pendingCalendarVisualExecutionKeys
+            pendingCalendarExecutionKeys = []
+            pendingCalendarExecutionKeysByKind = [:]
+            pendingCalendarVisualExecutionKeys = []
+            playedCalendarDirectives = nil
+            if !keysToCommit.isEmpty, let committer = calendarVisitExecutionCommitter {
+                await committer(keysToCommit)
             }
         case .conversationEndRequested:
             // Stop the provider before notifying App composition. This keeps

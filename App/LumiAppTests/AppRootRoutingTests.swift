@@ -61,7 +61,7 @@ struct AppRootRoutingTests {
 
         await model.load()
         model.tokenInput = validToken
-        model.authorizationInvalidated()
+        await model.authorizationInvalidated()
 
         #expect(
             AppRootRouting.destination(for: model.state)
@@ -205,7 +205,7 @@ struct AppRootRoutingTests {
     }
 }
 
-private actor RecordingAuthorizationStore: DeviceAuthorizationStore {
+private actor RecordingAuthorizationStore: DeviceAuthorizationSetupStore {
     private(set) var storedToken: DeviceAuthorizationToken?
     private(set) var loadCallCount = 0
     private(set) var saveCallCount = 0
@@ -216,9 +216,18 @@ private actor RecordingAuthorizationStore: DeviceAuthorizationStore {
         storedToken = token
     }
 
-    func load() async throws -> DeviceAuthorizationToken? {
+    private var cleared: DeviceAuthorizationClearReason?
+
+    func setupState() async throws -> DeviceAuthorizationSetupState {
         loadCallCount += 1
-        return storedToken
+        if storedToken != nil { return .manual }
+        return cleared.map(DeviceAuthorizationSetupState.cleared) ?? .unconfigured
+    }
+
+    func insertDefaultIfAbsent(_ token: DeviceAuthorizationToken) async throws -> Bool {
+        guard storedToken == nil, cleared == nil else { return false }
+        try await save(token)
+        return true
     }
 
     func save(_ token: DeviceAuthorizationToken) async throws {
@@ -229,9 +238,10 @@ private actor RecordingAuthorizationStore: DeviceAuthorizationStore {
         storedToken = token
     }
 
-    func remove() async throws {
+    func clearAuthorization(_ reason: DeviceAuthorizationClearReason) async throws {
         removeCallCount += 1
         storedToken = nil
+        cleared = reason
     }
 
     func setSaveFailure(_ failure: StorageFailure) {

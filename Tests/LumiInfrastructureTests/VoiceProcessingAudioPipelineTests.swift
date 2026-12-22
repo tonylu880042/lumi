@@ -515,6 +515,129 @@ struct VoiceProcessingAudioPipelineTests {
         #expect(!backend.isRunning)
     }
 
+    // MARK: - Interruption, reset and clip watchdog
+
+    @Test("a clip that never completes is failed once after its duration plus 3 s")
+    @MainActor
+    func clipWatchdogFailsStuckClip() async throws {
+        let backend = ManualVoiceProcessingUnitBackend(sampleRate: 48_000)
+        let sleeper = ManualSleeper()
+        let pipeline = VoiceProcessingAudioPipeline(
+            backend: backend, clipWatchdogSleep: sleeper.sleep
+        )
+        let results = ClipResults()
+        let url = try writeTemporaryWAV(sampleRate: 24_000, samples: Array(repeating: 1, count: 12_000))
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        try pipeline.startRecordedClip(url: url) { results.values.append($0) }
+        await waitUntil { sleeper.requested.count == 1 }
+        #expect(sleeper.requested == [.milliseconds(3_500)])
+
+        sleeper.fire(0)
+        await waitUntil { !results.values.isEmpty }
+        #expect(results.values == [.completionFailed])
+        #expect(!pipeline.hasActiveRecordedClip)
+        await waitUntil { !backend.isRunning }
+    }
+
+    @Test("a stale watchdog cannot stop a newer clip")
+    @MainActor
+    func staleWatchdogIsIgnored() async throws {
+        let backend = ManualVoiceProcessingUnitBackend(sampleRate: 48_000)
+        let sleeper = ManualSleeper()
+        let pipeline = VoiceProcessingAudioPipeline(
+            backend: backend, clipWatchdogSleep: sleeper.sleep
+        )
+        let first = ClipResults()
+        let second = ClipResults()
+        let url = try writeTemporaryWAV(sampleRate: 24_000, samples: Array(repeating: 1, count: 120))
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        try pipeline.startRecordedClip(url: url) { first.values.append($0) }
+        await waitUntil { sleeper.requested.count == 1 }
+        _ = backend.pullPlayoutFrames(count: 240)
+        await waitUntil { !first.values.isEmpty }
+        try pipeline.startRecordedClip(url: url) { second.values.append($0) }
+        await waitUntil { sleeper.requested.count == 2 }
+
+        sleeper.fire(0)
+        for _ in 0 ..< 256 { await Task.yield() }
+
+        #expect(first.values == [.finished])
+        #expect(second.values.isEmpty)
+        #expect(pipeline.hasActiveRecordedClip)
+        #expect(sleeper.cancelled(0))
+        pipeline.stopRecordedClip()
+        await waitUntil { sleeper.cancelled(1) }
+    }
+
+    @Test("an interruption fails the active clip once and leaves a truthful stopped unit")
+    @MainActor
+    func interruptionFailsActiveClip() async throws {
+        let backend = ManualVoiceProcessingUnitBackend(sampleRate: 48_000)
+        let pipeline = VoiceProcessingAudioPipeline(backend: backend)
+        let results = ClipResults()
+        let url = try writeTemporaryWAV(sampleRate: 24_000, samples: Array(repeating: 1, count: 12_000))
+        defer { try? FileManager.default.removeItem(at: url) }
+        try pipeline.startRecordedClip(url: url) { results.values.append($0) }
+
+        pipeline.handleAudioInterruptionBegan()
+        pipeline.handleAudioInterruptionBegan()
+        await waitUntil { !results.values.isEmpty }
+        pipeline.handleAudioInterruptionEnded()
+        for _ in 0 ..< 256 { await Task.yield() }
+
+        #expect(results.values == [.completionFailed])
+        #expect(!pipeline.hasActiveRecordedClip)
+        #expect(!backend.isRunning)
+        #expect(backend.startCount == 1)
+    }
+
+    @Test("the unit restarts after an interruption only while the pipeline has users")
+    func interruptionRestartsLiveSession() {
+        let backend = ManualVoiceProcessingUnitBackend(sampleRate: 48_000)
+        let pipeline = VoiceProcessingAudioPipeline(backend: backend)
+        pipeline.handleAudioInterruptionBegan()
+        pipeline.handleAudioInterruptionEnded()
+        #expect(backend.startCount == 0)
+
+        pipeline.setDirectLiveStreamingActive(true)
+        pipeline.handleAudioInterruptionBegan()
+        #expect(!backend.isRunning)
+        pipeline.handleAudioInterruptionEnded()
+        #expect(backend.isRunning)
+        #expect(backend.startCount == 2)
+        #expect(backend.stopCount == 1)
+    }
+
+    @Test("a media services reset discards the old unit and starts a new one")
+    func mediaServicesResetRebuildsUnit() {
+        let backend = ManualVoiceProcessingUnitBackend(sampleRate: 48_000)
+        let pipeline = VoiceProcessingAudioPipeline(backend: backend)
+        pipeline.setSessionAudioEnabled(true)
+
+        pipeline.handleMediaServicesReset()
+
+        #expect(backend.stopCount == 1)
+        #expect(backend.startCount == 2)
+        #expect(backend.isRunning)
+    }
+
+    @Test("a route change rebuilds only a dead or wrongly configured unit")
+    func routeChangeRebuildsDeadUnit() {
+        let backend = ManualVoiceProcessingUnitBackend(sampleRate: 48_000)
+        let pipeline = VoiceProcessingAudioPipeline(backend: backend)
+        pipeline.setSessionAudioEnabled(true)
+
+        pipeline.handleAudioRouteChange()
+        #expect(backend.startCount == 1)
+
+        backend.needsRestart = true
+        pipeline.handleAudioRouteChange()
+        #expect(backend.stopCount == 1)
+        #expect(backend.startCount == 2)
+    }
+
     private func writeTemporaryWAV(sampleRate: UInt32, samples: [Int16]) throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("lumi-vpio-test-\(UUID().uuidString).wav")
@@ -551,13 +674,50 @@ struct VoiceProcessingAudioPipelineTests {
 
     @MainActor
     private func waitUntil(_ predicate: () -> Bool) async {
-        while !predicate() {
+        // Bounded so a missing callback fails the test instead of hanging it.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !predicate(), ContinuousClock.now < deadline {
             await Task.yield()
         }
     }
 }
 
+@MainActor
+private final class ClipResults {
+    var values: [RecordedVoicePlayerDriverCompletion] = []
+}
+
+/// Sleeps until the test fires it; records whether it was cancelled.
+private final class ManualSleeper: @unchecked Sendable {
+    private let lock = NSLock()
+    private var durations: [Duration] = []
+    private var gates: [AsyncStream<Void>.Continuation] = []
+    private var cancelledIndices: Set<Int> = []
+
+    var requested: [Duration] { lock.withLock { durations } }
+    func cancelled(_ index: Int) -> Bool { lock.withLock { cancelledIndices.contains(index) } }
+    func fire(_ index: Int) {
+        let gate = lock.withLock { gates[index] }
+        gate.yield()
+    }
+
+    var sleep: @Sendable (Duration) async throws -> Void {
+        { [self] duration in
+            let gate = AsyncStream<Void>.makeStream()
+            let index = lock.withLock {
+                durations.append(duration)
+                gates.append(gate.continuation)
+                return gates.count - 1
+            }
+            for await _ in gate.stream { return }
+            lock.withLock { _ = cancelledIndices.insert(index) }
+            throw CancellationError()
+        }
+    }
+}
+
 private final class ManualVoiceProcessingUnitBackend: VoiceProcessingUnitBackend, @unchecked Sendable {
+    var needsRestart = false
     private let lock = NSLock()
     private(set) var startCount = 0
     private(set) var stopCount = 0

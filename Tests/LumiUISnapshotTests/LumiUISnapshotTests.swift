@@ -11,6 +11,34 @@ import LumiUI
 /// or SwiftUI's animation scheduler.
 @MainActor
 final class LumiUISnapshotTests: XCTestCase {
+    func testComparisonIgnoresOnlyLabelRows() {
+        // Two tile rows of 190 pt at scale 2; each ends in a 32 pt label.
+        let width = 8
+        let height = 2 * 190 * 2
+        let blank = PixelImage(
+            width: width, height: height,
+            data: [UInt8](repeating: 0, count: width * height * 4)
+        )
+        func changing(rows: Range<Int>) -> PixelImage {
+            var data = blank.data
+            for index in (rows.lowerBound * width * 4) ..< (rows.upperBound * width * 4) {
+                data[index] = 255
+            }
+            return PixelImage(width: width, height: height, data: data)
+        }
+
+        for label in [316 ..< 380, 696 ..< 760] {
+            XCTAssertFalse(blank.compare(with: changing(rows: label)).hasDifferences)
+        }
+        // Two changed rows are 16 pixels, above the 8-pixel allowance.
+        for avatar in [0 ..< 2, 314 ..< 316, 380 ..< 382, 694 ..< 696] {
+            XCTAssertTrue(blank.compare(with: changing(rows: avatar)).hasDifferences)
+        }
+        XCTAssertEqual(
+            blank.compare(with: blank).pixelCount, width * 2 * 158 * 2
+        )
+    }
+
     func testBaseStatesMatrix() throws {
         try SnapshotVerifier.verify(.baseStates, tiles: SnapshotMatrixFactory.baseStates())
     }

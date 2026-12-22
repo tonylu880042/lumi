@@ -147,7 +147,7 @@ protocol KeychainDeviceAuthorizationStoreClient: Sendable {
 }
 
 /// Stores one device authorization token in a namespaced generic-password item.
-public struct KeychainDeviceAuthorizationStore: DeviceAuthorizationStore, Sendable {
+public struct KeychainDeviceAuthorizationStore: DeviceAuthorizationStore, DeviceAuthorizationSetupStore {
     /// The one fixed, non-sensitive generic-password account.
     static let account = "device-authorization"
 
@@ -177,7 +177,23 @@ public struct KeychainDeviceAuthorizationStore: DeviceAuthorizationStore, Sendab
         self.client = client
     }
 
+    // One Keychain item makes clearing the secret and disabling auto-setup atomic.
+    // Legacy 43-byte values remain valid manual credentials across app upgrades.
+    private static let automaticPrefix = "auto:"
+    private static let resetMarker = "cleared:reset"
+    private static let invalidMarker = "cleared:invalidated"
+
     public func load() async throws -> DeviceAuthorizationToken? {
+        try await readRecord().token
+    }
+
+    public func setupState() async throws -> DeviceAuthorizationSetupState {
+        try await readRecord().state
+    }
+
+    private func readRecord() async throws -> (
+        state: DeviceAuthorizationSetupState, token: DeviceAuthorizationToken?
+    ) {
         let request = makeRequest(
             intent: .copy,
             data: nil,
@@ -189,45 +205,56 @@ public struct KeychainDeviceAuthorizationStore: DeviceAuthorizationStore, Sendab
 
         switch result.status {
         case .itemNotFound:
-            return nil
+            return (.unconfigured, nil)
         case .success:
-            guard
-                let data = result.data,
-                let rawValue = String(data: data, encoding: .utf8),
-                let token = DeviceAuthorizationToken(rawValue: rawValue)
-            else {
+            guard let data = result.data, let value = String(data: data, encoding: .utf8) else {
                 throw KeychainDeviceAuthorizationStoreError.invalidStoredData
             }
-            return token
+            if value == Self.resetMarker { return (.cleared(.reset), nil) }
+            if value == Self.invalidMarker { return (.cleared(.invalidated), nil) }
+            let isAutomatic = value.hasPrefix(Self.automaticPrefix)
+            let raw = isAutomatic ? String(value.dropFirst(Self.automaticPrefix.count)) : value
+            guard let token = DeviceAuthorizationToken(rawValue: raw) else {
+                throw KeychainDeviceAuthorizationStoreError.invalidStoredData
+            }
+            return (isAutomatic ? .automatic : .manual, token)
         case .duplicateItem, .failure:
             throw KeychainDeviceAuthorizationStoreError.keychainFailure
         }
     }
 
+    public func insertDefaultIfAbsent(_ token: DeviceAuthorizationToken) async throws -> Bool {
+        try await insert(Data((Self.automaticPrefix + token.rawValue).utf8))
+    }
+
     public func save(_ token: DeviceAuthorizationToken) async throws {
-        let data = Data(token.rawValue.utf8)
+        try await upsert(Data(token.rawValue.utf8))
+    }
+
+    public func clearAuthorization(_ reason: DeviceAuthorizationClearReason) async throws {
+        let marker = reason == .reset ? Self.resetMarker : Self.invalidMarker
+        try await upsert(Data(marker.utf8))
+    }
+
+    private func insert(_ data: Data) async throws -> Bool {
         let addRequest = makeRequest(intent: .add, data: data, returnsData: false)
         let addStatus = try await performClient {
             try await client.add(addRequest)
         }
 
         switch addStatus {
-        case .success:
-            return
-        case .duplicateItem:
-            try Task.checkCancellation()
-            let updateRequest = makeRequest(
-                intent: .update,
-                data: data,
-                returnsData: false
-            )
-            let updateStatus = try await performClient {
-                try await client.update(updateRequest)
-            }
-            guard updateStatus == .success else {
-                throw KeychainDeviceAuthorizationStoreError.keychainFailure
-            }
+        case .success: return true
+        case .duplicateItem: return false
         case .itemNotFound, .failure:
+            throw KeychainDeviceAuthorizationStoreError.keychainFailure
+        }
+    }
+
+    private func upsert(_ data: Data) async throws {
+        if try await insert(data) { return }
+        let request = makeRequest(intent: .update, data: data, returnsData: false)
+        let status = try await performClient { try await client.update(request) }
+        guard status == .success else {
             throw KeychainDeviceAuthorizationStoreError.keychainFailure
         }
     }

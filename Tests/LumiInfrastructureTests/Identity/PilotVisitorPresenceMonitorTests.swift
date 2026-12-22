@@ -16,6 +16,55 @@ struct PilotVisitorPresenceMonitorTests {
         }
         #expect(await source.stopCount == 1)
     }
+    @Test("frames flowing is reported once per wait, after the first successful probe")
+    func reportsFramesFlowing() async throws {
+        let arrival = PresenceEvidenceSource(results: [false, false, true])
+        let departure = PresenceEvidenceSource(results: [true, false, false])
+        let arrivalSignals = DepartureCounter()
+        let departureSignals = DepartureCounter()
+
+        try await PilotVisitorPresenceMonitor(source: arrival, arrivalPollInterval: .zero)
+            .waitForVisitor(
+                onGuidanceChange: { _ in },
+                onFramesFlowing: { await arrivalSignals.increment() }
+            )
+        try await PilotVisitorPresenceMonitor(
+            source: departure,
+            departureAbsenceDuration: .seconds(3),
+            clock: SequencePresenceClock(values: [.seconds(0), .seconds(1), .seconds(4)])
+        ).waitForDeparture(
+            allowsPersonChangeDetection: { false },
+            onFramesFlowing: { await departureSignals.increment() }
+        )
+
+        #expect(await arrivalSignals.count == 1)
+        #expect(await departureSignals.count == 1)
+    }
+
+    @Test("a stalled camera never reports frames flowing")
+    func stallReportsNoFrames() async {
+        let signals = DepartureCounter()
+        let monitor = PilotVisitorPresenceMonitor(source: StalledPresenceEvidenceSource())
+        await #expect(throws: VisitorPresenceMonitoringError.stalled) {
+            try await monitor.waitForVisitor(
+                onGuidanceChange: { _ in },
+                onFramesFlowing: { await signals.increment() }
+            )
+        }
+        #expect(await signals.count == 0)
+    }
+
+    @Test("denied camera access is reported as a distinct failure")
+    func reportsDeniedCameraAccess() async {
+        let monitor = PilotVisitorPresenceMonitor(source: DeniedPresenceEvidenceSource())
+        await #expect(throws: VisitorPresenceMonitoringError.cameraPermissionDenied) {
+            try await monitor.waitForVisitor()
+        }
+        await #expect(throws: VisitorPresenceMonitoringError.cameraPermissionDenied) {
+            try await monitor.waitForDeparture()
+        }
+    }
+
     @Test("arrival reports probe count and embedding work without changing presence result")
     func measuresArrivalCost() async throws {
         let source = PresenceEvidenceSource(results: [false, false, true])
@@ -353,6 +402,12 @@ private actor StalledPresenceEvidenceSource: PilotVisitorPresenceEvidenceSource 
     func startCamera() async throws {}
     func stopCamera() async { stopCount += 1 }
     func captureUsableFace() async throws -> Bool { throw IdentityCalibrationError.stalled }
+}
+
+private actor DeniedPresenceEvidenceSource: PilotVisitorPresenceEvidenceSource {
+    func startCamera() async throws { throw IdentityCalibrationError.cameraPermissionDenied }
+    func stopCamera() async {}
+    func captureUsableFace() async throws -> Bool { false }
 }
 
 private final class PresenceDiagnosticRecorder: @unchecked Sendable {

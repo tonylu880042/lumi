@@ -239,6 +239,10 @@ public enum VoiceSessionEvent: Equatable, Sendable {
     /// This boundary is intentionally distinct so a generated opener cannot
     /// be counted as a completed greeting after cancellation or barge-in.
     case assistantOutputCleared
+    /// Reports the subset of trackable calendar voice directives that actually
+    /// played audio during the greeting. Emitted immediately before
+    /// `greetingCompleted` when a player tracks per-directive playback.
+    case calendarDirectivesPlayed(Set<CalendarDirectivePlaybackKind>)
     /// A local or provider opening completed successfully and the session is
     /// ready to count one meeting.
     case greetingCompleted

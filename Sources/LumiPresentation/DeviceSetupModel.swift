@@ -36,14 +36,16 @@ public final class DeviceSetupModel {
         self.controller = controller
     }
 
-    /// Loads only the current provisioned/missing status; no stored secret is
+    /// Prepares first-run authorization. No stored secret is
     /// copied into Presentation state.
     public func load() async {
         state = .loading
         tokenInput = ""
 
         do {
-            switch try await controller.authorizationStatus() {
+            switch try await controller.prepareForLaunch() {
+            case .invalidated:
+                state = .setup(message: Self.authorizationInvalidMessage)
             case .missing:
                 state = .setup(message: nil)
             case .provisioned:
@@ -103,11 +105,13 @@ public final class DeviceSetupModel {
         tokenInput = ""
     }
 
-    /// Deletes only through the injected Application controller after the
-    /// confirmation intent has been presented.
+    /// Called only by a dialog's destructive confirmation action. The settings
+    /// sheet owns its own presentation flag, and SwiftUI may dismiss either
+    /// dialog before its async action runs.
     public func confirmReset() async {
-        guard isResetConfirmationPresented else { return }
+        guard state == .ready else { return }
         isResetConfirmationPresented = false
+        state = .saving
 
         do {
             try await controller.reset()
@@ -121,10 +125,19 @@ public final class DeviceSetupModel {
 
     /// Routes a semantic broker authorization invalidation to setup without
     /// exposing HTTP/provider details.
-    public func authorizationInvalidated() {
+    public func authorizationInvalidated() async {
+        guard state == .ready else { return }
         isResetConfirmationPresented = false
         tokenInput = ""
-        state = .setup(message: Self.authorizationInvalidMessage)
+        state = .saving
+        do {
+            // Leaving the ready route cancels its voice task. Finish the
+            // accepted rejection independently before allowing a new paste.
+            try await Task { [controller] in try await controller.invalidate() }.value
+            state = .setup(message: Self.authorizationInvalidMessage)
+        } catch {
+            state = .failure(message: Self.retryableFailureMessage)
+        }
     }
 
     /// Begins reconfiguration from the authorization-invalid state without

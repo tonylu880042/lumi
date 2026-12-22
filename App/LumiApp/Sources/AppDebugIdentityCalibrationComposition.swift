@@ -227,6 +227,26 @@ actor AppVisitorPresenceMonitoringPortProxy: VisitorPresenceMonitoringPort {
         )
     }
 
+    func waitForVisitor(
+        onGuidanceChange: @escaping @Sendable (VisitorPresenceGuidance) async -> Void,
+        onFramesFlowing: @escaping @Sendable () async -> Void
+    ) async throws {
+        try await loadPort().waitForVisitor(
+            onGuidanceChange: onGuidanceChange,
+            onFramesFlowing: onFramesFlowing
+        )
+    }
+
+    func waitForDeparture(
+        allowsPersonChangeDetection: @escaping @Sendable () async -> Bool,
+        onFramesFlowing: @escaping @Sendable () async -> Void
+    ) async throws {
+        try await loadPort().waitForDeparture(
+            allowsPersonChangeDetection: allowsPersonChangeDetection,
+            onFramesFlowing: onFramesFlowing
+        )
+    }
+
     func stop() async {
         guard let cachedPort else { return }
         await cachedPort.stop()

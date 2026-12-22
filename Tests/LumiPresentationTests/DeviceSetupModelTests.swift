@@ -50,6 +50,50 @@ struct DeviceSetupModelTests {
         #expect(await store.storedToken == token)
     }
 
+    @Test("reset survives relaunch and a manual replacement survives a changed Preview default")
+    func resetAndManualReplacementSurviveRelaunch() async throws {
+        let token = try #require(DeviceAuthorizationToken(rawValue: validToken))
+        let other = try #require(DeviceAuthorizationToken(rawValue: String(repeating: "A", count: 43)))
+        let store = RecordingDeviceAuthorizationStore()
+        func launch(_ seed: DeviceAuthorizationToken) async -> DeviceSetupModel {
+            let model = DeviceSetupModel(controller: .init(store: store, defaultToken: seed))
+            await model.load()
+            return model
+        }
+        let first = await launch(token)
+        #expect(first.state == .ready)
+        _ = await launch(other)
+        #expect(await store.storedToken == token)
+        first.requestReset()
+        await first.confirmReset()
+        let second = await launch(token)
+        #expect(second.state == .setup(message: nil))
+        #expect(await store.storedToken == nil)
+        await second.savePastedAuthorization(other.rawValue)
+        let third = await launch(token)
+        #expect(third.state == .ready)
+        #expect(await store.storedToken == other)
+        #expect(await store.saveCallCount == 2)
+    }
+
+    @Test("a rejected credential stays invalid across relaunch until manually replaced")
+    func invalidationSurvivesRelaunch() async throws {
+        let token = try #require(DeviceAuthorizationToken(rawValue: validToken))
+        let store = RecordingDeviceAuthorizationStore()
+        let model = DeviceSetupModel(controller: .init(store: store, defaultToken: token))
+        await model.load()
+        await model.authorizationInvalidated()
+        let reopened = DeviceSetupModel(controller: .init(store: store, defaultToken: token))
+        await reopened.load()
+        #expect(reopened.state == .setup(message: DeviceSetupModel.authorizationInvalidMessage))
+        #expect(await store.storedToken == nil)
+        reopened.beginReconfiguration()
+        await reopened.savePastedAuthorization(String(repeating: "A", count: 43))
+        await reopened.load()
+        #expect(reopened.state == .ready)
+        #expect(await store.storedToken != token)
+    }
+
     @Test("save transitions through saving, reaches ready, and clears transient input")
     func saveTransitionsAndClearsInput() async throws {
         let store = SuspendingDeviceAuthorizationStore()
@@ -164,6 +208,19 @@ struct DeviceSetupModelTests {
         #expect(await store.storedToken == token)
     }
 
+    @Test("the settings sheet confirms reset using its own dialog")
+    func settingsResetAfterLocalConfirmation() async throws {
+        let token = try #require(DeviceAuthorizationToken(rawValue: validToken))
+        let store = RecordingDeviceAuthorizationStore(token: token)
+        let model = DeviceSetupModel(controller: .init(store: store, defaultToken: token))
+        await model.load()
+        #expect(!model.isResetConfirmationPresented)
+        await model.confirmReset()
+        #expect(await store.removeCallCount == 1)
+        await model.load()
+        #expect(model.state == .setup(message: nil))
+    }
+
     @Test("confirmed reset removes only the injected environment store and returns setup")
     func confirmedResetUsesOnlyInjectedStore() async throws {
         let token = try #require(DeviceAuthorizationToken(rawValue: validToken))
@@ -228,11 +285,38 @@ struct DeviceSetupModelTests {
         model.tokenInput = validToken
         model.requestReset()
 
-        model.authorizationInvalidated()
+        await model.authorizationInvalidated()
 
         #expect(model.state == .setup(message: DeviceSetupModel.authorizationInvalidMessage))
         #expect(model.tokenInput.isEmpty)
         #expect(model.isResetConfirmationPresented == false)
+    }
+
+    @Test("leaving ready during a broker rejection cannot cancel invalidation persistence")
+    func invalidationSurvivesSessionTeardown() async throws {
+        let token = try #require(DeviceAuthorizationToken(rawValue: validToken))
+        let store = RecordingDeviceAuthorizationStore(token: token)
+        let model = DeviceSetupModel(controller: .init(store: store, defaultToken: token))
+        await model.load()
+        let task = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            await model.authorizationInvalidated()
+        }
+        await task.value
+        #expect(model.state == .setup(message: DeviceSetupModel.authorizationInvalidMessage))
+        #expect(await store.storedToken == nil)
+    }
+
+    @Test("failed invalidation never falls back to an automatic replacement")
+    func invalidationFailureIsRetryable() async throws {
+        let token = try #require(DeviceAuthorizationToken(rawValue: validToken))
+        let store = RecordingDeviceAuthorizationStore(token: token)
+        await store.setRemoveFailure(TestStorageFailure(marker: marker))
+        let model = DeviceSetupModel(controller: .init(store: store, defaultToken: token))
+        await model.load()
+        await model.authorizationInvalidated()
+        #expect(model.state == .failure(message: DeviceSetupModel.retryableFailureMessage))
+        #expect(await store.saveCallCount == 0)
     }
 
     @Test("begin reconfiguration clears invalid setup state without touching authorization storage")
@@ -242,7 +326,7 @@ struct DeviceSetupModelTests {
         let model = DeviceSetupModel(controller: DeviceAuthorizationController(store: store))
         await model.load()
 
-        model.authorizationInvalidated()
+        await model.authorizationInvalidated()
         model.tokenInput = validToken
         model.requestReset()
 
@@ -312,7 +396,7 @@ struct DeviceSetupModelTests {
         } onChange: {
             stateObserver.record()
         }
-        model.authorizationInvalidated()
+        await model.authorizationInvalidated()
 
         let inputObserver = ObservationRecorder()
         withObservationTracking {
@@ -322,7 +406,7 @@ struct DeviceSetupModelTests {
         }
         model.tokenInput = validToken
 
-        model.authorizationInvalidated()
+        await model.authorizationInvalidated()
         let resetObserver = ObservationRecorder()
         withObservationTracking {
             _ = model.isResetConfirmationPresented
@@ -337,7 +421,7 @@ struct DeviceSetupModelTests {
     }
 }
 
-private actor RecordingDeviceAuthorizationStore: DeviceAuthorizationStore {
+private actor RecordingDeviceAuthorizationStore: DeviceAuthorizationSetupStore {
     private(set) var storedToken: DeviceAuthorizationToken?
     private(set) var loadCallCount = 0
     private(set) var saveCallCount = 0
@@ -352,9 +436,18 @@ private actor RecordingDeviceAuthorizationStore: DeviceAuthorizationStore {
         storedToken = token
     }
 
-    func load() async throws -> DeviceAuthorizationToken? {
+    private var cleared: DeviceAuthorizationClearReason?
+
+    func setupState() async throws -> DeviceAuthorizationSetupState {
         loadCallCount += 1
-        return storedToken
+        if storedToken != nil { return .manual }
+        return cleared.map(DeviceAuthorizationSetupState.cleared) ?? .unconfigured
+    }
+
+    func insertDefaultIfAbsent(_ token: DeviceAuthorizationToken) async throws -> Bool {
+        guard storedToken == nil, cleared == nil else { return false }
+        try await save(token)
+        return true
     }
 
     func save(_ token: DeviceAuthorizationToken) async throws {
@@ -364,11 +457,12 @@ private actor RecordingDeviceAuthorizationStore: DeviceAuthorizationStore {
         storedToken = token
     }
 
-    func remove() async throws {
+    func clearAuthorization(_ reason: DeviceAuthorizationClearReason) async throws {
         removeCallCount += 1
         if removeCancellation { throw CancellationError() }
         if let removeFailure { throw removeFailure }
         storedToken = nil
+        cleared = reason
     }
 
     func setSaveFailure(_ failure: TestStorageFailure) {
@@ -392,7 +486,7 @@ private actor RecordingDeviceAuthorizationStore: DeviceAuthorizationStore {
     }
 }
 
-private actor SuspendingDeviceAuthorizationStore: DeviceAuthorizationStore {
+private actor SuspendingDeviceAuthorizationStore: DeviceAuthorizationSetupStore {
     private(set) var savedTokens: [DeviceAuthorizationToken] = []
     private let saveEntryStream: AsyncStream<Void>
     private let saveEntryContinuation: AsyncStream<Void>.Continuation
@@ -416,9 +510,8 @@ private actor SuspendingDeviceAuthorizationStore: DeviceAuthorizationStore {
         saveReleaseContinuation = release.continuation
     }
 
-    func load() async throws -> DeviceAuthorizationToken? {
-        nil
-    }
+    func setupState() async throws -> DeviceAuthorizationSetupState { .unconfigured }
+    func insertDefaultIfAbsent(_: DeviceAuthorizationToken) async throws -> Bool { false }
 
     func save(_ token: DeviceAuthorizationToken) async throws {
         savePending = true
@@ -432,7 +525,7 @@ private actor SuspendingDeviceAuthorizationStore: DeviceAuthorizationStore {
         savedTokens.append(token)
     }
 
-    func remove() async throws {}
+    func clearAuthorization(_: DeviceAuthorizationClearReason) async throws {}
 
     func waitForSaveEntry() async {
         if savePending { return }

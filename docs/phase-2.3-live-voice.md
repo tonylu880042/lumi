@@ -173,8 +173,27 @@ observation is a transient unusable frame, not a terminal continuous-stage
 failure. The presence monitor keeps its camera lease and waits for a newer
 frame. Camera startup and stream failures still use the generic retry UI, while
 calibration, enrollment, and identity decisions retain fail-closed behavior.
+(2026-12-22: the loop now also retries these automatically; see "iOS automatic
+recovery" in `SYSTEM_SPEC.md`.)
 
 ## 4. Device Provisioning and Keychain Contract
+
+### 2026-12-18 Preview pilot amendment
+
+The TestFlight configuration currently archives against Preview. As a scoped
+exception to sections 3.2 and 4.1–4.2, an optional Preview device token supplied
+at build time may initialize a missing Keychain item once. It is present in
+the built app and shared by that build's testers. Keep it out of source control,
+logs and Production. Server API keys remain server-only.
+
+Launch preparation uses an insert-only operation. Status checks never write.
+A valid legacy or manually pasted token and an earlier automatic token all
+survive a change in the default. A confirmed reset or authorization rejection
+replaces the token with a non-secret marker in the same device-only item.
+After relaunch, reset opens setup and rejection shows `裝置授權已失效` until
+reconfiguration. Manual setup replaces the marker. Unreadable items report a
+storage failure and remain untouched. A missing item from before this change
+has no reset history and is indistinguishable from a first installation.
 
 ### 4.1 Token properties
 

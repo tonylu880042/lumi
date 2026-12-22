@@ -59,3 +59,24 @@ public protocol DeviceAuthorizationStore: Sendable {
     func save(_ token: DeviceAuthorizationToken) async throws
     func remove() async throws
 }
+
+public enum DeviceAuthorizationClearReason: Sendable, Equatable {
+    case reset
+    case invalidated
+}
+
+public enum DeviceAuthorizationSetupState: Sendable, Equatable {
+    case unconfigured
+    case automatic
+    case manual
+    case cleared(DeviceAuthorizationClearReason)
+}
+
+/// Setup operations keep first use distinct from a deliberate removal.
+/// The absence check and initial write must be atomic across app roots.
+public protocol DeviceAuthorizationSetupStore: Sendable {
+    func setupState() async throws -> DeviceAuthorizationSetupState
+    func insertDefaultIfAbsent(_ token: DeviceAuthorizationToken) async throws -> Bool
+    func save(_ token: DeviceAuthorizationToken) async throws
+    func clearAuthorization(_ reason: DeviceAuthorizationClearReason) async throws
+}

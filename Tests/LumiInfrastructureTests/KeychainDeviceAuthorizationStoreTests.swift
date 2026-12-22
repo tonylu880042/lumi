@@ -11,6 +11,45 @@ struct KeychainDeviceAuthorizationStoreTests {
     private let tokenMarker = "raw-token-marker-must-not-escape"
     private let serviceMarker = "service-marker-must-not-escape"
 
+    @Test("one device-only record preserves setup decisions across new controllers and app updates")
+    func persistedDecisions() async throws {
+        let client = RecordingKeychainDeviceAuthorizationClient()
+        let store = try makeStore(service: previewService, client: client)
+        let token = try #require(DeviceAuthorizationToken(rawValue: tokenRawValue))
+        let other = try #require(DeviceAuthorizationToken(rawValue: String(repeating: "A", count: 43)))
+        let initial = DeviceAuthorizationController(store: store, defaultToken: token)
+        #expect(try await initial.prepareForLaunch() == .provisioned)
+        #expect(try await store.setupState() == .automatic)
+        #expect(try await store.load() == token)
+        let reopened = try makeStore(service: previewService, client: client)
+        let updated = DeviceAuthorizationController(store: reopened, defaultToken: other)
+        #expect(try await updated.prepareForLaunch() == .provisioned)
+        #expect(try await reopened.load() == token)
+        try await updated.reset()
+        #expect(try await initial.prepareForLaunch() == .missing)
+        #expect(try await store.load() == nil)
+        try await initial.save(rawValue: other.rawValue)
+        #expect(try await reopened.setupState() == .manual)
+        #expect(try await initial.prepareForLaunch() == .provisioned)
+        #expect(try await store.load() == other)
+        try await updated.invalidate()
+        #expect(try await initial.prepareForLaunch() == .invalidated)
+        #expect(try await store.load() == nil)
+        try await updated.save(rawValue: tokenRawValue)
+        #expect(try await initial.authorizationStatus() == .provisioned)
+        #expect(try await store.load() == token)
+    }
+
+    @Test("concurrent first-run insert cannot overwrite a manual token or reset marker")
+    func defaultInsertNeverUpdatesAnExistingItem() async throws {
+        let client = RecordingKeychainDeviceAuthorizationClient()
+        let store = try makeStore(service: previewService, client: client)
+        let token = try #require(DeviceAuthorizationToken(rawValue: tokenRawValue))
+        await client.setAddStatus(.duplicateItem)
+        #expect(try await store.insertDefaultIfAbsent(token) == false)
+        #expect(await client.summaries.map(\.intent) == [.add])
+    }
+
     @Test("rejects empty and whitespace-only services")
     func rejectsInvalidServices() {
         #expect(throws: KeychainDeviceAuthorizationStoreError.invalidService) {
@@ -162,6 +201,9 @@ struct KeychainDeviceAuthorizationStoreTests {
 
         let services = await client.summaries.map(\.service)
         #expect(services == [previewService, productionService])
+        try await preview.clearAuthorization(.reset)
+        #expect(try await preview.setupState() == .cleared(.reset))
+        #expect(try await production.load() == token)
     }
 
     @Test("remove treats not-found as an idempotent success")
@@ -253,29 +295,40 @@ private actor RecordingKeychainDeviceAuthorizationClient:
 {
     private(set) var summaries: [KeychainRequestSummary] = []
     private var addStatus: KeychainOperationStatus = .success
-    private var copyResult = KeychainCopyResult(status: .itemNotFound, data: nil)
+    private var copyResult: KeychainCopyResult?
+    private var items: [String: Data] = [:]
     private var updateStatus: KeychainOperationStatus = .success
     private var deleteStatus: KeychainOperationStatus = .success
     private var copyCancellation = false
 
     func add(_ request: KeychainRequest) async throws -> KeychainOperationStatus {
         summaries.append(request.summary)
+        if addStatus == .success {
+            if items[request.service] != nil { return .duplicateItem }
+            items[request.service] = request.data
+        }
         return addStatus
     }
 
     func copy(_ request: KeychainRequest) async throws -> KeychainCopyResult {
         summaries.append(request.summary)
         if copyCancellation { throw CancellationError() }
-        return copyResult
+        if let copyResult { return copyResult }
+        guard let data = items[request.service] else { return .init(status: .itemNotFound, data: nil) }
+        return .init(status: .success, data: data)
     }
 
     func update(_ request: KeychainRequest) async throws -> KeychainOperationStatus {
         summaries.append(request.summary)
+        if updateStatus == .success {
+            items[request.service] = request.data
+        }
         return updateStatus
     }
 
     func delete(_ request: KeychainRequest) async throws -> KeychainOperationStatus {
         summaries.append(request.summary)
+        if deleteStatus == .success { items[request.service] = nil }
         return deleteStatus
     }
 

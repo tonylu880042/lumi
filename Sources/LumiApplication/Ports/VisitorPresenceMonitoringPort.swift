@@ -11,6 +11,8 @@ public enum VisitorPresenceMonitoringError:
 {
     case failed
     case stalled
+    /// Camera access is denied or restricted; only an operator can fix it.
+    case cameraPermissionDenied
 
     public var description: String {
         "Visitor presence monitoring failed."
@@ -46,6 +48,17 @@ public protocol VisitorPresenceMonitoringPort: Sendable {
     func waitForDeparture(
         allowsPersonChangeDetection: @escaping @Sendable () async -> Bool
     ) async throws
+    /// `onFramesFlowing` is called once, after the first successful camera
+    /// probe of this wait. It is the only proof that a faulted camera works
+    /// again while nobody arrives or leaves.
+    func waitForVisitor(
+        onGuidanceChange: @escaping @Sendable (VisitorPresenceGuidance) async -> Void,
+        onFramesFlowing: @escaping @Sendable () async -> Void
+    ) async throws
+    func waitForDeparture(
+        allowsPersonChangeDetection: @escaping @Sendable () async -> Bool,
+        onFramesFlowing: @escaping @Sendable () async -> Void
+    ) async throws
     func stop() async
 }
 
@@ -62,5 +75,23 @@ public extension VisitorPresenceMonitoringPort {
     ) async throws {
         _ = allowsPersonChangeDetection
         try await waitForDeparture()
+    }
+
+    func waitForVisitor(
+        onGuidanceChange: @escaping @Sendable (VisitorPresenceGuidance) async -> Void,
+        onFramesFlowing: @escaping @Sendable () async -> Void
+    ) async throws {
+        _ = onFramesFlowing
+        try await waitForVisitor(onGuidanceChange: onGuidanceChange)
+    }
+
+    func waitForDeparture(
+        allowsPersonChangeDetection: @escaping @Sendable () async -> Bool,
+        onFramesFlowing: @escaping @Sendable () async -> Void
+    ) async throws {
+        _ = onFramesFlowing
+        try await waitForDeparture(
+            allowsPersonChangeDetection: allowsPersonChangeDetection
+        )
     }
 }

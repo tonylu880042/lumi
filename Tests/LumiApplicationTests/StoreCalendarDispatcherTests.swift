@@ -510,6 +510,154 @@ struct StoreCalendarDispatcherTests {
         #expect(afterCommit.voiceDirectives.storeBroadcastMessage == nil)
         #expect(afterCommit.pendingExecutionKeys.isEmpty)
     }
+    private enum RepeatVisitScenario: CaseIterable, Sendable {
+        case silentMode, missingClips, voicePlayed
+    }
+
+    @Test("birthday, reminder, and broadcast visuals are not repeated on re-recognition")
+    func visualsAreDeduplicatedIndependentlyOfAudio() async throws {
+        for scenario in RepeatVisitScenario.allCases {
+            let amy = try MemberID(rawValue: "member-amy")
+            let now = Self.taipeiDate(2026, 12, 2, 10, 0)
+            var events = ["[生日祝賀] Amy", "[提醒會員] Amy", "[廣播] 補水"].enumerated().map { index, title in
+                StoreCalendarEventRecord(
+                    eventIdentifier: "visual-\(index)",
+                    title: title,
+                    notes: "訊息\(index)",
+                    startDate: Self.taipeiDate(2026, 12, 2, 0, 0),
+                    endDate: Self.taipeiDate(2026, 12, 3, 23, 59),
+                    isAllDay: true
+                )
+            }
+            if scenario == .silentMode {
+                events.append(StoreCalendarEventRecord(
+                    eventIdentifier: "silent",
+                    title: "[暫停語音]",
+                    notes: nil,
+                    startDate: Self.taipeiDate(2026, 12, 2, 0, 0),
+                    endDate: Self.taipeiDate(2026, 12, 3, 23, 59),
+                    isAllDay: true
+                ))
+            }
+            let dispatcher = StoreCalendarDispatcher(
+                source: MockCalendarSource(events: events),
+                cacheStore: InMemoryCalendarCacheStore(),
+                executionLogStore: InMemoryCalendarExecutionLogStore(),
+                broadcastPlayer: SpyCalendarBroadcastPlayer(),
+                now: { now }
+            )
+            await dispatcher.refresh()
+            func visit(at date: Date) async -> StoreCalendarVisitResolution {
+                await dispatcher.resolveVisit(
+                    memberID: amy,
+                    visitStage: .arrival,
+                    enrolledDirectory: [(id: amy, spokenLabel: "Amy")],
+                    commitsExecutionImmediately: false,
+                    at: date
+                )
+            }
+
+            let first = await visit(at: now)
+            #expect(first.triggersCelebrationEvent)
+            #expect(first.birthdaySubtitle == "訊息0")
+            #expect(first.pendingExecutionKeys.count == 3)
+            #expect(first.pendingVisualExecutionKeys == first.pendingExecutionKeys.map { $0 + ":visual" })
+
+            // An interrupted greeting commits nothing, so the visuals return.
+            #expect(await visit(at: now.addingTimeInterval(5)) == first)
+
+            await dispatcher.commitVisitExecution(
+                keys: first.pendingVisualExecutionKeys
+                    + (scenario == .voicePlayed ? first.pendingExecutionKeys : []),
+                at: now
+            )
+            let second = await visit(at: now.addingTimeInterval(60))
+            #expect(!second.triggersCelebrationEvent)
+            #expect(second.pendingVisualExecutionKeys.isEmpty)
+            switch scenario {
+            case .silentMode:
+                #expect(second.birthdaySubtitle == nil)
+                #expect(second.memberReminderSubtitle == nil)
+                #expect(second.storeBroadcastSubtitle == nil)
+                #expect(!second.showsMemberCoachReminderCard)
+                // Birthday voice stays pending; shown reminder and broadcast are skipped.
+                #expect(second.pendingExecutionKeys == Array(first.pendingExecutionKeys.prefix(1)))
+            case .missingClips:
+                #expect(second.birthdaySubtitle == "訊息0")
+                #expect(second.memberReminderSubtitle == "訊息1")
+                #expect(second.storeBroadcastSubtitle == "訊息2")
+                #expect(second.showsMemberCoachReminderCard)
+                #expect(second.voiceDirectives == first.voiceDirectives)
+                #expect(second.pendingExecutionKeys == first.pendingExecutionKeys)
+            case .voicePlayed:
+                #expect(!second.voiceDirectives.hasAnyOverride)
+                #expect(second.birthdaySubtitle == nil)
+                #expect(second.pendingExecutionKeys.isEmpty)
+            }
+
+            let nextDay = await visit(at: Self.taipeiDate(2026, 12, 3, 10, 0))
+            #expect(nextDay.triggersCelebrationEvent)
+            #expect(nextDay.birthdaySubtitle == "訊息0")
+            #expect(nextDay.memberReminderSubtitle == "訊息1")
+            #expect(nextDay.storeBroadcastSubtitle == "訊息2")
+        }
+    }
+    @Test("silent mode advances to the next broadcast and keeps every voice pending for later")
+    func silentModeShowsEachBroadcastOnce() async throws {
+        let amy = try MemberID(rawValue: "member-amy")
+        let now = Self.taipeiDate(2026, 12, 2, 10, 0)
+        let events = [("[廣播] 一", "第一則", 0), ("[廣播] 二", "第二則", 1), ("[暫停語音]", nil, 0)]
+            .enumerated().map { index, event in
+                StoreCalendarEventRecord(
+                    eventIdentifier: "silent-bc-\(index)",
+                    title: event.0,
+                    notes: event.1,
+                    startDate: Self.taipeiDate(2026, 12, 2, event.2, 0),
+                    endDate: Self.taipeiDate(2026, 12, 2, index == 2 ? 12 : 23, 0),
+                    isAllDay: false
+                )
+            }
+        let dispatcher = StoreCalendarDispatcher(
+            source: MockCalendarSource(events: events),
+            cacheStore: InMemoryCalendarCacheStore(),
+            executionLogStore: InMemoryCalendarExecutionLogStore(),
+            broadcastPlayer: SpyCalendarBroadcastPlayer(),
+            now: { now }
+        )
+        await dispatcher.refresh()
+        func visit(at date: Date) async -> StoreCalendarVisitResolution {
+            let resolution = await dispatcher.resolveVisit(
+                memberID: amy,
+                visitStage: .arrival,
+                enrolledDirectory: [(id: amy, spokenLabel: "Amy")],
+                commitsExecutionImmediately: false,
+                at: date
+            )
+            await dispatcher.commitVisitExecution(keys: resolution.pendingVisualExecutionKeys, at: date)
+            return resolution
+        }
+
+        let first = await visit(at: now)
+        #expect(first.storeBroadcastSubtitle == "第一則")
+        let second = await visit(at: now.addingTimeInterval(60))
+        #expect(second.storeBroadcastSubtitle == "第二則")
+        #expect(second.pendingExecutionKeys.count == 1)
+        #expect(second.pendingExecutionKeys != first.pendingExecutionKeys)
+        let third = await visit(at: now.addingTimeInterval(120))
+        #expect(third.storeBroadcastSubtitle == nil)
+        #expect(third.voiceDirectives.storeBroadcastMessage == nil)
+        #expect(third.pendingExecutionKeys.isEmpty)
+
+        let afterSilence = Self.taipeiDate(2026, 12, 2, 13, 0)
+        let firstVoice = await visit(at: afterSilence)
+        #expect(firstVoice.voiceDirectives.storeBroadcastMessage == "第一則")
+        #expect(firstVoice.storeBroadcastSubtitle == "第一則")
+        #expect(firstVoice.pendingExecutionKeys == first.pendingExecutionKeys)
+        await dispatcher.commitVisitExecution(keys: firstVoice.pendingExecutionKeys, at: afterSilence)
+        let secondVoice = await visit(at: afterSilence.addingTimeInterval(60))
+        #expect(secondVoice.voiceDirectives.storeBroadcastMessage == "第二則")
+        #expect(secondVoice.pendingExecutionKeys == second.pendingExecutionKeys)
+    }
 }
 
 private actor MockCalendarSource: StoreCalendarSourcePort {

@@ -219,6 +219,15 @@ final class VoiceProcessingPlayoutMixer: Sendable {
         }
     }
 
+    /// Stops the clip only if it is still the one identified by `token`.
+    func stop(token: UInt64) {
+        state.withLock { state in
+            if state.activeClip?.token == token {
+                state.activeClip = nil
+            }
+        }
+    }
+
     @discardableResult
     func stop() -> UInt64? {
         state.withLock { state in
@@ -423,9 +432,16 @@ typealias VoiceProcessingPlayoutRenderHandler =
 /// deterministically while iOS production uses `kAudioUnitSubType_VoiceProcessingIO`.
 protocol VoiceProcessingUnitBackend: AnyObject, Sendable {
     var sampleRate: Double { get }
+    /// True when a unit believed to be running is dead or was configured for a
+    /// sample rate the audio route no longer uses.
+    var needsRestart: Bool { get }
     func installRenderHandler(_ handler: @escaping VoiceProcessingPlayoutRenderHandler)
     func start() -> Bool
     func stop()
+}
+
+extension VoiceProcessingUnitBackend {
+    var needsRestart: Bool { false }
 }
 
 /// Shared single-unit `VoiceProcessingIO` pipeline used by both
@@ -449,6 +465,7 @@ public final class VoiceProcessingAudioPipeline: Sendable {
         var activeDeviceID: UInt64?
         var activeClipToken: UInt64?
         var activeClipCompletion: (@MainActor @Sendable (RecordedVoicePlayerDriverCompletion) -> Void)?
+        var clipWatchdogTask: Task<Void, Never>?
         var stopGraceGeneration: UInt64 = 0
         var graceStopTask: Task<Void, Never>?
     }
@@ -457,6 +474,9 @@ public final class VoiceProcessingAudioPipeline: Sendable {
     let liveStreamPlayoutQueue = VoiceProcessingStreamPlayoutQueue()
     private let backend: any VoiceProcessingUnitBackend
     private let stopGracePeriod: Duration
+    private let clipWatchdogSleep: @Sendable (Duration) async throws -> Void
+    /// Slack added to a clip's own duration before it counts as stuck.
+    private static let clipWatchdogMargin: Duration = .seconds(3)
     private let state = OSAllocatedUnfairLock(initialState: PipelineState())
     /// Serializes all `backend.start()` / `backend.stop()` transitions with
     /// `isPipelineActive` re-checks so a stale async completion or prewarm
@@ -475,6 +495,7 @@ public final class VoiceProcessingAudioPipeline: Sendable {
     private static let liveInputPacketSampleCount = 640 // 40 ms @ 16 kHz (1,280 bytes)
     #if os(iOS)
     private let webRTCDelegateStore = WebRTCDelegateStore()
+    private let sessionObservers = AudioSessionObservers()
     #endif
 
     public convenience init() {
@@ -489,10 +510,14 @@ public final class VoiceProcessingAudioPipeline: Sendable {
 
     init(
         backend: any VoiceProcessingUnitBackend,
-        stopGracePeriod: Duration = .zero
+        stopGracePeriod: Duration = .zero,
+        clipWatchdogSleep: @escaping @Sendable (Duration) async throws -> Void = {
+            try await Task.sleep(for: $0)
+        }
     ) {
         self.backend = backend
         self.stopGracePeriod = stopGracePeriod
+        self.clipWatchdogSleep = clipWatchdogSleep
         bindBackendRenderHandler()
     }
 
@@ -504,6 +529,7 @@ public final class VoiceProcessingAudioPipeline: Sendable {
     ) {
         self.backend = backend
         self.stopGracePeriod = stopGracePeriod
+        self.clipWatchdogSleep = { try await Task.sleep(for: $0) }
         self.webRTCDelegateStore.adopt(from: delegateStore)
         backend.installPipelineInputFilter { [weak self] frameCount, samples in
             guard let self else { return false }
@@ -520,6 +546,54 @@ public final class VoiceProcessingAudioPipeline: Sendable {
             )
         }
         bindBackendRenderHandler()
+        observeAudioSession()
+    }
+
+    /// Calls, Siri, alarms, a media-services reset and route changes can stop
+    /// the unit behind the backend's back. Every reaction runs on the lifecycle
+    /// queue, never on the posting or render thread.
+    private func observeAudioSession() {
+        let queue = backendLifecycleQueue
+        func observe(
+            _ name: Notification.Name,
+            key: String? = nil,
+            _ react: @escaping @Sendable (VoiceProcessingAudioPipeline, UInt?) -> Void
+        ) {
+            sessionObservers.tokens.append(NotificationCenter.default.addObserver(
+                forName: name, object: nil, queue: nil
+            ) { [weak self] notification in
+                let value = key.flatMap { notification.userInfo?[$0] as? UInt }
+                queue.async { [weak self] in
+                    guard let self else { return }
+                    react(self, value)
+                }
+            })
+        }
+        observe(
+            AVAudioSession.interruptionNotification,
+            key: AVAudioSessionInterruptionTypeKey
+        ) { pipeline, type in
+            switch type.flatMap(AVAudioSession.InterruptionType.init(rawValue:)) {
+            case .began: pipeline.handleAudioInterruptionBegan()
+            case .ended: pipeline.handleAudioInterruptionEnded()
+            default: break
+            }
+        }
+        observe(AVAudioSession.mediaServicesWereResetNotification) { pipeline, _ in
+            pipeline.handleMediaServicesReset()
+        }
+        observe(
+            AVAudioSession.routeChangeNotification,
+            key: AVAudioSessionRouteChangeReasonKey
+        ) { pipeline, reason in
+            // Only a device coming or going. Starting the unit posts category
+            // and configuration changes itself; reacting to those could loop.
+            switch reason.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:)) {
+            case .newDeviceAvailable, .oldDeviceUnavailable:
+                pipeline.handleAudioRouteChange()
+            default: break
+            }
+        }
     }
     #endif
 
@@ -811,6 +885,71 @@ public final class VoiceProcessingAudioPipeline: Sendable {
             }
             throw RecordedVoicePlaybackError.playbackFailed
         }
+        startClipWatchdog(
+            token: token,
+            limit: .milliseconds(
+                combinedBuffer.samples.count * 1_000 / Int(combinedBuffer.sampleRate)
+            ) + Self.clipWatchdogMargin
+        )
+    }
+
+    /// A unit that stopped rendering never completes its clip, which would
+    /// leave the greeting waiting for ever.
+    private func startClipWatchdog(token: UInt64, limit: Duration) {
+        let sleep = clipWatchdogSleep
+        let task = Task { [weak self] in
+            do {
+                try await sleep(limit)
+            } catch {
+                return
+            }
+            guard let self, self.failActiveClip(token: token) else { return }
+            self.backendLifecycleQueue.async { [weak self] in
+                self?.rebuildBackend()
+            }
+        }
+        let isStillActive = state.withLock { state -> Bool in
+            guard state.activeClipToken == token else { return false }
+            state.clipWatchdogTask = task
+            return true
+        }
+        if !isStillActive {
+            task.cancel()
+        }
+    }
+
+    private func cancelClipWatchdog() {
+        let task = state.withLock { state -> Task<Void, Never>? in
+            // A newer clip owns the stored task while it is active.
+            guard state.activeClipToken == nil else { return nil }
+            defer { state.clipWatchdogTask = nil }
+            return state.clipWatchdogTask
+        }
+        task?.cancel()
+    }
+
+    /// Ends the active clip as failed, exactly once. A `nil` token means
+    /// whichever clip is active.
+    @discardableResult
+    private func failActiveClip(token: UInt64? = nil) -> Bool {
+        let claimed = state.withLock { state -> (UInt64, (@MainActor @Sendable (RecordedVoicePlayerDriverCompletion) -> Void)?)? in
+            guard let active = state.activeClipToken,
+                  token == nil || token == active
+            else { return nil }
+            state.activeClipToken = nil
+            let callback = state.activeClipCompletion
+            state.activeClipCompletion = nil
+            return (active, callback)
+        }
+        guard let (active, completion) = claimed else { return false }
+        mixer.stop(token: active)
+        cancelClipWatchdog()
+        if let completion {
+            Task { @MainActor in
+                completion(.completionFailed)
+            }
+        }
+        return true
     }
 
     @MainActor
@@ -822,7 +961,41 @@ public final class VoiceProcessingAudioPipeline: Sendable {
                 state.activeClipCompletion = nil
             }
         }
+        cancelClipWatchdog()
         updateBackendRunningState()
+    }
+
+    /// The system has stopped the unit: discard it so the next `start()`
+    /// builds a new one instead of reporting success for a dead one.
+    func handleAudioInterruptionBegan() {
+        backendLifecycleLock.withLock {
+            cancelGraceStop()
+            backend.stop()
+        }
+        failActiveClip()
+    }
+
+    func handleAudioInterruptionEnded() {
+        rebuildBackend()
+    }
+
+    func handleMediaServicesReset() {
+        rebuildBackend()
+    }
+
+    func handleAudioRouteChange() {
+        guard backendLifecycleLock.withLock({ backend.needsRestart }) else { return }
+        rebuildBackend()
+    }
+
+    private func rebuildBackend() {
+        backendLifecycleLock.withLock {
+            cancelGraceStop()
+            backend.stop()
+            if isPipelineActive {
+                _ = backend.start()
+            }
+        }
     }
 
     func renderLocalPlayout(
@@ -869,6 +1042,7 @@ public final class VoiceProcessingAudioPipeline: Sendable {
         // exit and deadlocks). Dispatch lifecycle updates asynchronously off
         // the real-time audio thread onto the dedicated lifecycle queue.
         backendLifecycleQueue.async { [weak self] in
+            self?.cancelClipWatchdog()
             self?.updateBackendRunningState()
         }
         guard let completion else { return }
@@ -1118,6 +1292,17 @@ final class SimulatedVoiceProcessingUnitBackend: VoiceProcessingUnitBackend, @un
 }
 
 #if os(iOS)
+/// Removes the pipeline's notification observers when it goes away.
+private final class AudioSessionObservers: @unchecked Sendable {
+    var tokens: [any NSObjectProtocol] = []
+
+    deinit {
+        for token in tokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+}
+
 /// Thread-safe holder for the active WebRTC `RTCAudioDeviceDelegate`.
 final class WebRTCDelegateStore: @unchecked Sendable {
     private struct Entry {
@@ -1505,6 +1690,30 @@ final class CoreAudioVoiceProcessingUnitBackend: VoiceProcessingUnitBackend, @un
                 delegate.notifyAudioOutputInterrupted()
             }
         }
+    }
+
+    var needsRestart: Bool {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+
+        let (unitBox, configuredRate) = lock.withLock {
+            (audioUnit, configuredSampleRate)
+        }
+        guard let unit = unitBox?.rawValue else { return false }
+        var isRunning: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let status = AudioUnitGetProperty(
+            unit,
+            kAudioOutputUnitProperty_IsRunning,
+            kAudioUnitScope_Global,
+            0,
+            &isRunning,
+            &size
+        )
+        let sessionRate = AVAudioSession.sharedInstance().sampleRate
+        return status != noErr
+            || isRunning == 0
+            || (sessionRate > 0 && abs(sessionRate - configuredRate) >= 0.5)
     }
 
     private func configureDirectionalInput(on session: AVAudioSession) {

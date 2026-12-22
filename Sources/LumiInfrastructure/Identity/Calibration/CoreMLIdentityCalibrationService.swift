@@ -521,7 +521,12 @@ public actor CoreMLIdentityCalibrationService:
             if let lease {
                 await cameraLeaseCoordinator.release(lease)
             }
-            throw IdentityCalibrationError.failed
+            switch error as? CameraCaptureAdapterError {
+            case .permissionDenied, .permissionRestricted:
+                throw IdentityCalibrationError.cameraPermissionDenied
+            default:
+                throw IdentityCalibrationError.failed
+            }
         }
     }
 

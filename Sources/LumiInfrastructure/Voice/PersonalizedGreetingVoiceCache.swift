@@ -201,6 +201,19 @@ public actor PersonalizedGreetingVoiceCache: Sendable {
         self.ttsSource = ttsSource
     }
 
+    public struct CachedGreetingPlaybackPlan: Equatable, Sendable {
+        public let urls: [URL]
+        public let playedCalendarDirectives: Set<CalendarDirectivePlaybackKind>
+
+        public init(
+            urls: [URL],
+            playedCalendarDirectives: Set<CalendarDirectivePlaybackKind>
+        ) {
+            self.urls = urls
+            self.playedCalendarDirectives = playedCalendarDirectives
+        }
+    }
+
     /// Returns a 0 ms local playback sequence when all required clips are already
     /// cached on disk, or `nil` on cache miss so playback immediately uses the
     /// bundled full clip without waiting on network.
@@ -209,13 +222,29 @@ public actor PersonalizedGreetingVoiceCache: Sendable {
         spokenLabel: String?,
         calendarDirectives: VoiceCalendarDirectives = .none
     ) -> [URL]? {
+        cachedPlaybackPlan(
+            for: opening,
+            spokenLabel: spokenLabel,
+            calendarDirectives: calendarDirectives
+        )?.urls
+    }
+
+    /// Returns both the 0 ms local playback clip sequence and the exact subset
+    /// of calendar directives whose clips were actually found on disk.
+    public func cachedPlaybackPlan(
+        for opening: RecordedGreetingOpening,
+        spokenLabel: String?,
+        calendarDirectives: VoiceCalendarDirectives = .none
+    ) -> CachedGreetingPlaybackPlan? {
         if calendarDirectives.isSilentMode {
             return nil
         }
 
         if calendarDirectives.isTrialDay {
             let trialURL = fileURL(for: .trialDayWelcome)
-            return FileManager.default.fileExists(atPath: trialURL.path) ? [trialURL] : nil
+            return FileManager.default.fileExists(atPath: trialURL.path)
+                ? CachedGreetingPlaybackPlan(urls: [trialURL], playedCalendarDirectives: [])
+                : nil
         }
 
         if let birthdayMessage = calendarDirectives.birthdayGreetingMessage {
@@ -224,6 +253,7 @@ public actor PersonalizedGreetingVoiceCache: Sendable {
                 return nil
             }
             var birthdaySequence: [URL] = []
+            var played: Set<CalendarDirectivePlaybackKind> = [.birthdayGreeting]
             if let label = Self.normalizedLabel(spokenLabel) {
                 let prefixURL = fileURL(for: .arrivalPrefix(spokenLabel: label))
                 if FileManager.default.fileExists(atPath: prefixURL.path) {
@@ -233,9 +263,13 @@ public actor PersonalizedGreetingVoiceCache: Sendable {
             birthdaySequence.append(announcementURL)
             appendMemberReminderClipIfCached(
                 to: &birthdaySequence,
+                played: &played,
                 calendarDirectives: calendarDirectives
             )
-            return birthdaySequence
+            return CachedGreetingPlaybackPlan(
+                urls: birthdaySequence,
+                playedCalendarDirectives: played
+            )
         }
 
         var baseSequence: [URL]?
@@ -295,10 +329,12 @@ public actor PersonalizedGreetingVoiceCache: Sendable {
             return nil
         }
 
+        var played: Set<CalendarDirectivePlaybackKind> = []
         switch opening {
         case .weeklyArrival, .standard(.returningMember):
             appendMemberReminderClipIfCached(
                 to: &sequence,
+                played: &played,
                 calendarDirectives: calendarDirectives
             )
         case .weeklyDeparture:
@@ -306,32 +342,40 @@ public actor PersonalizedGreetingVoiceCache: Sendable {
                 let measurementURL = fileURL(for: .measurementWeekSuffix)
                 if FileManager.default.fileExists(atPath: measurementURL.path) {
                     sequence.append(measurementURL)
+                    played.insert(.measurementWeek)
                 }
             }
             appendMemberReminderClipIfCached(
                 to: &sequence,
+                played: &played,
                 calendarDirectives: calendarDirectives
             )
         case .weeklyMidVisitBuffer, .standard(.visitor), .visitorEnrollInvite:
             break
         }
 
-        return sequence
+        return CachedGreetingPlaybackPlan(
+            urls: sequence,
+            playedCalendarDirectives: played
+        )
     }
 
     private func appendMemberReminderClipIfCached(
         to sequence: inout [URL],
+        played: inout Set<CalendarDirectivePlaybackKind>,
         calendarDirectives: VoiceCalendarDirectives
     ) {
         if let reminderText = calendarDirectives.memberReminderMessage {
             let reminderURL = fileURL(for: .calendarAnnouncement(text: reminderText))
             if FileManager.default.fileExists(atPath: reminderURL.path) {
                 sequence.append(reminderURL)
+                played.insert(.memberReminder)
             }
         } else if calendarDirectives.showsCoachReminderCue {
             let reminderURL = fileURL(for: .coachReminderCue)
             if FileManager.default.fileExists(atPath: reminderURL.path) {
                 sequence.append(reminderURL)
+                played.insert(.memberReminder)
             }
         }
 
@@ -339,6 +383,7 @@ public actor PersonalizedGreetingVoiceCache: Sendable {
             let broadcastURL = fileURL(for: .calendarAnnouncement(text: broadcastText))
             if FileManager.default.fileExists(atPath: broadcastURL.path) {
                 sequence.append(broadcastURL)
+                played.insert(.storeBroadcast)
             }
         }
     }

@@ -119,6 +119,11 @@ public protocol RecordedGreetingPlayer: Sendable {
         spokenLabel: String?,
         calendarDirectives: VoiceCalendarDirectives
     ) async throws
+    func playReportingCalendarDirectives(
+        opening: RecordedGreetingOpening,
+        spokenLabel: String?,
+        calendarDirectives: VoiceCalendarDirectives
+    ) async throws -> Set<CalendarDirectivePlaybackKind>
     /// Plays the generic, provider-independent conversational farewell.
     func playGoodbye() async throws
     func stop() async
@@ -146,6 +151,19 @@ public extension RecordedGreetingPlayer {
         calendarDirectives _: VoiceCalendarDirectives
     ) async throws {
         try await play(opening: opening, spokenLabel: spokenLabel)
+    }
+
+    func playReportingCalendarDirectives(
+        opening: RecordedGreetingOpening,
+        spokenLabel: String?,
+        calendarDirectives: VoiceCalendarDirectives
+    ) async throws -> Set<CalendarDirectivePlaybackKind> {
+        try await play(
+            opening: opening,
+            spokenLabel: spokenLabel,
+            calendarDirectives: calendarDirectives
+        )
+        return calendarDirectives.requestedPlaybackKinds
     }
 
     /// Legacy compositions without a dedicated farewell fail closed. The
@@ -224,20 +242,32 @@ public actor RecordedGreetingCoordinator: RecordedGreetingPlayer {
         spokenLabel: String?,
         calendarDirectives: VoiceCalendarDirectives
     ) async throws {
+        _ = try await playReportingCalendarDirectives(
+            opening: opening,
+            spokenLabel: spokenLabel,
+            calendarDirectives: calendarDirectives
+        )
+    }
+
+    public func playReportingCalendarDirectives(
+        opening: RecordedGreetingOpening,
+        spokenLabel: String?,
+        calendarDirectives: VoiceCalendarDirectives
+    ) async throws -> Set<CalendarDirectivePlaybackKind> {
         if calendarDirectives.isSilentMode {
-            return
+            return []
         }
 
         if let personalizedVoiceCache,
-           let sequence = await personalizedVoiceCache.cachedPlaybackSequence(
+           let plan = await personalizedVoiceCache.cachedPlaybackPlan(
                for: opening,
                spokenLabel: spokenLabel,
                calendarDirectives: calendarDirectives
            )
         {
             do {
-                try await playback.playSequence(urls: sequence)
-                return
+                try await playback.playSequence(urls: plan.urls)
+                return plan.playedCalendarDirectives
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -250,17 +280,19 @@ public actor RecordedGreetingCoordinator: RecordedGreetingPlayer {
         }
         if calendarDirectives.isTrialDay {
             try await play(context: .visitor)
-            return
+            return []
         }
 
         let openingClip = await resolveBundledClip(for: opening)
         var followUpURLs: [URL] = []
+        var followUpPlayed: Set<CalendarDirectivePlaybackKind> = []
         if let personalizedVoiceCache {
             if case .weeklyDeparture = opening,
                calendarDirectives.appendsMeasurementWeekReminder,
                let measurementURL = await personalizedVoiceCache.cachedURL(for: .measurementWeekSuffix)
             {
                 followUpURLs.append(measurementURL)
+                followUpPlayed.insert(.measurementWeek)
             }
             if let reminderText = calendarDirectives.memberReminderMessage,
                let reminderURL = await personalizedVoiceCache.cachedURL(
@@ -268,10 +300,12 @@ public actor RecordedGreetingCoordinator: RecordedGreetingPlayer {
                )
             {
                 followUpURLs.append(reminderURL)
+                followUpPlayed.insert(.memberReminder)
             } else if calendarDirectives.showsCoachReminderCue,
                       let cueURL = await personalizedVoiceCache.cachedURL(for: .coachReminderCue)
             {
                 followUpURLs.append(cueURL)
+                followUpPlayed.insert(.memberReminder)
             }
             if let broadcastText = calendarDirectives.storeBroadcastMessage,
                let broadcastURL = await personalizedVoiceCache.cachedURL(
@@ -279,13 +313,14 @@ public actor RecordedGreetingCoordinator: RecordedGreetingPlayer {
                )
             {
                 followUpURLs.append(broadcastURL)
+                followUpPlayed.insert(.storeBroadcast)
             }
         }
 
         if !followUpURLs.isEmpty, let openingURL = openingClip.resource.url() {
             do {
                 try await playback.playSequence(urls: [openingURL] + followUpURLs)
-                return
+                return followUpPlayed
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -294,6 +329,7 @@ public actor RecordedGreetingCoordinator: RecordedGreetingPlayer {
         }
 
         try await playback.play(openingClip)
+        return []
     }
 
     /// Ends a conversation without assuming the visitor is leaving the store.

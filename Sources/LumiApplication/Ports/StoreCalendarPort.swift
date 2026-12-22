@@ -60,6 +60,15 @@ public protocol StoreCalendarBroadcastPlayer: Sendable {
     func playCoachNotifyChime() async
 }
 
+/// Calendar voice directive kinds whose audio playback can be confirmed
+/// individually so uncached or failed announcements are never marked executed.
+public enum CalendarDirectivePlaybackKind: String, Hashable, Sendable {
+    case birthdayGreeting
+    case memberReminder
+    case storeBroadcast
+    case measurementWeek
+}
+
 /// Bounded calendar-derived voice directives attached to a single visit session.
 /// Carries no raw `EKEvent` or member ID.
 public struct VoiceCalendarDirectives: Equatable, Sendable {
@@ -99,5 +108,26 @@ public struct VoiceCalendarDirectives: Equatable, Sendable {
             || memberReminderMessage != nil
             || storeBroadcastMessage != nil
             || showsCoachReminderCue
+    }
+
+    public var requestedPlaybackKinds: Set<CalendarDirectivePlaybackKind> {
+        var kinds: Set<CalendarDirectivePlaybackKind> = []
+        if birthdayGreetingMessage != nil {
+            kinds.insert(.birthdayGreeting)
+        }
+        if memberReminderMessage != nil || showsCoachReminderCue {
+            kinds.insert(.memberReminder)
+        }
+        if storeBroadcastMessage != nil {
+            kinds.insert(.storeBroadcast)
+        }
+        if appendsMeasurementWeekReminder {
+            kinds.insert(.measurementWeek)
+        }
+        return kinds
+    }
+
+    public var hasTrackableMemberDirectives: Bool {
+        !requestedPlaybackKinds.isEmpty
     }
 }
