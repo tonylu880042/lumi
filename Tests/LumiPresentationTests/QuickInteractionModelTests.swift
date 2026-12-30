@@ -115,4 +115,125 @@ struct QuickInteractionModelTests {
         #expect(model.canStartAnotherTurn == false)
         #expect(model.statusMessage == QuickInteractionModel.localOnlyNoticeCopy)
     }
+
+    private actor StubDictationPort: SpeechDictationPort {
+        var reportedAvailability: SpeechDictationAvailability
+        let failure: SpeechDictationFailure?
+        var downloadCalled = 0
+
+        init(
+            availability: SpeechDictationAvailability,
+            failure: SpeechDictationFailure? = nil
+        ) {
+            self.reportedAvailability = availability
+            self.failure = failure
+        }
+
+        func availability() async -> SpeechDictationAvailability {
+            reportedAvailability
+        }
+
+        func downloadModel(onProgress: @escaping @Sendable (Double) -> Void) async throws {
+            downloadCalled += 1
+            onProgress(0.5)
+            onProgress(1.0)
+            reportedAvailability = SpeechDictationAvailability(
+                speechPermission: reportedAvailability.speechPermission,
+                microphonePermission: reportedAvailability.microphonePermission,
+                supportsOnDeviceRecognition: true,
+                assetStatus: .installed
+            )
+        }
+
+        func startListening() async throws -> AsyncStream<SpeechDictationEvent> {
+            if let failure { throw failure }
+            return AsyncStream { $0.finish() }
+        }
+
+        func stopListening() async {}
+    }
+
+    @Test("downloads offline speech model via AssetInventory port and transitions to ready")
+    func downloadsOfflineSpeechModel() async {
+        let port = StubDictationPort(
+            availability: SpeechDictationAvailability(
+                speechPermission: .authorized,
+                microphonePermission: .authorized,
+                supportsOnDeviceRecognition: false,
+                assetStatus: .notInstalled
+            ),
+            failure: .onDeviceUnavailable
+        )
+        let model = QuickInteractionModel(
+            turnPort: nil,
+            dictationPort: port,
+            contextProvider: { QuickInteractionVisitContext(isReturningMember: true) },
+            onNotifyCoach: {}
+        )
+
+        await model.refreshDictationAvailability()
+        #expect(model.dictationAvailability?.canDownloadAsset == true)
+        #expect(model.dictationAvailability?.isReady == false)
+
+        await model.toggleListening()
+        #expect(model.showsDictationGuide)
+
+        await model.downloadOfflineModel()
+        #expect(await port.downloadCalled == 1)
+        #expect(model.isDownloadingModel == false)
+        #expect(model.dictationAvailability?.assetStatus == .installed)
+        #expect(model.dictationAvailability?.isReady == true)
+        #expect(!model.showsDictationGuide)
+    }
+
+    @Test("refreshes speech dictation availability and surfaces actionable permission/download guidance")
+    func dictationAvailabilityAndGuidance() async {
+        let deniedPort = StubDictationPort(
+            availability: SpeechDictationAvailability(
+                speechPermission: .denied,
+                microphonePermission: .authorized,
+                supportsOnDeviceRecognition: true
+            ),
+            failure: .permissionDenied
+        )
+        let deniedModel = QuickInteractionModel(
+            turnPort: nil,
+            dictationPort: deniedPort,
+            contextProvider: { QuickInteractionVisitContext(isReturningMember: true) },
+            onNotifyCoach: {}
+        )
+
+        await deniedModel.refreshDictationAvailability()
+        #expect(deniedModel.dictationAvailability?.needsPermissionSettings == true)
+        #expect(deniedModel.dictationAvailability?.isReady == false)
+
+        await deniedModel.toggleListening()
+        #expect(deniedModel.showsOpenSettingsAction)
+        #expect(!deniedModel.showsDictationGuide)
+
+        deniedModel.closeAskLumi()
+        #expect(!deniedModel.showsOpenSettingsAction)
+
+        let missingModelPort = StubDictationPort(
+            availability: SpeechDictationAvailability(
+                speechPermission: .authorized,
+                microphonePermission: .authorized,
+                supportsOnDeviceRecognition: false
+            ),
+            failure: .onDeviceUnavailable
+        )
+        let missingModel = QuickInteractionModel(
+            turnPort: nil,
+            dictationPort: missingModelPort,
+            contextProvider: { QuickInteractionVisitContext(isReturningMember: true) },
+            onNotifyCoach: {}
+        )
+
+        await missingModel.toggleListening()
+        #expect(missingModel.showsDictationGuide)
+        #expect(!missingModel.showsOpenSettingsAction)
+
+        missingModel.resetForNewVisit()
+        #expect(!missingModel.showsDictationGuide)
+    }
 }

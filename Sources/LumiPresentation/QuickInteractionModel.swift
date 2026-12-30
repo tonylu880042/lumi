@@ -39,6 +39,10 @@ public final class QuickInteractionModel {
         "本機離線語音辨識尚未就緒，可直接點選快捷按鈕喔！"
     public static let permissionDeniedCopy =
         "請到「設定」開啟 Lumi 的麥克風與語音辨識權限。"
+    public static let dictationGuideCopy =
+        "可直接在下方點選「下載繁體中文離線模型」，完成後即可全程本機離線辨識。"
+    public static let downloadFailedCopy =
+        "模型下載失敗，請確認 Wi-Fi 連線與剩餘儲存空間後再試一次。"
     public static let requestFailedCopy =
         "目前網路有點忙，請稍後再試或直接通知教練喔！"
 
@@ -50,6 +54,11 @@ public final class QuickInteractionModel {
     public private(set) var replyBanner: String?
     public private(set) var statusMessage: String?
     public private(set) var isDegradedToLocalOnly = false
+    public private(set) var dictationAvailability: SpeechDictationAvailability?
+    public private(set) var showsOpenSettingsAction = false
+    public private(set) var showsDictationGuide = false
+    public private(set) var isDownloadingModel = false
+    public private(set) var modelDownloadProgress: Double = 0
 
     public var remainingTurns: Int {
         max(0, QuickInteractionPolicy.maxTurnsPerSession - turnsUsed)
@@ -87,6 +96,41 @@ public final class QuickInteractionModel {
         self.onSpeakShortReply = onSpeakShortReply
     }
 
+    public func refreshDictationAvailability() async {
+        guard let dictationPort else {
+            dictationAvailability = nil
+            return
+        }
+        dictationAvailability = await dictationPort.availability()
+    }
+
+    public func downloadOfflineModel() async {
+        guard !isDownloadingModel, let dictationPort else { return }
+        isDownloadingModel = true
+        modelDownloadProgress = 0
+        statusMessage = nil
+
+        do {
+            try await dictationPort.downloadModel { [weak self] progress in
+                Task { @MainActor [weak self] in
+                    self?.modelDownloadProgress = min(1.0, max(0.0, progress))
+                }
+            }
+            await refreshDictationAvailability()
+            if dictationAvailability?.assetStatus == .installed {
+                showsDictationGuide = false
+                statusMessage = nil
+            }
+        } catch is CancellationError {
+            // Preserve current availability cleanly on cancellation.
+        } catch {
+            showsDictationGuide = true
+            statusMessage = Self.downloadFailedCopy
+            await refreshDictationAvailability()
+        }
+        isDownloadingModel = false
+    }
+
     public func resetForNewVisit() {
         dictationTask?.cancel()
         dictationTask = nil
@@ -103,6 +147,8 @@ public final class QuickInteractionModel {
         liveTranscript = ""
         replyBanner = nil
         statusMessage = nil
+        showsOpenSettingsAction = false
+        showsDictationGuide = false
     }
 
     public func handleWeeklyCountTapped() async {
@@ -138,6 +184,8 @@ public final class QuickInteractionModel {
         isPanelPresented = false
         liveTranscript = ""
         statusMessage = nil
+        showsOpenSettingsAction = false
+        showsDictationGuide = false
     }
 
     public func toggleListening() async {
@@ -167,17 +215,19 @@ public final class QuickInteractionModel {
 
         liveTranscript = ""
         statusMessage = nil
+        showsOpenSettingsAction = false
+        showsDictationGuide = false
 
         let stream: AsyncStream<SpeechDictationEvent>
         do {
             stream = try await dictationPort.startListening()
         } catch let failure as SpeechDictationFailure {
-            statusMessage = failure == .permissionDenied
-                ? Self.permissionDeniedCopy
-                : Self.speechUnavailableCopy
+            applyDictationFailure(failure)
+            await refreshDictationAvailability()
             return
         } catch {
-            statusMessage = Self.speechUnavailableCopy
+            applyDictationFailure(.onDeviceUnavailable)
+            await refreshDictationAvailability()
             return
         }
 
@@ -196,14 +246,30 @@ public final class QuickInteractionModel {
                     return
                 case let .failed(failure):
                     self.isListening = false
-                    self.statusMessage = failure == .permissionDenied
-                        ? Self.permissionDeniedCopy
-                        : Self.speechUnavailableCopy
+                    self.applyDictationFailure(failure)
+                    await self.refreshDictationAvailability()
                     return
                 }
             }
             guard let self else { return }
             self.isListening = false
+        }
+    }
+
+    private func applyDictationFailure(_ failure: SpeechDictationFailure) {
+        switch failure {
+        case .permissionDenied:
+            statusMessage = Self.permissionDeniedCopy
+            showsOpenSettingsAction = true
+            showsDictationGuide = false
+        case .onDeviceUnavailable, .failed:
+            statusMessage = Self.speechUnavailableCopy
+            showsOpenSettingsAction = false
+            showsDictationGuide = true
+        case .audioUnavailable:
+            statusMessage = Self.speechUnavailableCopy
+            showsOpenSettingsAction = false
+            showsDictationGuide = false
         }
     }
 

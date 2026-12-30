@@ -276,6 +276,7 @@ struct ContentView: View {
                 ) ? memberMemoryManagementModel : nil,
                 calendarAutomationModel: calendarAutomationModel,
                 diagnosticLogExportModel: diagnosticLogExportModel,
+                quickInteractionModel: quickInteractionModel,
                 onConfirmDeviceReset: onConfirmDeviceReset
             )
             .presentationDetents([.medium, .large])

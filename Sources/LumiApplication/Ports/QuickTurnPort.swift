@@ -73,9 +73,107 @@ public enum SpeechDictationEvent: Equatable, Sendable {
     case failed(SpeechDictationFailure)
 }
 
+public enum SpeechPermissionStatus: Equatable, Sendable {
+    case notDetermined
+    case authorized
+    case denied
+    case restricted
+
+    public var label: String {
+        switch self {
+        case .notDetermined: "尚未授權"
+        case .authorized: "已授權"
+        case .denied: "已拒絕"
+        case .restricted: "受裝置限制"
+        }
+    }
+}
+
+public enum MicrophonePermissionStatus: Equatable, Sendable {
+    case notDetermined
+    case authorized
+    case denied
+
+    public var label: String {
+        switch self {
+        case .notDetermined: "尚未授權"
+        case .authorized: "已授權"
+        case .denied: "已拒絕"
+        }
+    }
+}
+
+public enum SpeechAssetStatus: Equatable, Sendable {
+    case unsupported
+    case notInstalled
+    case downloading
+    case installed
+
+    public var label: String {
+        switch self {
+        case .unsupported: "裝置不支援"
+        case .notInstalled: "尚未下載"
+        case .downloading: "下載中…"
+        case .installed: "已安裝"
+        }
+    }
+}
+
+/// Snapshot of on-device speech recognition readiness without exposing
+/// `Speech` or `AVFoundation` types to Presentation or UI.
+public struct SpeechDictationAvailability: Equatable, Sendable {
+    public let speechPermission: SpeechPermissionStatus
+    public let microphonePermission: MicrophonePermissionStatus
+    public let supportsOnDeviceRecognition: Bool
+    public let assetStatus: SpeechAssetStatus
+
+    public init(
+        speechPermission: SpeechPermissionStatus,
+        microphonePermission: MicrophonePermissionStatus,
+        supportsOnDeviceRecognition: Bool,
+        assetStatus: SpeechAssetStatus = .unsupported
+    ) {
+        self.speechPermission = speechPermission
+        self.microphonePermission = microphonePermission
+        self.supportsOnDeviceRecognition = supportsOnDeviceRecognition
+        self.assetStatus = assetStatus
+    }
+
+    public var needsPermissionSettings: Bool {
+        speechPermission == .denied
+            || speechPermission == .restricted
+            || microphonePermission == .denied
+    }
+
+    public var canDownloadAsset: Bool {
+        assetStatus == .notInstalled
+    }
+
+    public var isReady: Bool {
+        speechPermission == .authorized
+            && microphonePermission == .authorized
+            && (assetStatus == .installed || supportsOnDeviceRecognition)
+    }
+}
+
 /// On-device speech-to-text port so Presentation/UI never import `Speech` or
 /// `AVFoundation` and no raw audio is uploaded to the cloud.
 public protocol SpeechDictationPort: Sendable {
+    func availability() async -> SpeechDictationAvailability
+    func downloadModel(onProgress: @escaping @Sendable (Double) -> Void) async throws
     func startListening() async throws -> AsyncStream<SpeechDictationEvent>
     func stopListening() async
+}
+
+public extension SpeechDictationPort {
+    func availability() async -> SpeechDictationAvailability {
+        SpeechDictationAvailability(
+            speechPermission: .notDetermined,
+            microphonePermission: .notDetermined,
+            supportsOnDeviceRecognition: false,
+            assetStatus: .unsupported
+        )
+    }
+
+    func downloadModel(onProgress: @escaping @Sendable (Double) -> Void) async throws {}
 }

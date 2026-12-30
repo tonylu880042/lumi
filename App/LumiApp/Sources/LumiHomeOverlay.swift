@@ -343,6 +343,7 @@ struct LumiHomeSettingsView: View {
     let memberMemoryManagementModel: MemberMemoryManagementModel?
     let calendarAutomationModel: CalendarAutomationModel?
     let diagnosticLogExportModel: DiagnosticLogExportModel?
+    let quickInteractionModel: QuickInteractionModel?
     let onConfirmDeviceReset: (@MainActor () async -> Void)?
 
     @Environment(\.dismiss) private var dismiss
@@ -355,6 +356,7 @@ struct LumiHomeSettingsView: View {
         memberMemoryManagementModel: MemberMemoryManagementModel? = nil,
         calendarAutomationModel: CalendarAutomationModel? = nil,
         diagnosticLogExportModel: DiagnosticLogExportModel? = nil,
+        quickInteractionModel: QuickInteractionModel? = nil,
         onConfirmDeviceReset: (@MainActor () async -> Void)? = nil
     ) {
         _showsApplicationHints = showsApplicationHints
@@ -362,6 +364,7 @@ struct LumiHomeSettingsView: View {
         self.memberMemoryManagementModel = memberMemoryManagementModel
         self.calendarAutomationModel = calendarAutomationModel
         self.diagnosticLogExportModel = diagnosticLogExportModel
+        self.quickInteractionModel = quickInteractionModel
         self.onConfirmDeviceReset = onConfirmDeviceReset
     }
 
@@ -382,6 +385,10 @@ struct LumiHomeSettingsView: View {
 
                 if let calendarAutomationModel {
                     CalendarAutomationSettingsSection(model: calendarAutomationModel)
+                }
+
+                if let quickInteractionModel {
+                    SpeechDictationSettingsSection(model: quickInteractionModel)
                 }
 
                 if let memberMemoryManagementModel {
@@ -790,10 +797,57 @@ private struct QuickAskLumiCard: View {
             }
 
             if let status = model.statusMessage {
-                Text(status)
-                    .font(.system(.footnote, design: .rounded, weight: .medium))
-                    .foregroundStyle(AvatarTokens.lash.opacity(0.75))
-                    .multilineTextAlignment(.center)
+                VStack(spacing: 6) {
+                    Text(status)
+                        .font(.system(.footnote, design: .rounded, weight: .medium))
+                        .foregroundStyle(AvatarTokens.lash.opacity(0.75))
+                        .multilineTextAlignment(.center)
+
+                    if model.showsDictationGuide {
+                        Text(QuickInteractionModel.dictationGuideCopy)
+                            .font(.system(.caption2, design: .rounded))
+                            .foregroundStyle(AvatarTokens.lash.opacity(0.60))
+                            .multilineTextAlignment(.center)
+                    }
+
+                    if model.isDownloadingModel {
+                        ProgressView(value: model.modelDownloadProgress)
+                            .tint(AvatarTokens.irisMid)
+                            .padding(.horizontal, 12)
+                    } else if model.dictationAvailability?.canDownloadAsset == true {
+                        Button {
+                            Task { await model.downloadOfflineModel() }
+                        } label: {
+                            Label("一鍵下載繁中離線模型", systemImage: "arrow.down.circle.fill")
+                                .font(.system(.caption, design: .rounded, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 6)
+                                .background(Capsule().fill(AvatarTokens.irisMid))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if model.showsOpenSettingsAction {
+                        #if canImport(UIKit)
+                        Button {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        } label: {
+                            Label("前往系統設定", systemImage: "gearshape")
+                                .font(.system(.caption, design: .rounded, weight: .semibold))
+                                .foregroundStyle(AvatarTokens.irisMid)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 5)
+                                .background(
+                                    Capsule().fill(AvatarTokens.irisMid.opacity(0.12))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        #endif
+                    }
+                }
             } else if !model.liveTranscript.isEmpty {
                 Text(model.liveTranscript)
                     .font(.system(.footnote, design: .rounded, weight: .semibold))
@@ -849,5 +903,89 @@ private struct QuickAskLumiCard: View {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .stroke(AvatarTokens.irisMid.opacity(0.18), lineWidth: 1)
         )
+    }
+}
+
+private struct SpeechDictationSettingsSection: View {
+    let model: QuickInteractionModel
+
+    var body: some View {
+        Section {
+            if let availability = model.dictationAvailability {
+                HStack(spacing: 12) {
+                    Image(systemName: "waveform")
+                        .foregroundStyle(AvatarTokens.irisMid)
+                    Text("語音辨識權限")
+                    Spacer()
+                    Text(availability.speechPermission.label)
+                        .font(.subheadline)
+                        .foregroundStyle(
+                            availability.speechPermission == .authorized ? Color.secondary : Color.orange
+                        )
+                }
+
+                HStack(spacing: 12) {
+                    Image(systemName: "mic")
+                        .foregroundStyle(AvatarTokens.irisMid)
+                    Text("麥克風權限")
+                    Spacer()
+                    Text(availability.microphonePermission.label)
+                        .font(.subheadline)
+                        .foregroundStyle(
+                            availability.microphonePermission == .authorized ? Color.secondary : Color.orange
+                        )
+                }
+
+                HStack(spacing: 12) {
+                    Image(systemName: "arrow.down.circle")
+                        .foregroundStyle(AvatarTokens.irisMid)
+                    Text("繁中離線模型")
+                    Spacer()
+                    Text(availability.assetStatus.label)
+                        .font(.subheadline)
+                        .foregroundStyle(
+                            availability.assetStatus == .installed ? Color.secondary : Color.orange
+                        )
+                }
+
+                if model.isDownloadingModel {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ProgressView(value: model.modelDownloadProgress)
+                            .tint(AvatarTokens.irisMid)
+                        Text("正在下載繁體中文離線語音模型… \(Int((model.modelDownloadProgress * 100).rounded()))%")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if availability.canDownloadAsset {
+                    Button {
+                        Task { await model.downloadOfflineModel() }
+                    } label: {
+                        Label("下載繁體中文離線模型", systemImage: "arrow.down.circle.fill")
+                            .foregroundStyle(AvatarTokens.irisMid)
+                    }
+                }
+            } else {
+                Text("正在檢查離線語音辨識狀態…")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+
+            #if canImport(UIKit)
+            Button {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            } label: {
+                Label("開啟 Lumi 系統設定", systemImage: "gearshape")
+            }
+            #endif
+        } header: {
+            Text("離線語音辨識（問 Lumi）")
+        } footer: {
+            Text("Lumi 使用 iOS 26+ SpeechAnalyzer 與 AssetInventory，可直接在 App 內下載並離線辨識繁體中文（原始錄音絕不上傳雲端）。")
+        }
+        .task {
+            await model.refreshDictationAvailability()
+        }
     }
 }

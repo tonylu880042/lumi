@@ -1,11 +1,11 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
 
 // LumiDomain 不依賴 LumiPresentation —— 狀態邊界由 target 依賴方向強制，
 // 不是靠自律。Domain 想拿座標或 SwiftUI 型別會編譯不過。
 let package = Package(
     name: "Lumi",
-    platforms: [.iOS(.v17), .macOS(.v14)],
+    platforms: [.iOS(.v26), .macOS(.v14)],
     products: [
         .library(name: "LumiDomain", targets: ["LumiDomain"]),
         .library(name: "LumiApplication", targets: ["LumiApplication"]),
