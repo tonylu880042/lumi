@@ -21,6 +21,9 @@ public actor OnDeviceSpeechDictationAdapter: SpeechDictationPort {
     private var activeContinuation: AsyncStream<SpeechDictationEvent>.Continuation?
     private var finalizedTranscript = ""
     private var latestTranscript = ""
+    private var nextSessionID: UInt64 = 0
+    private var latestRequestedSessionID: UInt64?
+    private var activeSessionID: UInt64?
     #endif
 
     public init(
@@ -129,14 +132,31 @@ public actor OnDeviceSpeechDictationAdapter: SpeechDictationPort {
     }
 
     public func startListening() async throws -> AsyncStream<SpeechDictationEvent> {
+        try await startListeningSession().stream
+    }
+
+    public func startListeningSession() async throws -> (id: UInt64, stream: AsyncStream<SpeechDictationEvent>) {
         #if os(iOS) && canImport(Speech) && canImport(AVFoundation)
-        await stopListening()
+        nextSessionID &+= 1
+        let sessionID = nextSessionID
+        latestRequestedSessionID = sessionID
+
+        await stopActiveSession()
+        guard latestRequestedSessionID == sessionID else {
+            throw CancellationError()
+        }
 
         let speechStatus = await Self.requestSpeechAuthorization()
+        guard latestRequestedSessionID == sessionID else {
+            throw CancellationError()
+        }
         guard speechStatus == .authorized else {
             throw SpeechDictationFailure.permissionDenied
         }
         let micGranted = await AVAudioApplication.requestRecordPermission()
+        guard latestRequestedSessionID == sessionID else {
+            throw CancellationError()
+        }
         guard micGranted else {
             throw SpeechDictationFailure.permissionDenied
         }
@@ -146,12 +166,19 @@ public actor OnDeviceSpeechDictationAdapter: SpeechDictationPort {
         ) else {
             throw SpeechDictationFailure.onDeviceUnavailable
         }
+        guard latestRequestedSessionID == sessionID else {
+            throw CancellationError()
+        }
 
         let transcriber = SpeechTranscriber(
             locale: resolvedLocale,
             preset: .progressiveTranscription
         )
-        guard await AssetInventory.status(forModules: [transcriber]) == .installed else {
+        let assetStatus = await AssetInventory.status(forModules: [transcriber])
+        guard latestRequestedSessionID == sessionID else {
+            throw CancellationError()
+        }
+        guard assetStatus == .installed else {
             throw SpeechDictationFailure.onDeviceUnavailable
         }
 
@@ -174,13 +201,23 @@ public actor OnDeviceSpeechDictationAdapter: SpeechDictationPort {
             compatibleWith: [transcriber],
             considering: inputFormat
         ) ?? inputFormat
+        guard latestRequestedSessionID == sessionID else {
+            try? audioSession.setActive(false, options: .notifyOthersOnDeactivation)
+            throw CancellationError()
+        }
 
         let analyzer = SpeechAnalyzer(modules: [transcriber])
         do {
             try await analyzer.prepareToAnalyze(in: targetFormat)
         } catch {
-            try? audioSession.setActive(false, options: .notifyOthersOnDeactivation)
+            if latestRequestedSessionID == sessionID {
+                try? audioSession.setActive(false, options: .notifyOthersOnDeactivation)
+            }
             throw SpeechDictationFailure.onDeviceUnavailable
+        }
+        guard latestRequestedSessionID == sessionID else {
+            await analyzer.cancelAndFinishNow()
+            throw CancellationError()
         }
 
         let eventPair = AsyncStream<SpeechDictationEvent>.makeStream(
@@ -191,6 +228,7 @@ public actor OnDeviceSpeechDictationAdapter: SpeechDictationPort {
             of: AnalyzerInput.self,
             bufferingPolicy: .unbounded
         )
+        activeSessionID = sessionID
         activeContinuation = eventPair.continuation
         inputContinuation = inputPair.continuation
         finalizedTranscript = ""
@@ -211,18 +249,36 @@ public actor OnDeviceSpeechDictationAdapter: SpeechDictationPort {
             inputNode.removeTap(onBus: 0)
             inputPair.continuation.finish()
             await analyzer.cancelAndFinishNow()
-            try? audioSession.setActive(false, options: .notifyOthersOnDeactivation)
+            if activeSessionID == sessionID {
+                activeSessionID = nil
+                activeContinuation = nil
+                inputContinuation = nil
+                self.analyzer = nil
+                try? audioSession.setActive(false, options: .notifyOthersOnDeactivation)
+            }
             throw SpeechDictationFailure.audioUnavailable
+        }
+        guard latestRequestedSessionID == sessionID, activeSessionID == sessionID else {
+            engine.stop()
+            inputNode.removeTap(onBus: 0)
+            inputPair.continuation.finish()
+            await analyzer.cancelAndFinishNow()
+            throw CancellationError()
         }
         audioEngine = engine
 
         do {
             try await analyzer.start(inputSequence: inputPair.stream)
         } catch {
-            cleanupResourcesOnly()
+            cleanupResourcesOnly(sessionID: sessionID)
             await analyzer.cancelAndFinishNow()
-            finishStream(event: .failed(.onDeviceUnavailable))
+            finishStream(event: .failed(.onDeviceUnavailable), sessionID: sessionID)
             throw SpeechDictationFailure.onDeviceUnavailable
+        }
+
+        guard latestRequestedSessionID == sessionID, activeSessionID == sessionID else {
+            await analyzer.cancelAndFinishNow()
+            throw CancellationError()
         }
 
         resultsTask = Task { [weak self] in
@@ -231,13 +287,13 @@ public actor OnDeviceSpeechDictationAdapter: SpeechDictationPort {
                     let segmentText = String(result.text.characters)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     let isFinal = result.isFinal
-                    await self?.handleTranscriberSegment(segmentText, isFinal: isFinal)
+                    await self?.handleTranscriberSegment(segmentText, isFinal: isFinal, sessionID: sessionID)
                 }
-                await self?.finishWithCurrentTranscript()
+                await self?.finishWithCurrentTranscript(sessionID: sessionID)
             } catch is CancellationError {
                 return
             } catch {
-                await self?.finishWithErrorOrTranscript()
+                await self?.finishWithErrorOrTranscript(sessionID: sessionID)
             }
         }
 
@@ -248,16 +304,16 @@ public actor OnDeviceSpeechDictationAdapter: SpeechDictationPort {
             } catch {
                 return
             }
-            await self?.stopListening()
+            await self?.stopListening(sessionID: sessionID)
         }
 
         eventPair.continuation.onTermination = { @Sendable [weak self] _ in
             Task { [weak self] in
-                await self?.cleanupResourcesOnly()
+                await self?.cleanupResourcesOnly(sessionID: sessionID)
             }
         }
 
-        return eventPair.stream
+        return (sessionID, eventPair.stream)
         #else
         throw SpeechDictationFailure.onDeviceUnavailable
         #endif
@@ -265,6 +321,20 @@ public actor OnDeviceSpeechDictationAdapter: SpeechDictationPort {
 
     public func stopListening() async {
         #if os(iOS) && canImport(Speech) && canImport(AVFoundation)
+        await stopActiveSession()
+        #endif
+    }
+
+    public func stopListening(sessionID: UInt64) async {
+        #if os(iOS) && canImport(Speech) && canImport(AVFoundation)
+        guard activeSessionID == sessionID else { return }
+        await stopActiveSession()
+        #endif
+    }
+
+    #if os(iOS) && canImport(Speech) && canImport(AVFoundation)
+    private func stopActiveSession() async {
+        guard let sessionID = activeSessionID else { return }
         autoStopTask?.cancel()
         autoStopTask = nil
 
@@ -283,12 +353,12 @@ public actor OnDeviceSpeechDictationAdapter: SpeechDictationPort {
             await task.value
         }
 
-        finishWithCurrentTranscript()
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        #endif
+        finishWithCurrentTranscript(sessionID: sessionID)
+        if activeSessionID == nil {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
-    #if os(iOS) && canImport(Speech) && canImport(AVFoundation)
     private func currentAssetStatus() async -> SpeechAssetStatus {
         guard let resolvedLocale = await SpeechTranscriber.supportedLocale(
             equivalentTo: Locale(identifier: localeIdentifier)
@@ -308,8 +378,8 @@ public actor OnDeviceSpeechDictationAdapter: SpeechDictationPort {
         }
     }
 
-    private func handleTranscriberSegment(_ text: String, isFinal: Bool) {
-        guard activeContinuation != nil else { return }
+    private func handleTranscriberSegment(_ text: String, isFinal: Bool, sessionID: UInt64) {
+        guard activeSessionID == sessionID, activeContinuation != nil else { return }
         if isFinal {
             if !text.isEmpty {
                 finalizedTranscript += text
@@ -324,10 +394,15 @@ public actor OnDeviceSpeechDictationAdapter: SpeechDictationPort {
         }
     }
 
-    private func finishWithCurrentTranscript() {
+    private func finishWithCurrentTranscript(sessionID: UInt64) {
+        guard activeSessionID == sessionID else { return }
         let trimmed = latestTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let continuation = activeContinuation else { return }
+        guard let continuation = activeContinuation else {
+            activeSessionID = nil
+            return
+        }
         activeContinuation = nil
+        activeSessionID = nil
         if !trimmed.isEmpty {
             continuation.yield(.final(trimmed))
         }
@@ -336,16 +411,19 @@ public actor OnDeviceSpeechDictationAdapter: SpeechDictationPort {
         latestTranscript = ""
     }
 
-    private func finishWithErrorOrTranscript() {
+    private func finishWithErrorOrTranscript(sessionID: UInt64) {
+        guard activeSessionID == sessionID else { return }
         let trimmed = latestTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
-            finishWithCurrentTranscript()
+            finishWithCurrentTranscript(sessionID: sessionID)
         } else {
-            finishStream(event: .failed(.failed))
+            finishStream(event: .failed(.failed), sessionID: sessionID)
         }
     }
 
-    private func cleanupResourcesOnly() {
+    private func cleanupResourcesOnly(sessionID: UInt64) {
+        guard activeSessionID == sessionID else { return }
+        activeSessionID = nil
         autoStopTask?.cancel()
         autoStopTask = nil
         cleanupAudioEngine()
@@ -369,9 +447,14 @@ public actor OnDeviceSpeechDictationAdapter: SpeechDictationPort {
         }
     }
 
-    private func finishStream(event: SpeechDictationEvent) {
-        guard let continuation = activeContinuation else { return }
+    private func finishStream(event: SpeechDictationEvent, sessionID: UInt64) {
+        guard activeSessionID == sessionID else { return }
+        guard let continuation = activeContinuation else {
+            activeSessionID = nil
+            return
+        }
         activeContinuation = nil
+        activeSessionID = nil
         continuation.yield(event)
         continuation.finish()
         finalizedTranscript = ""

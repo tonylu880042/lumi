@@ -576,15 +576,18 @@ struct AppCompositionFactory {
                             && !isSilentMode
                     )
                 },
-                onNotifyCoach: { [weak simulationModel, weak calendarAutomationModel] in
-                    if simulationModel?.recognitionDisplayStatus == .known {
-                        await calendarAutomationModel?.notifyMemberCoachRequested()
-                    } else {
+                onNotifyCoach: { [weak calendarAutomationModel] in
+                    let isTrialDay = calendarAutomationModel?.activeModeBadges.contains(
+                        where: { $0.tone == .trial }
+                    ) == true
+                    if isTrialDay {
                         await calendarAutomationModel?.notifyCoachButtonTapped()
+                    } else {
+                        await calendarAutomationModel?.notifyMemberCoachRequested()
                     }
                 },
-                onSpeakShortReply: { [weak simulationModel, weak calendarAutomationModel] text, intent, isSilentMode in
-                    guard !isSilentMode else { return }
+                onSpeakShortReply: { [weak simulationModel, weak calendarAutomationModel] text, intent, shouldContinue in
+                    guard shouldContinue() else { return }
                     let isMeasurementWeek = calendarAutomationModel?.activeModeBadges.contains(
                         where: { $0.tone == .measurement }
                     ) == true
@@ -593,6 +596,7 @@ struct AppCompositionFactory {
                         if let count = simulationModel?.activeWeeklyMeetingDayCount,
                            (1 ... 7).contains(count)
                         {
+                            guard shouldContinue() else { return }
                             // Strictly $0 local lookup: never trigger background TTS warmup from L1.
                             _ = try? await recordedGreeting.playReportingCalendarDirectives(
                                 opening: .weeklyArrival(count: count),
@@ -604,18 +608,23 @@ struct AppCompositionFactory {
                     case .measurementWeek:
                         guard isMeasurementWeek else { return }
                         if let url = await personalizedVoiceCache?.cachedURL(for: .measurementWeekSuffix) {
+                            guard shouldContinue() else { return }
                             try? await recordedVoicePlayback.playSequence(urls: [url])
                         }
                     case .generalReply:
                         if let url = await personalizedVoiceCache?.cachedOrSynthesizedDynamicReplyURL(
                             for: text
                         ) {
+                            guard shouldContinue() else { return }
                             try? await recordedVoicePlayback.playSequence(urls: [url])
                         }
                     case .callCoach, .privacyPolicy, .goodbye:
                         // Handled strictly locally with $0 cloud TTS.
                         break
                     }
+                },
+                onCancelSpeech: {
+                    Task { await recordedVoicePlayback.cancel() }
                 },
                 onAuthorizationRequired: { [weak setupModel] in
                     await setupModel?.authorizationInvalidated()

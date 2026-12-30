@@ -276,7 +276,8 @@ public actor RecordedGreetingCoordinator: RecordedGreetingPlayer {
            let plan = await personalizedVoiceCache.cachedPlaybackPlan(
                for: opening,
                spokenLabel: spokenLabel,
-               calendarDirectives: calendarDirectives
+               calendarDirectives: calendarDirectives,
+               warmMissingVariants: warmOnMiss
            )
         {
             do {

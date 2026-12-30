@@ -343,7 +343,8 @@ export function createGeminiTurnHandler(
       return jsonError(RATE_LIMITED_STATUS, "rate_limited");
     }
 
-    const dayKey = `${taipeiDateKey(dependencies.now())}:${matchedDigest}`;
+    const taipeiDate = taipeiDateKey(dependencies.now());
+    const dayKey = `${taipeiDate}:${matchedDigest}`;
     const usedToday = dailyUsageByKey.get(dayKey) ?? 0;
     if (usedToday >= dailyLimit) {
       return jsonError(RATE_LIMITED_STATUS, "daily_budget_reached");
@@ -415,7 +416,8 @@ export function createGeminiTurnHandler(
       return jsonError(UPSTREAM_FAILURE_STATUS, "upstream_failure");
     }
 
-    const remainingDailyTurns = Math.max(0, dailyLimit - reservedCount);
+    const latestUsed = dailyUsageByKey.get(dayKey) ?? 0;
+    const remainingDailyTurns = Math.max(0, dailyLimit - latestUsed);
 
     console.log(
       JSON.stringify({
@@ -423,7 +425,7 @@ export function createGeminiTurnHandler(
         device: matchedDigest,
         intent: result.intent,
         replyChars: [...result.replyText].length,
-        dailyCount: reservedCount,
+        dailyCount: latestUsed,
       }),
     );
 
@@ -431,6 +433,7 @@ export function createGeminiTurnHandler(
       intent: result.intent,
       replyText: result.replyText,
       remainingDailyTurns,
+      taipeiDate,
     });
   };
 }

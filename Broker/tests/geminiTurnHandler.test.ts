@@ -233,6 +233,51 @@ test("atomically reserves daily turn quota before awaiting upstream and refunds 
   assert.equal(retryRes.status, 200);
 });
 
+test("re-reads live daily usage after refund so concurrent winner reports accurate remainingDailyTurns and taipeiDate", async () => {
+  let resolveA: (() => void) | undefined;
+  let resolveB: (() => void) | undefined;
+  let started = 0;
+  let bothStarted: (() => void) | undefined;
+  const bothReady = new Promise<void>((resolve) => {
+    bothStarted = resolve;
+  });
+
+  const handler = createGeminiTurnHandler({
+    deviceTokenDigests: [validDigest],
+    checkRateLimit: () => false,
+    fetch: async (_url, init) => {
+      const text = String(init?.body ?? "");
+      started += 1;
+      if (started === 2) {
+        bothStarted?.();
+      }
+      if (text.includes("req-A")) {
+        await new Promise<void>((resolve) => { resolveA = resolve; });
+        return new Response("upstream-error", { status: 500 });
+      }
+      await new Promise<void>((resolve) => { resolveB = resolve; });
+      return makeModelResponse({ intent: "general_reply", reply_text: "OK" });
+    },
+    now: () => nowMs,
+    dailyTurnLimit: 2,
+    geminiKey: testGeminiKey,
+  });
+
+  const promiseA = handler(makeRequest(`Bearer ${validToken}`, { utterance: "req-A", isReturningMember: true }));
+  const promiseB = handler(makeRequest(`Bearer ${validToken}`, { utterance: "req-B", isReturningMember: true }));
+  await bothReady;
+
+  resolveA?.();
+  assert.equal((await promiseA).status, 502);
+
+  resolveB?.();
+  const resB = await promiseB;
+  assert.equal(resB.status, 200);
+  const bodyB = (await resB.json()) as { remainingDailyTurns: number; taipeiDate: string };
+  assert.equal(bodyB.remainingDailyTurns, 1);
+  assert.equal(bodyB.taipeiDate, "2026-12-30");
+});
+
 test("route handles unconfigured 503, rate limit 429, and upstream error 502 without leaking secrets", async () => {
   const unconfigured = createGeminiTurnRoute({
     environment: {

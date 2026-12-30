@@ -174,7 +174,7 @@ struct ContentView: View {
                     quickInteractionModel: quickInteractionModel,
                     isEnrollmentVoiceActive: simulationModel.isEnrollmentVoiceActive,
                     openSettings: {
-                        quickInteractionModel?.closeAskLumi()
+                        quickInteractionModel?.resetForNewVisit()
                         simulationModel.stopContinuousExperience()
                         isHomeSettingsPresented = true
                     }

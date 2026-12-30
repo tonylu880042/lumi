@@ -35,15 +35,18 @@ public struct QuickTurnResponse: Equatable, Sendable {
     public let intent: QuickInteractionIntent
     public let replyText: String
     public let remainingDailyTurns: Int?
+    public let taipeiDate: String?
 
     public init(
         intent: QuickInteractionIntent,
         replyText: String,
-        remainingDailyTurns: Int? = nil
+        remainingDailyTurns: Int? = nil,
+        taipeiDate: String? = nil
     ) {
         self.intent = intent
         self.replyText = QuickInteractionPolicy.truncateReply(replyText)
         self.remainingDailyTurns = remainingDailyTurns
+        self.taipeiDate = taipeiDate
     }
 }
 
@@ -162,7 +165,9 @@ public protocol SpeechDictationPort: Sendable {
     func availability() async -> SpeechDictationAvailability
     func downloadModel(onProgress: @escaping @Sendable (Double) -> Void) async throws
     func startListening() async throws -> AsyncStream<SpeechDictationEvent>
+    func startListeningSession() async throws -> (id: UInt64, stream: AsyncStream<SpeechDictationEvent>)
     func stopListening() async
+    func stopListening(sessionID: UInt64) async
 }
 
 public extension SpeechDictationPort {
@@ -176,4 +181,12 @@ public extension SpeechDictationPort {
     }
 
     func downloadModel(onProgress: @escaping @Sendable (Double) -> Void) async throws {}
+
+    func startListeningSession() async throws -> (id: UInt64, stream: AsyncStream<SpeechDictationEvent>) {
+        (0, try await startListening())
+    }
+
+    func stopListening(sessionID: UInt64) async {
+        await stopListening()
+    }
 }

@@ -143,7 +143,8 @@ struct LumiHomeOverlay: View {
                         alignment: .top
                     )
                     .transition(.move(edge: .top).combined(with: .opacity))
-                } else if let reply = quickInteractionModel?.replyBanner {
+                } else if quickInteractionModel?.isPanelPresented != true,
+                          let reply = quickInteractionModel?.replyBanner {
                     CalendarFloatingBanner(
                         symbolName: "bubble.left.fill",
                         message: reply,

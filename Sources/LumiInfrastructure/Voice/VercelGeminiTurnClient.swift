@@ -154,10 +154,14 @@ public actor VercelGeminiTurnClient: QuickTurnPort, Sendable {
         let remaining = (root["remainingDailyTurns"] as? NSNumber).flatMap { number -> Int? in
             CFGetTypeID(number) == CFBooleanGetTypeID() ? nil : max(0, number.intValue)
         }
+        let taipeiDate = (root["taipeiDate"] as? String)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : $0 }
         return QuickTurnResponse(
             intent: intent,
             replyText: replyText,
-            remainingDailyTurns: remaining
+            remainingDailyTurns: remaining,
+            taipeiDate: taipeiDate
         )
     }
 }

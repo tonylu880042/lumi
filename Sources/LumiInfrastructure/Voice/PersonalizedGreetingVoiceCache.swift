@@ -234,7 +234,8 @@ public actor PersonalizedGreetingVoiceCache: Sendable {
     public func cachedPlaybackPlan(
         for opening: RecordedGreetingOpening,
         spokenLabel: String?,
-        calendarDirectives: VoiceCalendarDirectives = .none
+        calendarDirectives: VoiceCalendarDirectives = .none,
+        warmMissingVariants: Bool = true
     ) -> CachedGreetingPlaybackPlan? {
         if calendarDirectives.isSilentMode {
             return nil
@@ -281,7 +282,7 @@ public actor PersonalizedGreetingVoiceCache: Sendable {
                     if FileManager.default.fileExists(atPath: prefixURL.path),
                        let suffixSelection = selectCachedSuffixURL(isDeparture: false, count: count)
                     {
-                        if suffixSelection.hasMissingVariants {
+                        if warmMissingVariants, suffixSelection.hasMissingVariants {
                             warmInBackground(spokenLabel: label, weeklyCount: count)
                         }
                         baseSequence = [prefixURL, suffixSelection.url]
@@ -294,7 +295,7 @@ public actor PersonalizedGreetingVoiceCache: Sendable {
                     if FileManager.default.fileExists(atPath: prefixURL.path),
                        let suffixSelection = selectCachedSuffixURL(isDeparture: false, count: count)
                     {
-                        if suffixSelection.hasMissingVariants {
+                        if warmMissingVariants, suffixSelection.hasMissingVariants {
                             warmInBackground(spokenLabel: label, weeklyCount: count)
                         }
                         baseSequence = [prefixURL, suffixSelection.url]
@@ -307,7 +308,7 @@ public actor PersonalizedGreetingVoiceCache: Sendable {
                     if FileManager.default.fileExists(atPath: prefixURL.path),
                        let suffixSelection = selectCachedSuffixURL(isDeparture: true, count: count)
                     {
-                        if suffixSelection.hasMissingVariants {
+                        if warmMissingVariants, suffixSelection.hasMissingVariants {
                             warmInBackground(spokenLabel: label, weeklyCount: count)
                         }
                         baseSequence = [prefixURL, suffixSelection.url]
@@ -416,8 +417,13 @@ public actor PersonalizedGreetingVoiceCache: Sendable {
         let destination = dynamicDir.appendingPathComponent("reply-\(Self.sha256Hex(text)).wav")
         let fm = FileManager.default
         if fm.fileExists(atPath: destination.path) {
-            try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: destination.path)
-            return destination
+            let cutoff = Date().addingTimeInterval(-maxAge)
+            let modified = (try? destination.resourceValues(forKeys: [.contentModificationDateKey]))?
+                .contentModificationDate ?? .distantPast
+            if modified >= cutoff {
+                return destination
+            }
+            try? fm.removeItem(at: destination)
         }
 
         do {
