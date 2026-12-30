@@ -1,0 +1,1412 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Curves Lumi v1.0 (17) — TestFlight 更新說明暨設定簡報</title>
+<style>
+  :root {
+    --purple: #7B2CBF;
+    --purple-deep: #5B1A8B;
+    --lavender: #F4ECFA;
+    --lavender-soft: #FAF7FD;
+    --pink: #EC407A;
+    --green: #2E9B50;
+    --orange: #F28C28;
+    --navy: #222A54;
+    --muted: #5C6282;
+    --line: rgba(123, 44, 191, 0.16);
+    --white: #FFFFFF;
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  body {
+    font-family: "PingFang TC", "Noto Sans TC", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+    background: #1C1628;
+    color: var(--navy);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  @page {
+    size: 1280px 720px;
+    margin: 0;
+  }
+
+  .deck {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 28px;
+    padding: 28px 0 80px;
+  }
+
+  .slide {
+    position: relative;
+    width: 1280px;
+    height: 720px;
+    background: var(--white);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    padding: 52px 68px 46px;
+    box-shadow: 0 22px 60px rgba(0, 0, 0, 0.35);
+    page-break-after: always;
+    break-after: page;
+  }
+
+  .slide.cover {
+    background: radial-gradient(circle at 84% 18%, #EAD8FA 0%, #F4ECFA 44%, #FFFFFF 100%);
+    justify-content: center;
+    padding: 72px 84px;
+  }
+
+  .slide.tinted {
+    background: linear-gradient(155deg, #FFFFFF 0%, #FAF7FD 60%, #F4ECFA 100%);
+  }
+
+  .bg-orb {
+    position: absolute;
+    border-radius: 999px;
+    pointer-events: none;
+  }
+
+  .slide-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 28px;
+    position: relative;
+    z-index: 2;
+  }
+
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    color: var(--purple);
+    background: var(--lavender);
+    padding: 6px 14px;
+    border-radius: 999px;
+  }
+
+  .page-tag {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--muted);
+    letter-spacing: 0.04em;
+  }
+
+  h1.cover-title {
+    font-size: 56px;
+    line-height: 1.18;
+    font-weight: 800;
+    color: var(--navy);
+    margin: 22px 0 18px;
+    letter-spacing: -0.02em;
+  }
+
+  h1.cover-title span {
+    color: var(--purple);
+  }
+
+  .cover-subtitle {
+    font-size: 22px;
+    line-height: 1.55;
+    color: var(--muted);
+    max-width: 720px;
+    margin-bottom: 38px;
+  }
+
+  .meta-row {
+    display: flex;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+
+  .meta-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 15px;
+    font-weight: 600;
+    padding: 10px 18px;
+    border-radius: 999px;
+    background: var(--white);
+    border: 1.5px solid var(--line);
+    color: var(--navy);
+    box-shadow: 0 4px 14px rgba(123, 44, 191, 0.08);
+  }
+
+  .meta-pill.accent {
+    background: var(--purple);
+    color: var(--white);
+    border-color: var(--purple);
+  }
+
+  h2.slide-title {
+    font-size: 36px;
+    line-height: 1.25;
+    font-weight: 800;
+    color: var(--navy);
+    margin-bottom: 8px;
+    position: relative;
+    z-index: 2;
+  }
+
+  p.slide-lead {
+    font-size: 18px;
+    line-height: 1.5;
+    color: var(--muted);
+    margin-bottom: 26px;
+    position: relative;
+    z-index: 2;
+  }
+
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 22px;
+    flex: 1;
+    position: relative;
+    z-index: 2;
+  }
+
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 26px;
+    flex: 1;
+    position: relative;
+    z-index: 2;
+  }
+
+  .grid-2-wide {
+    display: grid;
+    grid-template-columns: 1.15fr 0.85fr;
+    gap: 28px;
+    flex: 1;
+    position: relative;
+    z-index: 2;
+  }
+
+  .card {
+    background: var(--white);
+    border: 1.5px solid var(--line);
+    border-radius: 22px;
+    padding: 26px 26px 24px;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 8px 26px rgba(91, 26, 139, 0.06);
+  }
+
+  .card.soft {
+    background: var(--lavender-soft);
+  }
+
+  .card.purple {
+    background: linear-gradient(145deg, var(--purple) 0%, var(--purple-deep) 100%);
+    color: var(--white);
+    border-color: transparent;
+  }
+
+  .card-icon {
+    width: 48px;
+    height: 48px;
+    border-radius: 14px;
+    background: var(--lavender);
+    color: var(--purple);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 24px;
+    font-weight: 700;
+    margin-bottom: 16px;
+  }
+
+  .card.purple .card-icon {
+    background: rgba(255, 255, 255, 0.18);
+    color: var(--white);
+  }
+
+  .card h3 {
+    font-size: 22px;
+    font-weight: 700;
+    margin-bottom: 10px;
+    color: inherit;
+  }
+
+  .card p,
+  .card li {
+    font-size: 16px;
+    line-height: 1.62;
+    color: var(--muted);
+  }
+
+  .card.purple p,
+  .card.purple li {
+    color: rgba(255, 255, 255, 0.92);
+  }
+
+  .card ul {
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .badge-zero {
+    display: inline-block;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--green);
+    background: rgba(46, 155, 80, 0.12);
+    padding: 4px 10px;
+    border-radius: 999px;
+    margin-top: auto;
+    align-self: flex-start;
+  }
+
+  .badge-purple {
+    display: inline-block;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--purple);
+    background: var(--lavender);
+    padding: 4px 10px;
+    border-radius: 999px;
+    margin-top: auto;
+    align-self: flex-start;
+  }
+
+  .badge-orange {
+    display: inline-block;
+    font-size: 12px;
+    font-weight: 700;
+    color: #B85D00;
+    background: rgba(242, 140, 40, 0.16);
+    padding: 4px 10px;
+    border-radius: 999px;
+  }
+
+  /* Lumi eyes artwork on cover */
+  .lumi-eyes {
+    position: absolute;
+    right: 90px;
+    top: 50%;
+    transform: translateY(-50%);
+    display: flex;
+    gap: 44px;
+    z-index: 1;
+  }
+
+  .eye {
+    width: 142px;
+    height: 176px;
+    border-radius: 50%;
+    background: var(--white);
+    box-shadow: 0 18px 42px rgba(91, 26, 139, 0.14);
+    border: 4px solid rgba(91, 26, 139, 0.14);
+    position: relative;
+    overflow: hidden;
+  }
+
+  .iris {
+    position: absolute;
+    width: 102px;
+    height: 122px;
+    border-radius: 50%;
+    left: 20px;
+    top: 30px;
+    background: radial-gradient(circle at 40% 34%, #B57CE8 0%, #7B2CBF 52%, #4A1475 100%);
+  }
+
+  .pupil {
+    position: absolute;
+    width: 50px;
+    height: 60px;
+    border-radius: 50%;
+    left: 26px;
+    top: 32px;
+    background: #23123A;
+  }
+
+  .hl-big {
+    position: absolute;
+    width: 28px;
+    height: 32px;
+    border-radius: 50%;
+    left: 22px;
+    top: 18px;
+    background: rgba(255, 255, 255, 0.96);
+    transform: rotate(-18deg);
+  }
+
+  .hl-small {
+    position: absolute;
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    left: 60px;
+    top: 40px;
+    background: rgba(255, 255, 255, 0.9);
+  }
+
+  .hl-low {
+    position: absolute;
+    width: 26px;
+    height: 10px;
+    border-radius: 50%;
+    left: 44px;
+    top: 94px;
+    background: rgba(255, 255, 255, 0.48);
+  }
+
+  /* iPad Mockup */
+  .ipad-frame {
+    background: #1E1C28;
+    border-radius: 26px;
+    padding: 14px;
+    box-shadow: 0 14px 36px rgba(34, 42, 84, 0.18);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .ipad-screen {
+    background: linear-gradient(180deg, #FFFFFF 0%, #F4ECFA 100%);
+    border-radius: 16px;
+    padding: 24px 20px;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .mini-eyes {
+    display: flex;
+    gap: 24px;
+    margin-top: 18px;
+  }
+
+  .mini-eye {
+    width: 56px;
+    height: 68px;
+    border-radius: 50%;
+    background: #FFF;
+    border: 2px solid rgba(91, 26, 139, 0.14);
+    position: relative;
+    box-shadow: 0 6px 14px rgba(123, 44, 191, 0.12);
+  }
+
+  .mini-eye::after {
+    content: "";
+    position: absolute;
+    width: 36px;
+    height: 44px;
+    border-radius: 50%;
+    left: 9px;
+    top: 12px;
+    background: radial-gradient(circle at 38% 30%, #C792F5 0%, #7B2CBF 58%, #4A1475 100%);
+  }
+
+  .capsule-bar {
+    display: flex;
+    gap: 10px;
+    margin-top: 16px;
+  }
+
+  .capsule {
+    padding: 10px 16px;
+    border-radius: 999px;
+    font-size: 14px;
+    font-weight: 700;
+    background: rgba(255, 255, 255, 0.96);
+    color: var(--navy);
+    border: 1.5px solid rgba(123, 44, 191, 0.25);
+    box-shadow: 0 4px 10px rgba(123, 44, 191, 0.12);
+  }
+
+  .capsule.primary {
+    background: var(--purple);
+    color: var(--white);
+    border-color: var(--purple);
+  }
+
+  /* Flow Diagram */
+  .flow-row {
+    display: flex;
+    align-items: stretch;
+    gap: 14px;
+    margin-bottom: 24px;
+    position: relative;
+    z-index: 2;
+  }
+
+  .flow-step {
+    flex: 1;
+    background: var(--white);
+    border: 1.5px solid var(--line);
+    border-radius: 18px;
+    padding: 20px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .flow-step .step-num {
+    font-size: 12px;
+    font-weight: 800;
+    color: var(--purple);
+    letter-spacing: 0.08em;
+  }
+
+  .flow-step h4 {
+    font-size: 18px;
+    font-weight: 700;
+    color: var(--navy);
+  }
+
+  .flow-step p {
+    font-size: 14px;
+    line-height: 1.5;
+    color: var(--muted);
+  }
+
+  .flow-arrow {
+    display: flex;
+    align-items: center;
+    font-size: 26px;
+    font-weight: 800;
+    color: var(--purple);
+  }
+
+  /* Table */
+  table.clean {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+    background: var(--white);
+    border: 1.5px solid var(--line);
+    border-radius: 18px;
+    overflow: hidden;
+    font-size: 15px;
+  }
+
+  table.clean th {
+    background: var(--lavender);
+    color: var(--purple-deep);
+    font-weight: 700;
+    text-align: left;
+    padding: 13px 16px;
+    border-bottom: 1.5px solid var(--line);
+  }
+
+  table.clean td {
+    padding: 12px 16px;
+    border-bottom: 1px solid rgba(123, 44, 191, 0.1);
+    color: var(--navy);
+    vertical-align: top;
+    line-height: 1.48;
+  }
+
+  table.clean tr:last-child td {
+    border-bottom: none;
+  }
+
+  .tag-chip {
+    display: inline-block;
+    font-weight: 700;
+    font-size: 13px;
+    color: var(--purple-deep);
+    background: var(--lavender);
+    padding: 3px 9px;
+    border-radius: 7px;
+    white-space: nowrap;
+  }
+
+  /* Steps list */
+  .steps {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .step-item {
+    display: flex;
+    gap: 16px;
+    align-items: flex-start;
+    background: var(--white);
+    border: 1.5px solid var(--line);
+    border-radius: 16px;
+    padding: 14px 18px;
+  }
+
+  .step-circle {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    background: var(--purple);
+    color: var(--white);
+    font-weight: 800;
+    font-size: 16px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .step-item h4 {
+    font-size: 17px;
+    font-weight: 700;
+    color: var(--navy);
+    margin-bottom: 3px;
+  }
+
+  .step-item p {
+    font-size: 14.5px;
+    line-height: 1.48;
+    color: var(--muted);
+  }
+
+  /* Settings mock card */
+  .ios-mock {
+    background: #F2F2F7;
+    border-radius: 22px;
+    padding: 18px;
+    border: 1.5px solid #DFDFEA;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .ios-group {
+    background: #FFFFFF;
+    border-radius: 14px;
+    overflow: hidden;
+    border: 1px solid rgba(0, 0, 0, 0.05);
+  }
+
+  .ios-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 13px 16px;
+    font-size: 15px;
+    border-bottom: 1px solid #EFEFF4;
+  }
+
+  .ios-row:last-child {
+    border-bottom: none;
+  }
+
+  .ios-row strong {
+    color: #1C1C1E;
+  }
+
+  .ios-row .val {
+    color: #6E6E73;
+    font-weight: 500;
+  }
+
+  .ios-row .val.ok {
+    color: var(--green);
+    font-weight: 700;
+  }
+
+  .ios-row .val.purple {
+    color: var(--purple);
+    font-weight: 700;
+  }
+
+  .ios-toggle {
+    width: 44px;
+    height: 26px;
+    border-radius: 999px;
+    background: var(--green);
+    position: relative;
+  }
+
+  .ios-toggle::after {
+    content: "";
+    position: absolute;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: #FFF;
+    right: 2px;
+    top: 2px;
+  }
+
+  .progress-track {
+    width: 100%;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--lavender);
+    overflow: hidden;
+    margin-top: 6px;
+  }
+
+  .progress-fill {
+    width: 68%;
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--purple) 0%, var(--pink) 100%);
+  }
+
+  .callout {
+    background: #FFF8EE;
+    border: 1.5px solid rgba(242, 140, 40, 0.35);
+    border-radius: 14px;
+    padding: 13px 16px;
+    font-size: 14px;
+    line-height: 1.5;
+    color: #6E3A00;
+    margin-top: auto;
+  }
+
+  .callout.info {
+    background: var(--lavender);
+    border-color: rgba(123, 44, 191, 0.25);
+    color: var(--purple-deep);
+  }
+
+  .footer {
+    margin-top: auto;
+    padding-top: 14px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    justify-content: space-between;
+    font-size: 12.5px;
+    color: var(--muted);
+    position: relative;
+    z-index: 2;
+  }
+
+  .checklist {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .check-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    background: var(--white);
+    border: 1.5px solid var(--line);
+    border-radius: 14px;
+    padding: 14px 18px;
+  }
+
+  .check-box {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    border: 2px solid var(--purple);
+    background: var(--lavender);
+    color: var(--purple);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 800;
+    font-size: 14px;
+    flex-shrink: 0;
+    margin-top: 2px;
+  }
+
+  .check-row h4 {
+    font-size: 16.5px;
+    font-weight: 700;
+    color: var(--navy);
+    margin-bottom: 2px;
+  }
+
+  .check-row p {
+    font-size: 14px;
+    color: var(--muted);
+    line-height: 1.45;
+  }
+
+  .nav-hint {
+    position: fixed;
+    bottom: 18px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: rgba(34, 42, 84, 0.9);
+    color: #fff;
+    padding: 8px 18px;
+    border-radius: 999px;
+    font-size: 13px;
+    z-index: 99;
+    backdrop-filter: blur(8px);
+  }
+
+  @media print {
+    body {
+      background: #fff;
+    }
+    .deck {
+      padding: 0;
+      gap: 0;
+    }
+    .slide {
+      box-shadow: none;
+      margin: 0;
+    }
+    .nav-hint {
+      display: none !important;
+    }
+  }
+</style>
+</head>
+<body>
+<div class="deck">
+
+  <!-- SLIDE 1: COVER -->
+  <section class="slide cover">
+    <div class="bg-orb" style="width:460px;height:460px;right:-100px;bottom:-140px;background:rgba(123,44,191,0.08);"></div>
+    <div class="bg-orb" style="width:220px;height:220px;left:-60px;top:-60px;background:rgba(236,64,122,0.08);"></div>
+
+    <div class="lumi-eyes" aria-hidden="true">
+      <div class="eye">
+        <div class="iris">
+          <div class="pupil"></div>
+          <div class="hl-big"></div>
+          <div class="hl-small"></div>
+          <div class="hl-low"></div>
+        </div>
+      </div>
+      <div class="eye">
+        <div class="iris">
+          <div class="pupil"></div>
+          <div class="hl-big"></div>
+          <div class="hl-small"></div>
+          <div class="hl-low"></div>
+        </div>
+      </div>
+    </div>
+
+    <div style="position:relative;z-index:2;max-width:740px;">
+      <div class="eyebrow">CURVES LUMI · TESTFLIGHT 更新簡報</div>
+      <h1 class="cover-title">Curves Lumi <span>v1.0 (17)</span><br/>新功能與設定教學</h1>
+      <p class="cover-subtitle">
+        兼顧親切互動與最低雲端費用支出——新增 <strong>$0 快捷按鈕</strong>、<strong>iOS 26 離線語音「問 Lumi」</strong>，並附上完整的 <strong>Google 行事曆同步步驟</strong>。
+      </p>
+      <div class="meta-row" style="flex-wrap:nowrap;gap:10px;">
+        <div class="meta-pill accent" style="padding:9px 15px;font-size:13.5px;white-space:nowrap;">TestFlight Build 17</div>
+        <div class="meta-pill" style="padding:9px 15px;font-size:13.5px;white-space:nowrap;">最低需求：iOS / iPadOS 26+</div>
+        <div class="meta-pill" style="padding:9px 15px;font-size:13.5px;white-space:nowrap;">com.curves.lumi.live</div>
+        <div class="meta-pill" style="padding:9px 15px;font-size:13.5px;white-space:nowrap;">2026-12-30</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SLIDE 2: OVERVIEW -->
+  <section class="slide tinted">
+    <div class="slide-header">
+      <div class="eyebrow">UPDATE OVERVIEW</div>
+      <div class="page-tag">02 / 10</div>
+    </div>
+    <h2 class="slide-title">本次更新三大重點（Build 14 → 17）</h2>
+    <p class="slide-lead">把「全靠昂貴即時語音」升級為四層智慧分流：常用功能離線秒回，自由提問有嚴格預算護欄。</p>
+
+    <div class="grid-3">
+      <div class="card">
+        <div class="card-icon">①</div>
+        <h3>L1 快捷互動膠囊</h3>
+        <ul>
+          <li>僅在辨識到會員或訪客時顯示，閒置畫面維持乾淨極簡。</li>
+          <li><strong>本週來幾次</strong>：秒播本週觀察來店次數。</li>
+          <li><strong>叫教練</strong>：清脆提示音＋現場橫幅通知。</li>
+          <li><strong>問 Lumi</strong>：展開單輪語音問答卡片。</li>
+        </ul>
+        <span class="badge-zero">雲端費用：$0</span>
+      </div>
+
+      <div class="card">
+        <div class="card-icon">②</div>
+        <h3>iOS 26 離線語音「問 Lumi」</h3>
+        <ul>
+          <li>升級 <strong>SpeechAnalyzer + AssetInventory</strong>，不再依賴手動開系統聽寫。</li>
+          <li>設定頁直接顯示繁中離線模型狀態，支援<strong>App 內一鍵下載＋進度條</strong>。</li>
+          <li><strong>原始錄音絕不上傳雲端</strong>，僅送辨識後的短文字。</li>
+        </ul>
+        <span class="badge-purple">每輪最多 45 字 · 最多 2 輪</span>
+      </div>
+
+      <div class="card">
+        <div class="card-icon">③</div>
+        <h3>控費護欄與穩定性強化</h3>
+        <ul>
+          <li>TTS 切換 <strong>Flash-Lite TTS</strong>，迎接 2027 費率省下 <strong>33%</strong>。</li>
+          <li>Live 建檔 token 時效由 30 分鐘縮短至 <strong>2 分鐘</strong>。</li>
+          <li>新增客戶端靜音 Gate、輸出 Token 硬上限、每日問答上限降級。</li>
+        </ul>
+        <span class="badge-zero">帳單上限可控</span>
+      </div>
+    </div>
+
+    <div class="footer">
+      <span>Curves Lumi TestFlight Build 17 · 2026-12-30</span>
+      <span>更新對象：門市測試夥伴／加盟主／教練團隊</span>
+    </div>
+  </section>
+
+  <!-- SLIDE 3: L1 QUICK ACTIONS -->
+  <section class="slide">
+    <div class="slide-header">
+      <div class="eyebrow">NEW FEATURE · L1</div>
+      <div class="page-tag">03 / 10</div>
+    </div>
+    <h2 class="slide-title">全新 L1 快捷按鈕：不花一毛錢也能互動</h2>
+    <p class="slide-lead">會員站到鏡頭前完成辨識後，畫面下方會優雅浮出三顆圓角按鈕；會員離開回到等待畫面時自動隱藏。</p>
+
+    <div class="grid-2-wide">
+      <div class="ipad-frame">
+        <div class="ipad-screen">
+          <div style="font-size:12px;font-weight:700;color:var(--purple);background:var(--lavender);padding:5px 12px;border-radius:999px;">量身週 · 模式運作中</div>
+          <div class="mini-eyes">
+            <div class="mini-eye"></div>
+            <div class="mini-eye"></div>
+          </div>
+          <div style="text-align:center;">
+            <div style="font-size:21px;font-weight:800;color:var(--navy);">小美，歡迎回來～</div>
+            <div style="font-size:13px;color:var(--muted);margin-top:4px;">已建立 42 位訪客 · 已辨識</div>
+          </div>
+          <div class="capsule-bar">
+            <div class="capsule">📅 本週來幾次</div>
+            <div class="capsule">🔔 叫教練</div>
+            <div class="capsule primary">🎤 問 Lumi</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="steps" style="justify-content:center;">
+        <div class="step-item">
+          <div class="step-circle">1</div>
+          <div>
+            <h4>本週來幾次（$0）</h4>
+            <p>直接讀取本機記錄的週一～週日觀察次數，同步顯示橫幅並播放快取好的 <strong>Leda</strong> 語音。</p>
+          </div>
+        </div>
+        <div class="step-item">
+          <div class="step-circle">2</div>
+          <div>
+            <h4>叫教練（$0）</h4>
+            <p>點擊即響起清脆本地提示音，並在畫面上方顯示醒目通知橫幅，體驗日與平時都適用。</p>
+          </div>
+        </div>
+        <div class="step-item">
+          <div class="step-circle">3</div>
+          <div>
+            <h4>問 Lumi（低成本回合制）</h4>
+            <p>展開浮動問答卡片，點擊麥克風就能說出短問題；系統用 iPad 本機離線辨識，講完立刻回答。</p>
+          </div>
+        </div>
+        <div class="callout info">
+          💡 <strong>靜音模式保護</strong>：若行事曆啟用 <code>[暫停語音]</code>，按鈕仍會顯示親切字幕，但不會播放任何聲音打擾現場。
+        </div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <span>L1 快捷互動 · 全程本機優先</span>
+      <span>不開啟常駐麥克風，不阻塞門市入口動線</span>
+    </div>
+  </section>
+
+  <!-- SLIDE 4: L2 TURN-BASED Q&A -->
+  <section class="slide tinted">
+    <div class="slide-header">
+      <div class="eyebrow">NEW FEATURE · L2</div>
+      <div class="page-tag">04 / 10</div>
+    </div>
+    <h2 class="slide-title">「問 Lumi」運作流程：有互動、不怕講不停</h2>
+    <p class="slide-lead">捨棄容易「複利計費」的全雙工聊天串流，改用可控的回合制管線——回覆字數、輪數、每日額度全部硬鎖。</p>
+
+    <div class="flow-row">
+      <div class="flow-step">
+        <div class="step-num">STEP 1 · 端側免費</div>
+        <h4>iPad 離線轉文字</h4>
+        <p>使用 iOS 26 <code>SpeechAnalyzer</code>（zh-TW），單次最長收音 8 秒，<strong>原始錄音絕不上傳雲端</strong>。</p>
+      </div>
+      <div class="flow-arrow">→</div>
+      <div class="flow-step">
+        <div class="step-num">STEP 2 · 最小揭露</div>
+        <h4>Broker /api/gemini/turn</h4>
+        <p>僅送文字＋回訪狀態＋已確認稱呼＋週次數，使用 <code>gemini-3.5-flash-lite</code>（最小思考、輸出上限 80 tokens）。</p>
+      </div>
+      <div class="flow-arrow">→</div>
+      <div class="flow-step">
+        <div class="step-num">STEP 3 · 意圖分流</div>
+        <h4>常用問題 $0 回應</h4>
+        <p>辨識為「查次數／叫教練／量身週／隱私／道別」直接走本機文案與快取音檔，<strong>不花 TTS 費用</strong>。</p>
+      </div>
+      <div class="flow-arrow">→</div>
+      <div class="flow-step">
+        <div class="step-num">STEP 4 · 硬上限</div>
+        <h4>短句回覆與自動收尾</h4>
+        <p>動態回覆在<strong>伺服器與 App 雙重截斷 ≤ 45 字</strong>，每次到訪最多 2 輪，單店每日上限觸頂自動降級 L0/L1。</p>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h3>硬性防失控設計</h3>
+        <ul>
+          <li><strong>輪數上限</strong>：每位訪客每次到訪最多 <strong>2 輪</strong>（卡片右上角即時顯示「剩餘 X / 2 次」）。</li>
+          <li><strong>字數上限</strong>：系統強制截斷於 <strong>45 字內</strong>，模型再囉唆也絕對不會唸出來。</li>
+          <li><strong>每日額度</strong>：Broker 預設單店 <strong>200 輪／日</strong>（可由環境變數調整），觸頂溫柔切回純快捷按鈕。</li>
+        </ul>
+      </div>
+      <div class="card soft">
+        <h3>嚴格隱私紅線（絕不上傳）</h3>
+        <ul>
+          <li>✅ 可傳送：本輪文字（≤120 字）、回訪布林值、已確認稱呼、本週觀察次數、是否量身週。</li>
+          <li>🚫 <strong>絕不傳送</strong>：MemberID、會員編號、真實姓名、生日、教練備註、人臉特徵、照片或錄音檔。</li>
+          <li>🚫 伺服器日誌不記錄提問原文與稱呼，只記意圖與次數統計。</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="footer">
+      <span>L2 回合制問答 · ADR-0023</span>
+      <span>單次動態問答估算成本約 $0.0016（約 NT$0.05），常用問題近乎 $0</span>
+    </div>
+  </section>
+
+  <!-- SLIDE 5: IOS 26 OFFLINE SPEECH DOWNLOAD -->
+  <section class="slide">
+    <div class="slide-header">
+      <div class="eyebrow">REQUIRED SETUP · iOS 26+</div>
+      <div class="page-tag">05 / 10</div>
+    </div>
+    <h2 class="slide-title">首次必做：一鍵下載繁體中文離線語音模型</h2>
+    <p class="slide-lead">Build 17 起需要 <strong>iOS / iPadOS 26+</strong>。不用再去系統鍵盤找聽寫開關，現在打開 Lumi 設定就能直接下載！</p>
+
+    <div class="grid-2-wide">
+      <div class="steps" style="justify-content:center;">
+        <div class="step-item">
+          <div class="step-circle">1</div>
+          <div>
+            <h4>確認 iPad 系統為 iPadOS 26 以上</h4>
+            <p>到 iPad「設定 → 一般 → 關於本機」確認版本；舊版系統將無法從 TestFlight 安裝 Build 17。</p>
+          </div>
+        </div>
+        <div class="step-item">
+          <div class="step-circle">2</div>
+          <div>
+            <h4>開啟 Lumi 右上角齒輪 →「離線語音辨識（問 Lumi）」</h4>
+            <p>畫面會即時顯示 <strong>語音辨識權限</strong>、<strong>麥克風權限</strong> 與 <strong>繁中離線模型</strong> 三項狀態。</p>
+          </div>
+        </div>
+        <div class="step-item">
+          <div class="step-circle">3</div>
+          <div>
+            <h4>點「下載繁體中文離線模型」等待進度完成</h4>
+            <p>請保持 Wi-Fi 連線，進度條跑完後狀態會轉為 <strong>「已安裝」</strong>；若權限曾被拒絕，直接點「開啟 Lumi 系統設定」即可。</p>
+          </div>
+        </div>
+        <div class="callout info">
+          ✨ 若測試員忘了先下載、直接點「問 Lumi」麥克風，卡片內也會直接出現 <strong>「一鍵下載繁中離線模型」</strong> 按鈕！
+        </div>
+      </div>
+
+      <div class="ios-mock" style="justify-content:center;">
+        <div style="font-size:13px;font-weight:700;color:#6E6E73;padding-left:6px;letter-spacing:0.04em;">LUMI 設定畫面示意</div>
+        <div class="ios-group">
+          <div class="ios-row"><strong>語音辨識權限</strong><span class="val ok">已授權</span></div>
+          <div class="ios-row"><strong>麥克風權限</strong><span class="val ok">已授權</span></div>
+          <div class="ios-row"><strong>繁中離線模型</strong><span class="val purple">尚未下載</span></div>
+        </div>
+        <div class="ios-group">
+          <div class="ios-row" style="flex-direction:column;align-items:flex-start;gap:8px;">
+            <strong style="color:var(--purple);">⬇ 下載繁體中文離線模型</strong>
+            <div class="progress-track"><div class="progress-fill"></div></div>
+            <span style="font-size:12.5px;color:#6E6E73;">正在下載繁體中文離線語音模型… 68%</span>
+          </div>
+        </div>
+        <div class="ios-group">
+          <div class="ios-row"><strong style="color:#1C1C1E;">⚙ 開啟 Lumi 系統設定</strong><span class="val">›</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <span>iOS 26+ SpeechAnalyzer + AssetInventory</span>
+      <span>下載一次即可長期離線使用</span>
+    </div>
+  </section>
+
+  <!-- SLIDE 6: COST & RELIABILITY HARDENING -->
+  <section class="slide tinted">
+    <div class="slide-header">
+      <div class="eyebrow">COST &amp; STABILITY</div>
+      <div class="page-tag">06 / 10</div>
+    </div>
+    <h2 class="slide-title">費用控管與穩定度強化（Build 14 → 17）</h2>
+    <p class="slide-lead">針對先前 Code Review 找出的計費風險與邊界問題，已同步在 App 與 Vercel Broker 完成修復與部署。</p>
+
+    <table class="clean" style="margin-bottom:22px;">
+      <thead>
+        <tr>
+          <th style="width:26%;">項目</th>
+          <th style="width:31%;">更新前（風險）</th>
+          <th style="width:28%;">更新後（Build 17）</th>
+          <th style="width:15%;">效益</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>TTS 語音合成模型</strong></td>
+          <td><code>gemini-3.8-flash-tts</code>（2027/1/1 翻倍至 $18/1M）</td>
+          <td><code>gemini-3.8-flash-lite-tts</code>（$12/1M）</td>
+          <td><strong style="color:var(--green);">省 33%</strong></td>
+        </tr>
+        <tr>
+          <td><strong>Live Ephemeral Token</strong></td>
+          <td>單次連線最長可活 <strong>30 分鐘</strong></td>
+          <td>硬上限縮短為 <strong>2 分鐘</strong>（120 秒）</td>
+          <td><strong style="color:var(--green);">風險降 15×</strong></td>
+        </tr>
+        <tr>
+          <td><strong>Gemini Live 輸出上限</strong></td>
+          <td>無 <code>maxOutputTokens</code>（預設 65,536）</td>
+          <td>預設硬鎖 <strong>512 tokens</strong></td>
+          <td><strong style="color:var(--green);">防長講</strong></td>
+        </tr>
+        <tr>
+          <td><strong>客戶端靜音傳輸</strong></td>
+          <td>聆聽時持續串流背景音／靜音</td>
+          <td><code>GeminiLiveAudioSendGate</code> 靜音過濾（含 3 幀 pre-roll）</td>
+          <td><strong style="color:var(--green);">省輸入費</strong></td>
+        </tr>
+        <tr>
+          <td><strong>稱呼與行事曆字數</strong></td>
+          <td>App 32 字 vs Broker 24 字（會靜默 400）</td>
+          <td>統一對齊：稱呼 <strong>32 字</strong>／公告 <strong>60 字</strong></td>
+          <td><strong style="color:var(--green);">修 Bug</strong></td>
+        </tr>
+        <tr>
+          <td><strong>Live 建檔與故障復原</strong></td>
+          <td>環境參數誤寫死 <code>.preview</code></td>
+          <td>正確傳遞環境＋斷線／當機自動重試退避</td>
+          <td><strong style="color:var(--green);">更穩定</strong></td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="callout info">
+      ✅ <strong>測試驗證</strong>：Broker <strong>77/77</strong> 測試通過且已部署上線（<code>/api/gemini/turn</code>、<code>/tts</code>、<code>/ephemeral-token</code>）；Swift 單元測試 <strong>1,205/1,205</strong> 通過；iOS 26 Simulator 編譯通過。
+    </div>
+
+    <div class="footer">
+      <span>Broker：curves-lumi-realtime-broker.vercel.app</span>
+      <span>實機請留意 Flash-Lite TTS 的 Leda 音色自然度</span>
+    </div>
+  </section>
+
+  <!-- SLIDE 7: GOOGLE CALENDAR PART 1 -->
+  <section class="slide">
+    <div class="slide-header">
+      <div class="eyebrow">GOOGLE CALENDAR · PART 1 / 3</div>
+      <div class="page-tag">07 / 10</div>
+    </div>
+    <h2 class="slide-title">步驟一：在 Google 行事曆建立「Curves_Lumi任務」</h2>
+    <p class="slide-lead">建議為每間門市建立一個<strong>獨立的 Google 行事曆</strong>，方便教練排程，也不會混到私人行程。</p>
+
+    <div class="grid-2-wide" style="align-items:stretch;">
+      <table class="clean">
+        <thead>
+          <tr>
+            <th style="width:30%;">行程標題標籤</th>
+            <th style="width:22%;">觸發時機</th>
+            <th>Lumi 現場行為</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><span class="tag-chip">[暫停語音]</span></td>
+            <td>起訖期間</td>
+            <td>最高優先權：靜音只顯示字幕與徽章。</td>
+          </tr>
+          <tr>
+            <td><span class="tag-chip">[體驗日]</span></td>
+            <td>起訖期間</td>
+            <td>新訪客改播體驗日歡迎，顯示通知教練按鈕。</td>
+          </tr>
+          <tr>
+            <td><span class="tag-chip">[量身週]</span></td>
+            <td>起訖期間</td>
+            <td>會員滿 35 分離店時附加量身提醒（每日 1 次）。</td>
+          </tr>
+          <tr>
+            <td><span class="tag-chip">[廣播]</span></td>
+            <td>起訖期間<br/>（會員進店）</td>
+            <td>將備註清理 HTML（≤60 字），進店時以 Leda 播報（每人每日 1 次）。</td>
+          </tr>
+          <tr>
+            <td><span class="tag-chip">[生日祝賀] 稱呼</span></td>
+            <td>起訖期間</td>
+            <td>當日首次進店取代迎賓＋慶祝特效（可加 <code>#編號</code>）。</td>
+          </tr>
+          <tr>
+            <td><span class="tag-chip">[提醒會員] 稱呼</span></td>
+            <td>起訖期間<br/>（會員進店）</td>
+            <td>有備註念出並顯示卡片；空白備註改播通用找教練提醒（可加 <code>#編號</code>）。</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="steps" style="justify-content:center;">
+        <div class="step-item">
+          <div class="step-circle">1</div>
+          <div>
+            <h4>電腦開啟 Google 行事曆</h4>
+            <p>登入要給門市 iPad 使用的 Google 帳號，在左側「其他行事曆」旁按 <strong>「＋」→「建立新行事曆」</strong>。</p>
+          </div>
+        </div>
+        <div class="step-item">
+          <div class="step-circle">2</div>
+          <div>
+            <h4>命名為「Curves_Lumi任務」</h4>
+            <p>名稱建議完全一致（全形／半形括號 <code>[ ]</code>、<code>［ ］</code>、<code>【 】</code> 都支援）。</p>
+          </div>
+        </div>
+        <div class="step-item">
+          <div class="step-circle">3</div>
+          <div>
+            <h4>新增測試行程（支援全天或多日）</h4>
+            <p>例如標題輸入 <code>[廣播] 活動測試</code>，備註寫 <code>這週運動記得多喝水喔！</code>（建議 60 字內）。</p>
+          </div>
+        </div>
+        <div class="callout">
+          ⚠️ <strong>同名防呆</strong>：若兩位會員稱呼相同，請在標題加上 <code>#會員編號</code>（例如 <code>[生日祝賀] 小美 #A-102</code>），否則會自動略過避免叫錯人。
+        </div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <span>Google 行事曆同步教學 · 第 1 / 3 步</span>
+      <span>支援 Google 帳號共編，店長可直接在手機新增行程</span>
+    </div>
+  </section>
+
+  <!-- SLIDE 8: GOOGLE CALENDAR PART 2 (IPADOS 26 SETTINGS) -->
+  <section class="slide tinted" style="padding:40px 68px 34px;">
+    <div class="slide-header" style="margin-bottom:16px;">
+      <div class="eyebrow">GOOGLE CALENDAR · PART 2 / 3</div>
+      <div class="page-tag">08 / 10</div>
+    </div>
+    <h2 class="slide-title" style="font-size:32px;margin-bottom:4px;">步驟二：在 iPadOS 26 系統設定同步 Google 行事曆</h2>
+    <p class="slide-lead" style="font-size:16px;margin-bottom:16px;"><strong>注意！iPadOS 18 / 26 路徑與舊版不同</strong>，必須先進入「<strong>App</strong>」分類再找到「行事曆」。</p>
+
+    <div class="grid-2" style="gap:22px;flex:0 0 auto;">
+      <div class="steps" style="justify-content:center;gap:9px;">
+        <div class="step-item" style="padding:9px 14px;gap:12px;">
+          <div class="step-circle" style="width:28px;height:28px;font-size:14px;">1</div>
+          <div>
+            <h4 style="font-size:15px;margin-bottom:1px;">打開 iPad「設定」→ 點「App」→「行事曆」</h4>
+            <p style="font-size:13px;line-height:1.38;">（舊版直接在「設定 → 行事曆」；iPadOS 26 統一收納在「App」內。）</p>
+          </div>
+        </div>
+        <div class="step-item" style="padding:9px 14px;gap:12px;">
+          <div class="step-circle" style="width:28px;height:28px;font-size:14px;">2</div>
+          <div>
+            <h4 style="font-size:15px;margin-bottom:1px;">點「行事曆帳號」→「加入帳號」→ 選「Google」</h4>
+            <p style="font-size:13px;line-height:1.38;">輸入建立 <code>Curves_Lumi任務</code> 的門市 Google 帳號並完成登入。</p>
+          </div>
+        </div>
+        <div class="step-item" style="padding:9px 14px;gap:12px;">
+          <div class="step-circle" style="width:28px;height:28px;font-size:14px;">3</div>
+          <div>
+            <h4 style="font-size:15px;margin-bottom:1px;">開啟「行事曆」開關 → 按右上角「儲存」</h4>
+            <p style="font-size:13px;line-height:1.38;">只需開啟「行事曆」（郵件／聯絡人／備忘錄可依需求關閉）。</p>
+          </div>
+        </div>
+        <div class="step-item" style="padding:9px 14px;gap:12px;">
+          <div class="step-circle" style="width:28px;height:28px;font-size:14px;">4</div>
+          <div>
+            <h4 style="font-size:15px;margin-bottom:1px;">將「擷取新資料」改為「每 15 分鐘」</h4>
+            <p style="font-size:13px;line-height:1.38;">回到「行事曆帳號 → 擷取新資料」，最下方選擇 <strong>每 15 分鐘</strong>。</p>
+          </div>
+        </div>
+        <div class="step-item" style="padding:9px 14px;gap:12px;">
+          <div class="step-circle" style="width:28px;height:28px;font-size:14px;">5</div>
+          <div>
+            <h4 style="font-size:15px;margin-bottom:1px;">開內建「行事曆 App」確認有看到 Curves_Lumi任務</h4>
+            <p style="font-size:13px;line-height:1.38;">點右下角「行事曆」列表確認<strong>有打勾</strong>，代表已成功抓到雲端行程！</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="ios-mock" style="justify-content:center;gap:6px;padding:11px 14px;">
+        <div style="font-size:11.5px;font-weight:700;color:#6E6E73;padding-left:6px;">iPadOS 26 設定操作畫面示意</div>
+        <div class="ios-group">
+          <div class="ios-row" style="padding:7px 14px;font-size:13.5px;"><strong>設定 › App › 行事曆</strong><span class="val">›</span></div>
+          <div class="ios-row" style="padding:7px 14px;font-size:13.5px;"><strong>行事曆帳號</strong><span class="val purple">Google ›</span></div>
+        </div>
+        <div style="font-size:11px;font-weight:700;color:#6E6E73;padding-left:6px;">GOOGLE 帳號開關</div>
+        <div class="ios-group">
+          <div class="ios-row" style="padding:6px 14px;font-size:13.5px;"><strong>郵件</strong><span class="val">關閉</span></div>
+          <div class="ios-row" style="padding:6px 14px;font-size:13.5px;"><strong>聯絡人</strong><span class="val">關閉</span></div>
+          <div class="ios-row" style="padding:7px 14px;font-size:13.5px;"><strong>行事曆</strong><span class="val ok">開啟 ●</span></div>
+          <div class="ios-row" style="padding:6px 14px;font-size:13.5px;"><strong>備忘錄</strong><span class="val">關閉</span></div>
+        </div>
+        <div style="font-size:11px;font-weight:700;color:#6E6E73;padding-left:6px;">擷取新資料（建議設定）</div>
+        <div class="ios-group">
+          <div class="ios-row" style="padding:6px 14px;font-size:13.5px;"><strong>推播</strong><span class="val">開啟</span></div>
+          <div class="ios-row" style="padding:6px 14px;font-size:13.5px;"><strong>Google 帳號</strong><span class="val">擷取</span></div>
+          <div class="ios-row" style="padding:6px 14px;font-size:13.5px;"><strong>擷取頻率</strong><span class="val ok">每 15 分鐘 ✓</span></div>
+        </div>
+        <div class="callout" style="padding:7px 12px;font-size:12px;line-height:1.38;">
+          ⚠️ <strong>若找不到 Google 帳號</strong>：請確認網路正常、未被 MDM 限制，且登入與兩步驟驗證皆完成。
+        </div>
+      </div>
+    </div>
+
+    <div class="footer" style="padding-top:8px;margin-top:10px;">
+      <span>Google 行事曆同步教學 · 第 2 / 3 步</span>
+      <span>只需要在 iPad 首次設定一次</span>
+    </div>
+  </section>
+
+  <!-- SLIDE 9: GOOGLE CALENDAR PART 3 (IN LUMI) -->
+  <section class="slide">
+    <div class="slide-header">
+      <div class="eyebrow">GOOGLE CALENDAR · PART 3 / 3</div>
+      <div class="page-tag">09 / 10</div>
+    </div>
+    <h2 class="slide-title">步驟三：在 Lumi 內授權綁定與常見排錯</h2>
+    <p class="slide-lead">完成系統同步後，只需在 Lumi 設定中選好行事曆，未來 7 天行程與 <strong>Leda</strong> 語音都會自動離線快取。</p>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-icon">⚙</div>
+        <h3>Lumi 內 3 步驟啟用</h3>
+        <ul>
+          <li>點 Lumi 主畫面右上角 <strong>齒輪（設定）</strong> → 找到 <strong>「行事曆智慧派工」</strong>。</li>
+          <li>點 <strong>授權存取</strong>，在系統彈窗中務必選擇 <strong>「允許完整取用」</strong>（只給部分權限會讀不到行程）。</li>
+          <li>在行事曆選單中選擇 <strong>「Curves_Lumi任務」</strong>，並按一次 <strong>「立即重新整理行事曆」</strong>。</li>
+          <li>下方清單出現今日任務，代表綁定成功！左上角會自動顯示對應模式徽章。</li>
+        </ul>
+        <span class="badge-zero">斷網也能離線運作 7 天</span>
+      </div>
+
+      <div class="card soft">
+        <div class="card-icon" style="background:rgba(242,140,40,0.16);color:#B85D00;">!</div>
+        <h3>常見問題排錯速查</h3>
+        <ul>
+          <li><strong>選單裡沒有「Curves_Lumi任務」？</strong><br/>先開 iPad 內建「行事曆 App」下拉重新整理，確認看得到再回 Lumi 按重新整理。</li>
+          <li><strong>剛新增的行程 Lumi 還沒看到？</strong><br/>Google 同步有 1–15 分鐘延遲；先在內建行事曆確認出現後，再回 Lumi 按「立即重新整理」。</li>
+          <li><strong>授權顯示「已拒絕」？</strong><br/>到 iPad「設定 → App → Lumi → 行事曆」改為 <strong>「完整取用」</strong>。</li>
+          <li><strong>清單出現橘色「同名衝突警告」？</strong><br/>兩位會員稱呼重複，請到 Google 行程標題加上 <code>#會員編號</code> 指定。</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="footer">
+      <span>Google 行事曆同步教學 · 第 3 / 3 步</span>
+      <span>支援 Google 行事曆「共用給其他教練帳號」一起維護</span>
+    </div>
+  </section>
+
+  <!-- SLIDE 10: TESTFLIGHT CHECKLIST -->
+  <section class="slide tinted" style="padding:44px 68px 36px;">
+    <div class="slide-header" style="margin-bottom:18px;">
+      <div class="eyebrow">TESTING CHECKLIST</div>
+      <div class="page-tag">10 / 10</div>
+    </div>
+    <h2 class="slide-title" style="font-size:34px;margin-bottom:6px;">TestFlight Build 17 實機測試清單與回報方式</h2>
+    <p class="slide-lead" style="font-size:17px;margin-bottom:18px;">麻煩測試夥伴依序體驗下列 5 項重點，有任何異常歡迎附上「診斷紀錄」回報！</p>
+
+    <div class="grid-2-wide">
+      <div class="checklist" style="gap:9px;">
+        <div class="check-row" style="padding:10px 15px;">
+          <div class="check-box">1</div>
+          <div>
+            <h4 style="font-size:15.5px;">離線語音模型一鍵下載</h4>
+            <p style="font-size:13.5px;line-height:1.4;">確認可在「Lumi 設定 → 離線語音辨識」看到下載按鈕與進度條，完成後顯示「已安裝」。</p>
+          </div>
+        </div>
+        <div class="check-row" style="padding:10px 15px;">
+          <div class="check-box">2</div>
+          <div>
+            <h4 style="font-size:15.5px;">L1 三顆快捷膠囊按鈕</h4>
+            <p style="font-size:13.5px;line-height:1.4;">辨識到會員或訪客後出現「本週來幾次 / 叫教練 / 問 Lumi」；離開回到待機畫面後自動隱藏。</p>
+          </div>
+        </div>
+        <div class="check-row" style="padding:10px 15px;">
+          <div class="check-box">3</div>
+          <div>
+            <h4 style="font-size:15.5px;">L2「問 Lumi」離線辨識與 2 輪上限</h4>
+            <p style="font-size:13.5px;line-height:1.4;">點麥克風講一句中文（例如「會存照片嗎？」「今天好累」），確認回覆簡短自然 ≤ 45 字，且最多 2 輪。</p>
+          </div>
+        </div>
+        <div class="check-row" style="padding:10px 15px;">
+          <div class="check-box">4</div>
+          <div>
+            <h4 style="font-size:15.5px;">Flash-Lite TTS 音色與切換穩定度</h4>
+            <p style="font-size:13.5px;line-height:1.4;">確認迎賓與動態短回覆的 Leda 音色自然度，以及問完 Lumi 後下一次迎賓播放沒有無聲或卡住。</p>
+          </div>
+        </div>
+        <div class="check-row" style="padding:10px 15px;">
+          <div class="check-box">5</div>
+          <div>
+            <h4 style="font-size:15.5px;">Google 行事曆同步與模式徽章</h4>
+            <p style="font-size:13.5px;line-height:1.4;">在 <code>Curves_Lumi任務</code> 新增一則 <code>[體驗日]</code> 或 <code>[廣播]</code> 測試，確認 Lumi 能抓到並顯示徽章／播報。</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="card purple" style="justify-content:center;">
+        <div class="card-icon">📤</div>
+        <h3>回報問題只需 2 步</h3>
+        <ul>
+          <li>打開 Lumi 右上角 <strong>齒輪（設定）</strong></li>
+          <li>滑到「診斷紀錄」→ 點 <strong>「匯出診斷紀錄」</strong>，直接 AirDrop / LINE 傳給開發團隊。</li>
+          <li>簡單描述：操作步驟、當時畫面截圖、發生時間。</li>
+        </ul>
+        <div style="margin-top:24px;padding-top:16px;border-top:1px solid rgba(255,255,255,0.25);font-size:14px;line-height:1.6;">
+          🔒 <strong>安心承諾</strong>：匯出的診斷紀錄已全面去識別化，<strong>不含人臉、照片、語音錄音、姓名或會員個資</strong>。
+        </div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <span>Curves Lumi v1.0 (17) · 感謝每位測試夥伴的回饋 💜</span>
+      <span>如有問題隨時在測試群組回報</span>
+    </div>
+  </section>
+
+</div>
+
+<div class="nav-hint">鍵盤 ← / → 切換頁面 · Cmd+P 可另存 PDF</div>
+
+<script>
+  const slides = [...document.querySelectorAll('.slide')];
+  let idx = 0;
+  function go(next) {
+    idx = Math.max(0, Math.min(slides.length - 1, next));
+    slides[idx].scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ') {
+      e.preventDefault();
+      go(idx + 1);
+    } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+      e.preventDefault();
+      go(idx - 1);
+    }
+  });
+</script>
+</body>
+</html>
