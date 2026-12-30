@@ -128,14 +128,16 @@ struct AppCompositionTests {
             firstSimulation,
             firstMemoryManagement,
             _,
-            firstDiagnosticLogExport
+            firstDiagnosticLogExport,
+            _
         ) = first,
               case let .live(
                   secondSetup,
                   secondSimulation,
                   secondMemoryManagement,
                   _,
-                  secondDiagnosticLogExport
+                  secondDiagnosticLogExport,
+                  _
               ) = second
         else {
             Issue.record("Production Live plan must build the Live destination")

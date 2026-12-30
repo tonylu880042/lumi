@@ -393,6 +393,17 @@ public actor PersonalizedGreetingVoiceCache: Sendable {
         return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
     }
 
+    /// Returns the cached WAV URL if present, otherwise synthesizes, calibrates,
+    /// and caches it locally (used for short dynamic L2 replies).
+    public func cachedOrSynthesizedURL(for kind: PersonalizedGreetingTTSKind) async -> URL? {
+        prepareDirectoriesIfNeeded()
+        if let existing = cachedURL(for: kind) {
+            return existing
+        }
+        await synthesizeAndCacheIfMissing(kind)
+        return cachedURL(for: kind)
+    }
+
     /// Ensures the offline synthesized two-tone chime WAV exists on disk.
     public func ensureCoachNotifyChimeURL() -> URL? {
         prepareDirectoriesIfNeeded()

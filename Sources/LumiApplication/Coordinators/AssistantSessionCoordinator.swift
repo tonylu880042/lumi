@@ -108,6 +108,14 @@ public actor AssistantSessionCoordinator {
     public private(set) var voiceRequiresRetry: Bool
     public private(set) var activeCalendarResolution: StoreCalendarVisitResolution = .standard
 
+    /// Observed Monday–Sunday weekly encounter count for the active returning
+    /// member session, if recorded. Identity and timestamps stay local.
+    public var activeWeeklyMeetingDayCount: Int? {
+        memberMemoryContext?.departureWeeklyMeetingDayCount
+            ?? memberMemoryContext?.midVisitBufferWeeklyMeetingDayCount
+            ?? memberMemoryContext?.arrivalWeeklyMeetingDayCount
+    }
+
     private var nextSubscriberID: UInt64 = 0
     private var subscribers: [UInt64: AsyncStream<AssistantState>.Continuation] = [:]
     private var nextAuthorizationSubscriberID: UInt64 = 0

@@ -78,7 +78,12 @@ struct LumiHomeOverlay: View {
     var presenceGuidance: VisitorPresenceGuidance = .none
     let showsApplicationHints: Bool
     var calendarAutomationModel: CalendarAutomationModel? = nil
+    var quickInteractionModel: QuickInteractionModel? = nil
     let openSettings: () -> Void
+
+    private var showsQuickActions: Bool {
+        quickInteractionModel != nil && (status == .known || status == .unknown)
+    }
 
     private var content: LumiHomeStatusContent {
         LumiHomeStatusPresenter.content(
@@ -127,6 +132,20 @@ struct LumiHomeOverlay: View {
                         alignment: .top
                     )
                     .transition(.move(edge: .top).combined(with: .opacity))
+                } else if let reply = quickInteractionModel?.replyBanner {
+                    CalendarFloatingBanner(
+                        symbolName: "bubble.left.fill",
+                        message: reply,
+                        accentColor: AvatarTokens.irisMid
+                    )
+                    .padding(.horizontal, 24)
+                    .padding(.top, 60)
+                    .frame(
+                        maxWidth: .infinity,
+                        maxHeight: .infinity,
+                        alignment: .top
+                    )
+                    .transition(.move(edge: .top).combined(with: .opacity))
                 }
 
                 if shouldShowStatusCaption {
@@ -149,8 +168,25 @@ struct LumiHomeOverlay: View {
                     .accessibilityLabel("\(content.headline)，\(content.detail)")
                 }
 
-                if let calendarModel = calendarAutomationModel,
-                   calendarModel.showsTrialCoachNotifyButton
+                if showsQuickActions, let quickModel = quickInteractionModel {
+                    if quickModel.isPanelPresented {
+                        QuickAskLumiCard(model: quickModel)
+                            .padding(.horizontal, 24)
+                            .position(
+                                x: geometry.size.width / 2,
+                                y: min(geometry.size.height * 0.80, geometry.size.height - 122)
+                            )
+                            .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    } else {
+                        QuickActionCapsuleBar(model: quickModel)
+                            .position(
+                                x: geometry.size.width / 2,
+                                y: min(geometry.size.height * 0.80, geometry.size.height - 96)
+                            )
+                            .transition(.opacity)
+                    }
+                } else if let calendarModel = calendarAutomationModel,
+                          calendarModel.showsTrialCoachNotifyButton
                 {
                     Button {
                         Task {
@@ -206,6 +242,14 @@ struct LumiHomeOverlay: View {
             .animation(
                 .easeInOut(duration: 0.25),
                 value: activeBanner(from: calendarAutomationModel)?.message
+            )
+            .animation(
+                .easeInOut(duration: 0.22),
+                value: quickInteractionModel?.replyBanner
+            )
+            .animation(
+                .easeInOut(duration: 0.22),
+                value: quickInteractionModel?.isPanelPresented
             )
         }
     }
@@ -647,3 +691,163 @@ private struct ActivityViewControllerRepresentable: UIViewControllerRepresentabl
     ) {}
 }
 #endif
+
+private struct QuickActionCapsuleBar: View {
+    let model: QuickInteractionModel
+
+    var body: some View {
+        HStack(spacing: 10) {
+            actionButton(
+                title: "本週來幾次",
+                systemImage: "calendar",
+                isPrimary: false,
+                identifier: "quick-action-weekly-count"
+            ) {
+                Task { await model.handleWeeklyCountTapped() }
+            }
+
+            actionButton(
+                title: "叫教練",
+                systemImage: "bell.badge.fill",
+                isPrimary: false,
+                identifier: "quick-action-call-coach"
+            ) {
+                Task { await model.handleCallCoachTapped() }
+            }
+
+            actionButton(
+                title: "問 Lumi",
+                systemImage: "mic.fill",
+                isPrimary: true,
+                identifier: "quick-action-ask-lumi"
+            ) {
+                model.openAskLumi()
+            }
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private func actionButton(
+        title: String,
+        systemImage: String,
+        isPrimary: Bool,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 14, weight: .semibold))
+                Text(title)
+                    .font(.system(.subheadline, design: .rounded, weight: .semibold))
+            }
+            .foregroundStyle(isPrimary ? Color.white : AvatarTokens.lash)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+            .background(
+                Capsule()
+                    .fill(isPrimary ? AvatarTokens.irisMid : Color.white.opacity(0.92))
+                    .shadow(color: AvatarTokens.irisMid.opacity(isPrimary ? 0.30 : 0.12), radius: 8, y: 3)
+            )
+            .overlay(
+                Capsule()
+                    .stroke(AvatarTokens.irisMid.opacity(isPrimary ? 0 : 0.22), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+private struct QuickAskLumiCard: View {
+    let model: QuickInteractionModel
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack {
+                Text("問 Lumi")
+                    .font(.system(.subheadline, design: .rounded, weight: .bold))
+                    .foregroundStyle(AvatarTokens.lash)
+
+                Text("剩餘 \(model.remainingTurns) / \(model.maxTurnsPerSession) 次")
+                    .font(.system(.caption2, design: .rounded, weight: .semibold))
+                    .foregroundStyle(AvatarTokens.irisMid)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(AvatarTokens.irisMid.opacity(0.12)))
+
+                Spacer()
+
+                Button {
+                    model.closeAskLumi()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 20))
+                        .foregroundStyle(AvatarTokens.lash.opacity(0.45))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("關閉問 Lumi")
+            }
+
+            if let status = model.statusMessage {
+                Text(status)
+                    .font(.system(.footnote, design: .rounded, weight: .medium))
+                    .foregroundStyle(AvatarTokens.lash.opacity(0.75))
+                    .multilineTextAlignment(.center)
+            } else if !model.liveTranscript.isEmpty {
+                Text(model.liveTranscript)
+                    .font(.system(.footnote, design: .rounded, weight: .semibold))
+                    .foregroundStyle(AvatarTokens.lash)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+            } else {
+                Text("點一下麥克風開始說話（全程本機離線辨識）")
+                    .font(.system(.caption, design: .rounded))
+                    .foregroundStyle(AvatarTokens.lash.opacity(0.55))
+            }
+
+            Button {
+                Task { await model.toggleListening() }
+            } label: {
+                HStack(spacing: 8) {
+                    if model.isSubmitting {
+                        ProgressView()
+                            .tint(.white)
+                            .scaleEffect(0.85)
+                        Text("思考中…")
+                    } else if model.isListening {
+                        Image(systemName: "stop.fill")
+                        Text("說完了，送出")
+                    } else {
+                        Image(systemName: "mic.fill")
+                        Text("點一下說話")
+                    }
+                }
+                .font(.system(.subheadline, design: .rounded, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 22)
+                .padding(.vertical, 10)
+                .background(
+                    Capsule()
+                        .fill(model.isListening ? Color.pink : AvatarTokens.irisMid)
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(model.isSubmitting || (!model.isListening && !model.canStartAnotherTurn))
+            .opacity((!model.isListening && !model.canStartAnotherTurn) ? 0.45 : 1.0)
+            .accessibilityIdentifier("quick-ask-lumi-mic")
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+        .frame(maxWidth: 420)
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(Color.white.opacity(0.95))
+                .shadow(color: AvatarTokens.irisMid.opacity(0.18), radius: 14, y: 6)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(AvatarTokens.irisMid.opacity(0.18), lineWidth: 1)
+        )
+    }
+}

@@ -22,7 +22,8 @@ enum AppCompositionDestination {
         simulationModel: SessionSimulationModel,
         memberMemoryManagementModel: MemberMemoryManagementModel?,
         calendarAutomationModel: CalendarAutomationModel?,
-        diagnosticLogExportModel: DiagnosticLogExportModel
+        diagnosticLogExportModel: DiagnosticLogExportModel,
+        quickInteractionModel: QuickInteractionModel? = nil
     )
     case unavailable(message: String)
 }
@@ -551,12 +552,64 @@ struct AppCompositionFactory {
             let diagnosticLogExportModel = makeDiagnosticLogExportModel(
                 environment: environment
             )
+            let quickTurnClient: (any QuickTurnPort)? = VercelGeminiTurnClient
+                .endpointURL(fromBrokerEndpoint: brokerEndpoint)
+                .map { endpoint in
+                    VercelGeminiTurnClient(endpointURL: endpoint, store: store)
+                }
+            let speechDictation = OnDeviceSpeechDictationAdapter()
+            let quickInteractionModel = QuickInteractionModel(
+                turnPort: quickTurnClient,
+                dictationPort: speechDictation,
+                contextProvider: { [weak simulationModel, weak calendarAutomationModel] in
+                    let badges = calendarAutomationModel?.activeModeBadges ?? []
+                    return QuickInteractionVisitContext(
+                        isReturningMember: simulationModel?.recognitionDisplayStatus == .known,
+                        spokenLabel: simulationModel?.activeSpokenLabel,
+                        weeklyCount: simulationModel?.activeWeeklyMeetingDayCount,
+                        isMeasurementWeek: badges.contains(where: { $0.tone == .measurement }),
+                        isSilentMode: badges.contains(where: { $0.tone == .silent })
+                    )
+                },
+                onNotifyCoach: { [weak calendarAutomationModel] in
+                    await calendarAutomationModel?.notifyCoachButtonTapped()
+                },
+                onSpeakShortReply: { [weak simulationModel] text, intent, isSilentMode in
+                    guard !isSilentMode else { return }
+                    switch intent {
+                    case .weeklyCount:
+                        if let count = simulationModel?.activeWeeklyMeetingDayCount,
+                           (1 ... 7).contains(count)
+                        {
+                            try? await recordedGreeting.play(
+                                opening: .weeklyArrival(count: count),
+                                spokenLabel: simulationModel?.activeSpokenLabel,
+                                calendarDirectives: .none
+                            )
+                        }
+                    case .measurementWeek:
+                        if let url = await personalizedVoiceCache?.cachedURL(for: .measurementWeekSuffix) {
+                            try? await recordedVoicePlayback.playSequence(urls: [url])
+                        }
+                    case .generalReply:
+                        if let url = await personalizedVoiceCache?.cachedOrSynthesizedURL(
+                            for: .calendarAnnouncement(text: text)
+                        ) {
+                            try? await recordedVoicePlayback.playSequence(urls: [url])
+                        }
+                    case .callCoach, .privacyPolicy, .goodbye:
+                        // Handled strictly locally with $0 cloud TTS.
+                        break
+                    }
+                }
+            )
             return .live(
                 setupModel: setupModel,
                 simulationModel: simulationModel,
                 memberMemoryManagementModel: memberMemoryManagementModel,
                 calendarAutomationModel: calendarAutomationModel,
-                diagnosticLogExportModel: diagnosticLogExportModel
+                diagnosticLogExportModel: diagnosticLogExportModel,
+                quickInteractionModel: quickInteractionModel
             )
         } catch {
             // A validated plan should always contain one of the approved
@@ -616,14 +669,16 @@ struct LumiAppApp: App {
             simulationModel,
             memberMemoryManagementModel,
             calendarAutomationModel,
-            diagnosticLogExportModel
+            diagnosticLogExportModel,
+            quickInteractionModel
         ):
             LiveCompositionRootView(
                 setupModel: setupModel,
                 simulationModel: simulationModel,
                 memberMemoryManagementModel: memberMemoryManagementModel,
                 calendarAutomationModel: calendarAutomationModel,
-                diagnosticLogExportModel: diagnosticLogExportModel
+                diagnosticLogExportModel: diagnosticLogExportModel,
+                quickInteractionModel: quickInteractionModel
             )
         case let .unavailable(message):
             AppCompositionUnavailableView(message: message)
@@ -688,6 +743,7 @@ private struct LiveCompositionRootView: View {
     private let memberMemoryManagementModel: MemberMemoryManagementModel?
     private let calendarAutomationModel: CalendarAutomationModel?
     private let diagnosticLogExportModel: DiagnosticLogExportModel
+    private let quickInteractionModel: QuickInteractionModel?
     @State private var hasStartedSetupLoad = false
 #if DEBUG
     @State private var calibrationModel: DebugIdentityCalibrationModel
@@ -698,13 +754,15 @@ private struct LiveCompositionRootView: View {
         simulationModel: SessionSimulationModel,
         memberMemoryManagementModel: MemberMemoryManagementModel?,
         calendarAutomationModel: CalendarAutomationModel?,
-        diagnosticLogExportModel: DiagnosticLogExportModel
+        diagnosticLogExportModel: DiagnosticLogExportModel,
+        quickInteractionModel: QuickInteractionModel? = nil
     ) {
         _setupModel = State(initialValue: setupModel)
         _simulationModel = StateObject(wrappedValue: simulationModel)
         self.memberMemoryManagementModel = memberMemoryManagementModel
         self.calendarAutomationModel = calendarAutomationModel
         self.diagnosticLogExportModel = diagnosticLogExportModel
+        self.quickInteractionModel = quickInteractionModel
 #if DEBUG
         _calibrationModel = State(
             initialValue: AppIdentityCalibrationComposition.makeModel()
@@ -724,6 +782,7 @@ private struct LiveCompositionRootView: View {
                 memberMemoryManagementModel: memberMemoryManagementModel,
                 calendarAutomationModel: calendarAutomationModel,
                 diagnosticLogExportModel: diagnosticLogExportModel,
+                quickInteractionModel: quickInteractionModel,
                 onConfirmDeviceReset: {
                     await setupModel.confirmReset()
                 }
@@ -733,7 +792,8 @@ private struct LiveCompositionRootView: View {
                 simulationModel: simulationModel,
                 memberMemoryManagementModel: memberMemoryManagementModel,
                 calendarAutomationModel: calendarAutomationModel,
-                diagnosticLogExportModel: diagnosticLogExportModel
+                diagnosticLogExportModel: diagnosticLogExportModel,
+                quickInteractionModel: quickInteractionModel
             )
 #endif
         }

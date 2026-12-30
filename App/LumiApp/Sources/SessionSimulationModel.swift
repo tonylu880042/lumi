@@ -206,6 +206,8 @@ final class SessionSimulationModel: ObservableObject {
     @Published private(set) var isAwake = false
     @Published private(set) var isWakingUp = false
     @Published private(set) var recognitionDisplayStatus: RecognitionDisplayStatus = .waiting
+    @Published private(set) var activeSpokenLabel: String?
+    @Published private(set) var activeWeeklyMeetingDayCount: Int?
     @Published private(set) var visitorPresenceGuidance: VisitorPresenceGuidance = .none
     @Published private(set) var enrolledMemberCount: Int?
     @Published private(set) var arrivalVitality: StoreArrivalVitality = .calm
@@ -1802,6 +1804,8 @@ final class SessionSimulationModel: ObservableObject {
         switch state {
         case .idle:
             recognitionDisplayStatus = .waiting
+            activeSpokenLabel = nil
+            activeWeeklyMeetingDayCount = nil
         case .recognizing:
             recognitionDisplayStatus = .recognizing
         default:
@@ -1826,14 +1830,19 @@ final class SessionSimulationModel: ObservableObject {
         switch result {
         case let .known(memberID, _):
             recognitionDisplayStatus = .known
+            activeWeeklyMeetingDayCount = await coordinator.activeWeeklyMeetingDayCount
             if let memberAddress = await memberAddressResolver(memberID) {
+                activeSpokenLabel = memberAddress.spokenLabel
                 visitorGreeting = "\(memberAddress.spokenLabel)，歡迎回來～"
             } else {
+                activeSpokenLabel = nil
                 visitorGreeting = "歡迎回來～"
             }
             pendingAvatarEvent = eventMapper.map(.memberRecognized)
         case .unknown:
             recognitionDisplayStatus = .unknown
+            activeSpokenLabel = nil
+            activeWeeklyMeetingDayCount = nil
             visitorGreeting = "嗨，歡迎妳！"
             pendingAvatarEvent = nil
         }

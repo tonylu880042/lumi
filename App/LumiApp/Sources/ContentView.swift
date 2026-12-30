@@ -16,6 +16,7 @@ struct ContentView: View {
     private let memberMemoryManagementModel: MemberMemoryManagementModel?
     private let calendarAutomationModel: CalendarAutomationModel?
     private let diagnosticLogExportModel: DiagnosticLogExportModel?
+    private let quickInteractionModel: QuickInteractionModel?
     private let onConfirmDeviceReset: (@MainActor () async -> Void)?
 
 #if DEBUG
@@ -45,12 +46,14 @@ struct ContentView: View {
         memberMemoryManagementModel: MemberMemoryManagementModel? = nil,
         calendarAutomationModel: CalendarAutomationModel? = nil,
         diagnosticLogExportModel: DiagnosticLogExportModel? = nil,
+        quickInteractionModel: QuickInteractionModel? = nil,
         onConfirmDeviceReset: (@MainActor () async -> Void)? = nil
     ) {
         self._simulationModel = ObservedObject(wrappedValue: simulationModel)
         self.memberMemoryManagementModel = memberMemoryManagementModel
         self.calendarAutomationModel = calendarAutomationModel
         self.diagnosticLogExportModel = diagnosticLogExportModel
+        self.quickInteractionModel = quickInteractionModel
         self.onConfirmDeviceReset = onConfirmDeviceReset
 #if DEBUG
         self.calibrationModel = nil
@@ -64,6 +67,7 @@ struct ContentView: View {
         memberMemoryManagementModel: MemberMemoryManagementModel? = nil,
         calendarAutomationModel: CalendarAutomationModel? = nil,
         diagnosticLogExportModel: DiagnosticLogExportModel? = nil,
+        quickInteractionModel: QuickInteractionModel? = nil,
         onConfirmDeviceReset: (@MainActor () async -> Void)? = nil
     ) {
         self._simulationModel = ObservedObject(wrappedValue: simulationModel)
@@ -71,6 +75,7 @@ struct ContentView: View {
         self.memberMemoryManagementModel = memberMemoryManagementModel
         self.calendarAutomationModel = calendarAutomationModel
         self.diagnosticLogExportModel = diagnosticLogExportModel
+        self.quickInteractionModel = quickInteractionModel
         self.onConfirmDeviceReset = onConfirmDeviceReset
     }
 
@@ -166,11 +171,18 @@ struct ContentView: View {
                     presenceGuidance: simulationModel.visitorPresenceGuidance,
                     showsApplicationHints: showsApplicationHints,
                     calendarAutomationModel: calendarAutomationModel,
+                    quickInteractionModel: quickInteractionModel,
                     openSettings: {
+                        quickInteractionModel?.closeAskLumi()
                         simulationModel.stopContinuousExperience()
                         isHomeSettingsPresented = true
                     }
                 )
+                .onChange(of: simulationModel.recognitionDisplayStatus) { _, nextStatus in
+                    if nextStatus == .waiting {
+                        quickInteractionModel?.resetForNewVisit()
+                    }
+                }
             }
 
             if simulationModel.supportsContinuousExperience, !simulationModel.isAwake {

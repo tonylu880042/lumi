@@ -1,0 +1,298 @@
+import Foundation
+import LumiApplication
+import LumiDomain
+import Observation
+
+/// Lightweight context passed into L1/L2 interactions for the active visitor.
+public struct QuickInteractionVisitContext: Equatable, Sendable {
+    public let isReturningMember: Bool
+    public let spokenLabel: String?
+    public let weeklyCount: Int?
+    public let isMeasurementWeek: Bool
+    public let isSilentMode: Bool
+
+    public init(
+        isReturningMember: Bool,
+        spokenLabel: String? = nil,
+        weeklyCount: Int? = nil,
+        isMeasurementWeek: Bool = false,
+        isSilentMode: Bool = false
+    ) {
+        self.isReturningMember = isReturningMember
+        self.spokenLabel = spokenLabel
+        self.weeklyCount = weeklyCount.flatMap { (1 ... 7).contains($0) ? $0 : nil }
+        self.isMeasurementWeek = isMeasurementWeek
+        self.isSilentMode = isSilentMode
+    }
+}
+
+/// Presentation-layer owner of L1 ($0 quick actions) and L2 (cost-capped
+/// turn-based Q&A via on-device STT + `/api/gemini/turn`).
+@MainActor
+@Observable
+public final class QuickInteractionModel {
+    public static let localOnlyNoticeCopy =
+        "今日語音問答額度已達上限，先使用快捷按鈕互動喔！"
+    public static let turnLimitReachedCopy =
+        "這次已經回答 2 個問題囉，有需要歡迎找教練聊聊！"
+    public static let speechUnavailableCopy =
+        "本機離線語音辨識尚未就緒，可直接點選快捷按鈕喔！"
+    public static let permissionDeniedCopy =
+        "請到「設定」開啟 Lumi 的麥克風與語音辨識權限。"
+    public static let requestFailedCopy =
+        "目前網路有點忙，請稍後再試或直接通知教練喔！"
+
+    public private(set) var isPanelPresented = false
+    public private(set) var turnsUsed = 0
+    public private(set) var isListening = false
+    public private(set) var isSubmitting = false
+    public private(set) var liveTranscript = ""
+    public private(set) var replyBanner: String?
+    public private(set) var statusMessage: String?
+    public private(set) var isDegradedToLocalOnly = false
+
+    public var remainingTurns: Int {
+        max(0, QuickInteractionPolicy.maxTurnsPerSession - turnsUsed)
+    }
+
+    public var maxTurnsPerSession: Int {
+        QuickInteractionPolicy.maxTurnsPerSession
+    }
+
+    public var canStartAnotherTurn: Bool {
+        !isDegradedToLocalOnly && QuickInteractionPolicy.canStartTurn(turnsUsed: turnsUsed)
+    }
+
+    private let turnPort: (any QuickTurnPort)?
+    private let dictationPort: (any SpeechDictationPort)?
+    private let contextProvider: @MainActor () -> QuickInteractionVisitContext
+    private let onNotifyCoach: @MainActor () async -> Void
+    private let onSpeakShortReply: (@MainActor (_ text: String, _ intent: QuickInteractionIntent, _ isSilentMode: Bool) async -> Void)?
+
+    private var priorSummary: String?
+    private var dictationTask: Task<Void, Never>?
+    private var bannerClearTask: Task<Void, Never>?
+
+    public init(
+        turnPort: (any QuickTurnPort)?,
+        dictationPort: (any SpeechDictationPort)?,
+        contextProvider: @escaping @MainActor () -> QuickInteractionVisitContext,
+        onNotifyCoach: @escaping @MainActor () async -> Void,
+        onSpeakShortReply: (@MainActor (_ text: String, _ intent: QuickInteractionIntent, _ isSilentMode: Bool) async -> Void)? = nil
+    ) {
+        self.turnPort = turnPort
+        self.dictationPort = dictationPort
+        self.contextProvider = contextProvider
+        self.onNotifyCoach = onNotifyCoach
+        self.onSpeakShortReply = onSpeakShortReply
+    }
+
+    public func resetForNewVisit() {
+        dictationTask?.cancel()
+        dictationTask = nil
+        if let dictationPort {
+            Task { await dictationPort.stopListening() }
+        }
+        bannerClearTask?.cancel()
+        bannerClearTask = nil
+        isPanelPresented = false
+        isListening = false
+        isSubmitting = false
+        turnsUsed = 0
+        priorSummary = nil
+        liveTranscript = ""
+        replyBanner = nil
+        statusMessage = nil
+    }
+
+    public func handleWeeklyCountTapped() async {
+        let context = contextProvider()
+        let copy = QuickInteractionPolicy.localReply(
+            for: .weeklyCount,
+            weeklyCount: context.weeklyCount,
+            isMeasurementWeek: context.isMeasurementWeek
+        ) ?? QuickInteractionPolicy.defaultWeeklyCountUnknownCopy
+        showReplyBanner(copy)
+        await onSpeakShortReply?(copy, .weeklyCount, context.isSilentMode)
+    }
+
+    public func handleCallCoachTapped() async {
+        await onNotifyCoach()
+        showReplyBanner(QuickInteractionPolicy.callCoachCopy)
+    }
+
+    public func openAskLumi() {
+        isPanelPresented = true
+        statusMessage = isDegradedToLocalOnly
+            ? Self.localOnlyNoticeCopy
+            : (canStartAnotherTurn ? nil : Self.turnLimitReachedCopy)
+    }
+
+    public func closeAskLumi() {
+        dictationTask?.cancel()
+        dictationTask = nil
+        if isListening, let dictationPort {
+            isListening = false
+            Task { await dictationPort.stopListening() }
+        }
+        isPanelPresented = false
+        liveTranscript = ""
+        statusMessage = nil
+    }
+
+    public func toggleListening() async {
+        if isListening {
+            await dictationPort?.stopListening()
+            isListening = false
+            let captured = liveTranscript
+            if !captured.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                await submitUtterance(captured)
+            }
+            return
+        }
+
+        guard !isSubmitting else { return }
+        guard !isDegradedToLocalOnly else {
+            statusMessage = Self.localOnlyNoticeCopy
+            return
+        }
+        guard canStartAnotherTurn else {
+            statusMessage = Self.turnLimitReachedCopy
+            return
+        }
+        guard let dictationPort else {
+            statusMessage = Self.speechUnavailableCopy
+            return
+        }
+
+        liveTranscript = ""
+        statusMessage = nil
+
+        let stream: AsyncStream<SpeechDictationEvent>
+        do {
+            stream = try await dictationPort.startListening()
+        } catch let failure as SpeechDictationFailure {
+            statusMessage = failure == .permissionDenied
+                ? Self.permissionDeniedCopy
+                : Self.speechUnavailableCopy
+            return
+        } catch {
+            statusMessage = Self.speechUnavailableCopy
+            return
+        }
+
+        isListening = true
+        dictationTask?.cancel()
+        dictationTask = Task { [weak self] in
+            for await event in stream {
+                guard let self else { return }
+                switch event {
+                case let .partial(text):
+                    self.liveTranscript = text
+                case let .final(text):
+                    self.liveTranscript = text
+                    self.isListening = false
+                    await self.submitUtterance(text)
+                    return
+                case let .failed(failure):
+                    self.isListening = false
+                    self.statusMessage = failure == .permissionDenied
+                        ? Self.permissionDeniedCopy
+                        : Self.speechUnavailableCopy
+                    return
+                }
+            }
+            guard let self else { return }
+            self.isListening = false
+        }
+    }
+
+    public func submitUtterance(_ rawText: String) async {
+        guard !isSubmitting else { return }
+        guard !isDegradedToLocalOnly else {
+            statusMessage = Self.localOnlyNoticeCopy
+            return
+        }
+        guard canStartAnotherTurn else {
+            statusMessage = Self.turnLimitReachedCopy
+            return
+        }
+        guard let utterance = QuickInteractionPolicy.sanitizeUtterance(rawText) else {
+            return
+        }
+        guard let turnPort else {
+            statusMessage = Self.requestFailedCopy
+            return
+        }
+
+        let context = contextProvider()
+        let request = QuickTurnRequest(
+            utterance: utterance,
+            isReturningMember: context.isReturningMember,
+            spokenLabel: context.spokenLabel,
+            weeklyCount: context.weeklyCount,
+            isMeasurementWeek: context.isMeasurementWeek,
+            priorSummary: priorSummary
+        )
+
+        isSubmitting = true
+        statusMessage = nil
+        defer { isSubmitting = false }
+
+        do {
+            let response = try await turnPort.submit(request)
+            turnsUsed += 1
+
+            let finalReply: String
+            switch response.intent {
+            case .callCoach:
+                await onNotifyCoach()
+                finalReply = QuickInteractionPolicy.callCoachCopy
+            case .weeklyCount, .measurementWeek, .privacyPolicy, .goodbye:
+                finalReply = QuickInteractionPolicy.localReply(
+                    for: response.intent,
+                    weeklyCount: context.weeklyCount,
+                    isMeasurementWeek: context.isMeasurementWeek
+                ) ?? response.replyText
+            case .generalReply:
+                finalReply = QuickInteractionPolicy.truncateReply(response.replyText)
+            }
+
+            priorSummary = QuickInteractionPolicy.truncatePriorSummary(
+                "\(utterance.prefix(25))→\(finalReply.prefix(25))"
+            )
+            liveTranscript = ""
+            showReplyBanner(finalReply)
+
+            await onSpeakShortReply?(finalReply, response.intent, context.isSilentMode)
+
+            if let remaining = response.remainingDailyTurns, remaining <= 0 {
+                isDegradedToLocalOnly = true
+                statusMessage = Self.localOnlyNoticeCopy
+            } else if !canStartAnotherTurn {
+                statusMessage = Self.turnLimitReachedCopy
+            }
+        } catch QuickTurnError.dailyBudgetReached {
+            isDegradedToLocalOnly = true
+            statusMessage = Self.localOnlyNoticeCopy
+        } catch QuickTurnError.rateLimited {
+            statusMessage = Self.requestFailedCopy
+        } catch {
+            statusMessage = Self.requestFailedCopy
+        }
+    }
+
+    private func showReplyBanner(_ text: String) {
+        replyBanner = text
+        bannerClearTask?.cancel()
+        bannerClearTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(8))
+            } catch {
+                return
+            }
+            guard let self else { return }
+            self.replyBanner = nil
+        }
+    }
+}
