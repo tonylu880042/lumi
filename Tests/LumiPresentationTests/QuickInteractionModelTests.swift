@@ -1,3 +1,4 @@
+import Foundation
 import LumiApplication
 import LumiDomain
 import LumiPresentation
@@ -235,5 +236,161 @@ struct QuickInteractionModelTests {
 
         missingModel.resetForNewVisit()
         #expect(!missingModel.showsDictationGuide)
+    }
+
+    private actor SuspendedTurnPort: QuickTurnPort {
+        var requests: [QuickTurnRequest] = []
+        private var continuations: [CheckedContinuation<QuickTurnResponse, Error>] = []
+
+        func submit(_ request: QuickTurnRequest) async throws -> QuickTurnResponse {
+            requests.append(request)
+            return try await withCheckedThrowingContinuation { continuation in
+                continuations.append(continuation)
+            }
+        }
+
+        func resolveNext(_ response: QuickTurnResponse) {
+            continuations.removeFirst().resume(returning: response)
+        }
+    }
+
+    private actor SuspendedDictationPort: SpeechDictationPort {
+        var stopCount = 0
+        private var startContinuation: CheckedContinuation<AsyncStream<SpeechDictationEvent>, Error>?
+
+        func startListening() async throws -> AsyncStream<SpeechDictationEvent> {
+            try await withCheckedThrowingContinuation { continuation in
+                startContinuation = continuation
+            }
+        }
+
+        func resumeStart() {
+            startContinuation?.resume(returning: AsyncStream { _ in })
+            startContinuation = nil
+        }
+
+        func stopListening() async {
+            stopCount += 1
+        }
+    }
+
+    @Test("ignores stale reply from previous member after visit reset")
+    func ignoresStaleReplyAcrossVisits() async {
+        let port = SuspendedTurnPort()
+        var currentContext = QuickInteractionVisitContext(isReturningMember: true, spokenLabel: "A", weeklyCount: 4)
+        var spoken: [String] = []
+
+        let model = QuickInteractionModel(
+            turnPort: port,
+            dictationPort: nil,
+            contextProvider: { currentContext },
+            onNotifyCoach: {},
+            onSpeakShortReply: { text, _, _ in spoken.append(text) }
+        )
+
+        let taskA = Task { await model.submitUtterance("我這週來幾次") }
+        while await port.requests.count < 1 { await Task.yield() }
+
+        model.resetForNewVisit()
+        currentContext = QuickInteractionVisitContext(isReturningMember: false)
+
+        await port.resolveNext(QuickTurnResponse(intent: .weeklyCount, replyText: "A的舊回覆"))
+        await taskA.value
+
+        #expect(model.turnsUsed == 0)
+        #expect(model.replyBanner == nil)
+        #expect(spoken.isEmpty)
+
+        let taskB = Task { await model.submitUtterance("請問有體驗嗎") }
+        while await port.requests.count < 2 { await Task.yield() }
+        let requestB = await port.requests[1]
+        #expect(requestB.priorSummary == nil)
+        await port.resolveNext(QuickTurnResponse(intent: .generalReply, replyText: "歡迎來體驗"))
+        await taskB.value
+        #expect(model.replyBanner == "歡迎來體驗")
+    }
+
+    @Test("does not enter listening state when Ask Lumi closes while startListening is suspended")
+    func closingWhileStartingStopsMic() async {
+        let dictation = SuspendedDictationPort()
+        let model = QuickInteractionModel(
+            turnPort: nil,
+            dictationPort: dictation,
+            contextProvider: { QuickInteractionVisitContext(isReturningMember: true) },
+            onNotifyCoach: {}
+        )
+
+        model.openAskLumi()
+        let startTask = Task { await model.toggleListening() }
+        await Task.yield()
+        model.closeAskLumi()
+        await dictation.resumeStart()
+        await startTask.value
+
+        #expect(!model.isPanelPresented)
+        #expect(!model.isListening)
+        #expect(await dictation.stopCount >= 1)
+    }
+
+    private final class MutableClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var date: Date
+        init(_ date: Date) { self.date = date }
+        func now() -> Date { lock.withLock { date } }
+        func advance(by interval: TimeInterval) { lock.withLock { date = date.addingTimeInterval(interval) } }
+    }
+
+    @Test("auto-recovers dailyBudgetReached after Asia/Taipei midnight and routes 401 to auth callback")
+    func recoversAfterMidnightAndRoutesAuthFailure() async {
+        let clock = MutableClock(Date(timeIntervalSince1970: 1_798_596_000))
+        var authInvalidated = 0
+
+        let port = StubTurnPort(responses: [
+            .failure(.dailyBudgetReached),
+            .failure(.authorizationRequired),
+        ])
+        let model = QuickInteractionModel(
+            turnPort: port,
+            dictationPort: nil,
+            contextProvider: { QuickInteractionVisitContext(isReturningMember: true) },
+            onNotifyCoach: {},
+            onAuthorizationRequired: { authInvalidated += 1 },
+            now: { clock.now() }
+        )
+
+        await model.submitUtterance("第一題")
+        #expect(model.isDegradedToLocalOnly)
+
+        model.resetForNewVisit()
+        model.openAskLumi()
+        #expect(model.isDegradedToLocalOnly)
+
+        clock.advance(by: 24 * 60 * 60)
+        model.openAskLumi()
+        #expect(!model.isDegradedToLocalOnly)
+
+        await model.submitUtterance("隔天提問")
+        #expect(authInvalidated == 1)
+    }
+
+    @Test("refuses Ask Lumi while new-visitor enrollment voice is active")
+    func refusesAskLumiDuringEnrollment() async {
+        let dictation = SuspendedDictationPort()
+        let model = QuickInteractionModel(
+            turnPort: nil,
+            dictationPort: dictation,
+            contextProvider: {
+                QuickInteractionVisitContext(
+                    isReturningMember: false,
+                    isEnrollmentVoiceActive: true
+                )
+            },
+            onNotifyCoach: {}
+        )
+
+        model.openAskLumi()
+        #expect(!model.isPanelPresented)
+        await model.toggleListening()
+        #expect(!model.isListening)
     }
 }

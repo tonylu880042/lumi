@@ -563,37 +563,52 @@ struct AppCompositionFactory {
                 dictationPort: speechDictation,
                 contextProvider: { [weak simulationModel, weak calendarAutomationModel] in
                     let badges = calendarAutomationModel?.activeModeBadges ?? []
+                    let isTrialDay = badges.contains(where: { $0.tone == .trial })
+                    let isSilentMode = badges.contains(where: { $0.tone == .silent })
                     return QuickInteractionVisitContext(
                         isReturningMember: simulationModel?.recognitionDisplayStatus == .known,
                         spokenLabel: simulationModel?.activeSpokenLabel,
                         weeklyCount: simulationModel?.activeWeeklyMeetingDayCount,
                         isMeasurementWeek: badges.contains(where: { $0.tone == .measurement }),
-                        isSilentMode: badges.contains(where: { $0.tone == .silent })
+                        isSilentMode: isSilentMode,
+                        isEnrollmentVoiceActive: (simulationModel?.isEnrollmentVoiceActive == true)
+                            && !isTrialDay
+                            && !isSilentMode
                     )
                 },
-                onNotifyCoach: { [weak calendarAutomationModel] in
-                    await calendarAutomationModel?.notifyCoachButtonTapped()
+                onNotifyCoach: { [weak simulationModel, weak calendarAutomationModel] in
+                    if simulationModel?.recognitionDisplayStatus == .known {
+                        await calendarAutomationModel?.notifyMemberCoachRequested()
+                    } else {
+                        await calendarAutomationModel?.notifyCoachButtonTapped()
+                    }
                 },
-                onSpeakShortReply: { [weak simulationModel] text, intent, isSilentMode in
+                onSpeakShortReply: { [weak simulationModel, weak calendarAutomationModel] text, intent, isSilentMode in
                     guard !isSilentMode else { return }
+                    let isMeasurementWeek = calendarAutomationModel?.activeModeBadges.contains(
+                        where: { $0.tone == .measurement }
+                    ) == true
                     switch intent {
                     case .weeklyCount:
                         if let count = simulationModel?.activeWeeklyMeetingDayCount,
                            (1 ... 7).contains(count)
                         {
-                            try? await recordedGreeting.play(
+                            // Strictly $0 local lookup: never trigger background TTS warmup from L1.
+                            _ = try? await recordedGreeting.playReportingCalendarDirectives(
                                 opening: .weeklyArrival(count: count),
                                 spokenLabel: simulationModel?.activeSpokenLabel,
-                                calendarDirectives: .none
+                                calendarDirectives: .none,
+                                warmOnMiss: false
                             )
                         }
                     case .measurementWeek:
+                        guard isMeasurementWeek else { return }
                         if let url = await personalizedVoiceCache?.cachedURL(for: .measurementWeekSuffix) {
                             try? await recordedVoicePlayback.playSequence(urls: [url])
                         }
                     case .generalReply:
-                        if let url = await personalizedVoiceCache?.cachedOrSynthesizedURL(
-                            for: .calendarAnnouncement(text: text)
+                        if let url = await personalizedVoiceCache?.cachedOrSynthesizedDynamicReplyURL(
+                            for: text
                         ) {
                             try? await recordedVoicePlayback.playSequence(urls: [url])
                         }
@@ -601,6 +616,9 @@ struct AppCompositionFactory {
                         // Handled strictly locally with $0 cloud TTS.
                         break
                     }
+                },
+                onAuthorizationRequired: { [weak setupModel] in
+                    await setupModel?.authorizationInvalidated()
                 }
             )
             return .live(

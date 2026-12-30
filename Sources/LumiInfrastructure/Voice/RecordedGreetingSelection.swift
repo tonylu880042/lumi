@@ -254,6 +254,20 @@ public actor RecordedGreetingCoordinator: RecordedGreetingPlayer {
         spokenLabel: String?,
         calendarDirectives: VoiceCalendarDirectives
     ) async throws -> Set<CalendarDirectivePlaybackKind> {
+        try await playReportingCalendarDirectives(
+            opening: opening,
+            spokenLabel: spokenLabel,
+            calendarDirectives: calendarDirectives,
+            warmOnMiss: true
+        )
+    }
+
+    public func playReportingCalendarDirectives(
+        opening: RecordedGreetingOpening,
+        spokenLabel: String?,
+        calendarDirectives: VoiceCalendarDirectives,
+        warmOnMiss: Bool
+    ) async throws -> Set<CalendarDirectivePlaybackKind> {
         if calendarDirectives.isSilentMode {
             return []
         }
@@ -275,7 +289,7 @@ public actor RecordedGreetingCoordinator: RecordedGreetingPlayer {
             }
         }
 
-        if let personalizedVoiceCache {
+        if warmOnMiss, let personalizedVoiceCache {
             await personalizedVoiceCache.warmInBackground(for: opening, spokenLabel: spokenLabel)
         }
         if calendarDirectives.isTrialDay {

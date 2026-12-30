@@ -404,6 +404,65 @@ public actor PersonalizedGreetingVoiceCache: Sendable {
         return cachedURL(for: kind)
     }
 
+    /// Stores short dynamic L2 replies separately from calendar announcements
+    /// with a 7-day TTL and 100-file cap so disk usage stays bounded.
+    public func cachedOrSynthesizedDynamicReplyURL(
+        for text: String,
+        maxAge: TimeInterval = 7 * 24 * 60 * 60,
+        maxFileCount: Int = 100
+    ) async -> URL? {
+        prepareDirectoriesIfNeeded()
+        let dynamicDir = directoryURL.appendingPathComponent("dynamic_replies", isDirectory: true)
+        let destination = dynamicDir.appendingPathComponent("reply-\(Self.sha256Hex(text)).wav")
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destination.path) {
+            try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: destination.path)
+            return destination
+        }
+
+        do {
+            let rawWAV = try await ttsSource.synthesizeWAV(for: .calendarAnnouncement(text: text))
+            let decoded = try RecordedVoicePCMDecoder.decode(data: rawWAV)
+            let trimmed = PersonalizedGreetingAudioProcessor.trimSilence(buffer: decoded)
+            let normalized = PersonalizedGreetingAudioProcessor.normalizeLoudness(buffer: trimmed)
+            let calibrated = PersonalizedGreetingAudioProcessor.encodeWAV(buffer: normalized)
+            try calibrated.write(to: destination, options: .atomic)
+            pruneDynamicReplies(in: dynamicDir, maxAge: maxAge, maxFileCount: maxFileCount)
+            return destination
+        } catch {
+            return nil
+        }
+    }
+
+    private func pruneDynamicReplies(
+        in directory: URL,
+        maxAge: TimeInterval,
+        maxFileCount: Int
+    ) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        let cutoff = Date().addingTimeInterval(-maxAge)
+        var surviving: [(url: URL, modifiedAt: Date)] = []
+        for url in urls {
+            let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+            if modified < cutoff {
+                try? fm.removeItem(at: url)
+            } else {
+                surviving.append((url, modified))
+            }
+        }
+        guard surviving.count > maxFileCount else { return }
+        surviving.sort { $0.modifiedAt < $1.modifiedAt }
+        for item in surviving.prefix(surviving.count - maxFileCount) {
+            try? fm.removeItem(at: item.url)
+        }
+    }
+
     /// Ensures the offline synthesized two-tone chime WAV exists on disk.
     public func ensureCoachNotifyChimeURL() -> URL? {
         prepareDirectoriesIfNeeded()
@@ -584,9 +643,11 @@ public actor PersonalizedGreetingVoiceCache: Sendable {
         let prefixesDir = directoryURL.appendingPathComponent("prefixes", isDirectory: true)
         let suffixesDir = directoryURL.appendingPathComponent("suffixes", isDirectory: true)
         let calendarDir = directoryURL.appendingPathComponent("calendar", isDirectory: true)
+        let dynamicDir = directoryURL.appendingPathComponent("dynamic_replies", isDirectory: true)
         try? fm.createDirectory(at: prefixesDir, withIntermediateDirectories: true)
         try? fm.createDirectory(at: suffixesDir, withIntermediateDirectories: true)
         try? fm.createDirectory(at: calendarDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: dynamicDir, withIntermediateDirectories: true)
 
         var mutableURL = directoryURL
         var values = URLResourceValues()

@@ -79,10 +79,21 @@ struct LumiHomeOverlay: View {
     let showsApplicationHints: Bool
     var calendarAutomationModel: CalendarAutomationModel? = nil
     var quickInteractionModel: QuickInteractionModel? = nil
+    var isEnrollmentVoiceActive: Bool = false
     let openSettings: () -> Void
 
     private var showsQuickActions: Bool {
         quickInteractionModel != nil && (status == .known || status == .unknown)
+    }
+
+    private var allowsAskLumi: Bool {
+        let isTrialDay = calendarAutomationModel?.activeModeBadges.contains(
+            where: { $0.tone == .trial }
+        ) == true
+        let isSilentMode = calendarAutomationModel?.activeModeBadges.contains(
+            where: { $0.tone == .silent }
+        ) == true
+        return !(status == .unknown && isEnrollmentVoiceActive && !isTrialDay && !isSilentMode)
     }
 
     private var content: LumiHomeStatusContent {
@@ -169,16 +180,19 @@ struct LumiHomeOverlay: View {
                 }
 
                 if showsQuickActions, let quickModel = quickInteractionModel {
-                    if quickModel.isPanelPresented {
+                    if quickModel.isPanelPresented && allowsAskLumi {
                         QuickAskLumiCard(model: quickModel)
                             .padding(.horizontal, 24)
                             .position(
                                 x: geometry.size.width / 2,
-                                y: min(geometry.size.height * 0.80, geometry.size.height - 122)
+                                y: min(geometry.size.height * 0.79, geometry.size.height - 134)
                             )
                             .transition(.opacity.combined(with: .move(edge: .bottom)))
                     } else {
-                        QuickActionCapsuleBar(model: quickModel)
+                        QuickActionCapsuleBar(
+                            model: quickModel,
+                            showsAskLumiButton: allowsAskLumi
+                        )
                             .position(
                                 x: geometry.size.width / 2,
                                 y: min(geometry.size.height * 0.80, geometry.size.height - 96)
@@ -701,6 +715,7 @@ private struct ActivityViewControllerRepresentable: UIViewControllerRepresentabl
 
 private struct QuickActionCapsuleBar: View {
     let model: QuickInteractionModel
+    let showsAskLumiButton: Bool
 
     var body: some View {
         HStack(spacing: 10) {
@@ -722,13 +737,15 @@ private struct QuickActionCapsuleBar: View {
                 Task { await model.handleCallCoachTapped() }
             }
 
-            actionButton(
-                title: "問 Lumi",
-                systemImage: "mic.fill",
-                isPrimary: true,
-                identifier: "quick-action-ask-lumi"
-            ) {
-                model.openAskLumi()
+            if showsAskLumiButton {
+                actionButton(
+                    title: "問 Lumi",
+                    systemImage: "mic.fill",
+                    isPrimary: true,
+                    identifier: "quick-action-ask-lumi"
+                ) {
+                    model.openAskLumi()
+                }
             }
         }
         .padding(.horizontal, 16)
@@ -796,6 +813,43 @@ private struct QuickAskLumiCard: View {
                 .accessibilityLabel("關閉問 Lumi")
             }
 
+            if let reply = model.replyBanner {
+                Text(reply)
+                    .font(.system(.footnote, design: .rounded, weight: .semibold))
+                    .foregroundStyle(AvatarTokens.lash)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(AvatarTokens.irisMid.opacity(0.08))
+                    )
+            }
+
+            if model.isDownloadingModel {
+                VStack(spacing: 4) {
+                    ProgressView(value: model.modelDownloadProgress)
+                        .tint(AvatarTokens.irisMid)
+                        .padding(.horizontal, 12)
+                    Text("正在下載繁中離線模型… \(Int((model.modelDownloadProgress * 100).rounded()))%")
+                        .font(.system(.caption2, design: .rounded))
+                        .foregroundStyle(AvatarTokens.lash.opacity(0.65))
+                }
+            } else if model.dictationAvailability?.canDownloadAsset == true {
+                Button {
+                    Task { await model.downloadOfflineModel() }
+                } label: {
+                    Label("一鍵下載繁中離線模型", systemImage: "arrow.down.circle.fill")
+                        .font(.system(.caption, design: .rounded, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(AvatarTokens.irisMid))
+                }
+                .buttonStyle(.plain)
+            }
+
             if let status = model.statusMessage {
                 VStack(spacing: 6) {
                     Text(status)
@@ -808,24 +862,6 @@ private struct QuickAskLumiCard: View {
                             .font(.system(.caption2, design: .rounded))
                             .foregroundStyle(AvatarTokens.lash.opacity(0.60))
                             .multilineTextAlignment(.center)
-                    }
-
-                    if model.isDownloadingModel {
-                        ProgressView(value: model.modelDownloadProgress)
-                            .tint(AvatarTokens.irisMid)
-                            .padding(.horizontal, 12)
-                    } else if model.dictationAvailability?.canDownloadAsset == true {
-                        Button {
-                            Task { await model.downloadOfflineModel() }
-                        } label: {
-                            Label("一鍵下載繁中離線模型", systemImage: "arrow.down.circle.fill")
-                                .font(.system(.caption, design: .rounded, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 6)
-                                .background(Capsule().fill(AvatarTokens.irisMid))
-                        }
-                        .buttonStyle(.plain)
                     }
 
                     if model.showsOpenSettingsAction {
@@ -854,7 +890,7 @@ private struct QuickAskLumiCard: View {
                     .foregroundStyle(AvatarTokens.lash)
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
-            } else {
+            } else if model.replyBanner == nil && !model.isDownloadingModel {
                 Text("點一下麥克風開始說話（全程本機離線辨識）")
                     .font(.system(.caption, design: .rounded))
                     .foregroundStyle(AvatarTokens.lash.opacity(0.55))

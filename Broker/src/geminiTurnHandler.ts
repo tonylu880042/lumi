@@ -349,6 +349,17 @@ export function createGeminiTurnHandler(
       return jsonError(RATE_LIMITED_STATUS, "daily_budget_reached");
     }
 
+    // Reserve synchronously before awaiting the upstream call so concurrent
+    // requests inside the same instance cannot race past dailyLimit.
+    const reservedCount = usedToday + 1;
+    dailyUsageByKey.set(dayKey, reservedCount);
+    const refundReservation = () => {
+      const current = dailyUsageByKey.get(dayKey) ?? 0;
+      if (current > 0) {
+        dailyUsageByKey.set(dayKey, current - 1);
+      }
+    };
+
     const upstreamBody = JSON.stringify({
       model: GEMINI_TURN_MODEL,
       system_instruction: TURN_SYSTEM_INSTRUCTION,
@@ -381,10 +392,12 @@ export function createGeminiTurnHandler(
         signal: request.signal,
       });
     } catch {
+      refundReservation();
       return jsonError(UPSTREAM_FAILURE_STATUS, "upstream_failure");
     }
 
     if (!upstreamResponse.ok) {
+      refundReservation();
       return jsonError(UPSTREAM_FAILURE_STATUS, "upstream_failure");
     }
 
@@ -392,17 +405,17 @@ export function createGeminiTurnHandler(
     try {
       upstreamPayload = await upstreamResponse.json();
     } catch {
+      refundReservation();
       return jsonError(UPSTREAM_FAILURE_STATUS, "upstream_failure");
     }
 
     const result = parseModelTurnOutput(upstreamPayload);
     if (result === undefined) {
+      refundReservation();
       return jsonError(UPSTREAM_FAILURE_STATUS, "upstream_failure");
     }
 
-    const nextCount = usedToday + 1;
-    dailyUsageByKey.set(dayKey, nextCount);
-    const remainingDailyTurns = Math.max(0, dailyLimit - nextCount);
+    const remainingDailyTurns = Math.max(0, dailyLimit - reservedCount);
 
     console.log(
       JSON.stringify({
@@ -410,7 +423,7 @@ export function createGeminiTurnHandler(
         device: matchedDigest,
         intent: result.intent,
         replyChars: [...result.replyText].length,
-        dailyCount: nextCount,
+        dailyCount: reservedCount,
       }),
     );
 

@@ -173,6 +173,66 @@ test("enforces daily per-device turn cap and resets at Asia/Taipei midnight", as
   assert.equal(((await nextDay.json()) as { remainingDailyTurns: number }).remainingDailyTurns, 1);
 });
 
+test("atomically reserves daily turn quota before awaiting upstream and refunds on upstream failure", async () => {
+  let upstreamCalls = 0;
+  let releaseFirst: (() => void) | undefined;
+  const firstStarted = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+
+  let allowFirstFinish: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => {
+    allowFirstFinish = resolve;
+  });
+
+  const handler = createGeminiTurnHandler({
+    deviceTokenDigests: [validDigest],
+    checkRateLimit: () => false,
+    fetch: async () => {
+      upstreamCalls += 1;
+      releaseFirst?.();
+      await gate;
+      return makeModelResponse({ intent: "general_reply", reply_text: "嗨" });
+    },
+    now: () => nowMs,
+    dailyTurnLimit: 1,
+    geminiKey: testGeminiKey,
+  });
+
+  const firstPromise = handler(makeRequest(`Bearer ${validToken}`, { utterance: "問題一", isReturningMember: true }));
+  await firstStarted;
+  const secondRes = await handler(makeRequest(`Bearer ${validToken}`, { utterance: "問題二", isReturningMember: true }));
+  assert.equal(secondRes.status, 429);
+  assert.deepEqual(await secondRes.json(), { error: { code: "daily_budget_reached" } });
+  assert.equal(upstreamCalls, 1);
+
+  allowFirstFinish?.();
+  const firstRes = await firstPromise;
+  assert.equal(firstRes.status, 200);
+
+  // Separate handler: upstream failure refunds the pre-reserved slot.
+  let failOnce = true;
+  const refundHandler = createGeminiTurnHandler({
+    deviceTokenDigests: [validDigest],
+    checkRateLimit: () => false,
+    fetch: async () => {
+      if (failOnce) {
+        failOnce = false;
+        return new Response("boom", { status: 500 });
+      }
+      return makeModelResponse({ intent: "general_reply", reply_text: "恢復了" });
+    },
+    now: () => nowMs,
+    dailyTurnLimit: 1,
+    geminiKey: testGeminiKey,
+  });
+
+  const failedRes = await refundHandler(makeRequest(`Bearer ${validToken}`, { utterance: "第一次", isReturningMember: true }));
+  assert.equal(failedRes.status, 502);
+  const retryRes = await refundHandler(makeRequest(`Bearer ${validToken}`, { utterance: "重試", isReturningMember: true }));
+  assert.equal(retryRes.status, 200);
+});
+
 test("route handles unconfigured 503, rate limit 429, and upstream error 502 without leaking secrets", async () => {
   const unconfigured = createGeminiTurnRoute({
     environment: {

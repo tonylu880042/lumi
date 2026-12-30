@@ -172,6 +172,7 @@ struct ContentView: View {
                     showsApplicationHints: showsApplicationHints,
                     calendarAutomationModel: calendarAutomationModel,
                     quickInteractionModel: quickInteractionModel,
+                    isEnrollmentVoiceActive: simulationModel.isEnrollmentVoiceActive,
                     openSettings: {
                         quickInteractionModel?.closeAskLumi()
                         simulationModel.stopContinuousExperience()

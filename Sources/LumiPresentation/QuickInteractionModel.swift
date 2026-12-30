@@ -10,24 +10,27 @@ public struct QuickInteractionVisitContext: Equatable, Sendable {
     public let weeklyCount: Int?
     public let isMeasurementWeek: Bool
     public let isSilentMode: Bool
+    public let isEnrollmentVoiceActive: Bool
 
     public init(
         isReturningMember: Bool,
         spokenLabel: String? = nil,
         weeklyCount: Int? = nil,
         isMeasurementWeek: Bool = false,
-        isSilentMode: Bool = false
+        isSilentMode: Bool = false,
+        isEnrollmentVoiceActive: Bool = false
     ) {
         self.isReturningMember = isReturningMember
         self.spokenLabel = spokenLabel
         self.weeklyCount = weeklyCount.flatMap { (1 ... 7).contains($0) ? $0 : nil }
         self.isMeasurementWeek = isMeasurementWeek
         self.isSilentMode = isSilentMode
+        self.isEnrollmentVoiceActive = isEnrollmentVoiceActive
     }
 }
 
 /// Presentation-layer owner of L1 ($0 quick actions) and L2 (cost-capped
-/// turn-based Q&A via on-device STT + `/api/gemini/turn`).
+/// turn-based Q&A via on-device `SpeechAnalyzer` + `/api/gemini/turn`).
 @MainActor
 @Observable
 public final class QuickInteractionModel {
@@ -77,7 +80,12 @@ public final class QuickInteractionModel {
     private let contextProvider: @MainActor () -> QuickInteractionVisitContext
     private let onNotifyCoach: @MainActor () async -> Void
     private let onSpeakShortReply: (@MainActor (_ text: String, _ intent: QuickInteractionIntent, _ isSilentMode: Bool) async -> Void)?
+    private let onAuthorizationRequired: (@MainActor () async -> Void)?
+    private let now: @Sendable () -> Date
 
+    private var visitGeneration: UInt64 = 0
+    private var listenGeneration: UInt64 = 0
+    private var degradedOnTaipeiDate: String?
     private var priorSummary: String?
     private var dictationTask: Task<Void, Never>?
     private var bannerClearTask: Task<Void, Never>?
@@ -87,13 +95,17 @@ public final class QuickInteractionModel {
         dictationPort: (any SpeechDictationPort)?,
         contextProvider: @escaping @MainActor () -> QuickInteractionVisitContext,
         onNotifyCoach: @escaping @MainActor () async -> Void,
-        onSpeakShortReply: (@MainActor (_ text: String, _ intent: QuickInteractionIntent, _ isSilentMode: Bool) async -> Void)? = nil
+        onSpeakShortReply: (@MainActor (_ text: String, _ intent: QuickInteractionIntent, _ isSilentMode: Bool) async -> Void)? = nil,
+        onAuthorizationRequired: (@MainActor () async -> Void)? = nil,
+        now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.turnPort = turnPort
         self.dictationPort = dictationPort
         self.contextProvider = contextProvider
         self.onNotifyCoach = onNotifyCoach
         self.onSpeakShortReply = onSpeakShortReply
+        self.onAuthorizationRequired = onAuthorizationRequired
+        self.now = now
     }
 
     public func refreshDictationAvailability() async {
@@ -132,6 +144,8 @@ public final class QuickInteractionModel {
     }
 
     public func resetForNewVisit() {
+        visitGeneration &+= 1
+        listenGeneration &+= 1
         dictationTask?.cancel()
         dictationTask = nil
         if let dictationPort {
@@ -149,25 +163,32 @@ public final class QuickInteractionModel {
         statusMessage = nil
         showsOpenSettingsAction = false
         showsDictationGuide = false
+        refreshBudgetRecoveryIfNewDay()
     }
 
     public func handleWeeklyCountTapped() async {
+        let acceptedVisit = visitGeneration
         let context = contextProvider()
         let copy = QuickInteractionPolicy.localReply(
             for: .weeklyCount,
             weeklyCount: context.weeklyCount,
             isMeasurementWeek: context.isMeasurementWeek
         ) ?? QuickInteractionPolicy.defaultWeeklyCountUnknownCopy
+        guard acceptedVisit == visitGeneration else { return }
         showReplyBanner(copy)
         await onSpeakShortReply?(copy, .weeklyCount, context.isSilentMode)
     }
 
     public func handleCallCoachTapped() async {
+        let acceptedVisit = visitGeneration
         await onNotifyCoach()
+        guard acceptedVisit == visitGeneration else { return }
         showReplyBanner(QuickInteractionPolicy.callCoachCopy)
     }
 
     public func openAskLumi() {
+        refreshBudgetRecoveryIfNewDay()
+        guard !contextProvider().isEnrollmentVoiceActive else { return }
         isPanelPresented = true
         statusMessage = isDegradedToLocalOnly
             ? Self.localOnlyNoticeCopy
@@ -175,12 +196,13 @@ public final class QuickInteractionModel {
     }
 
     public func closeAskLumi() {
+        listenGeneration &+= 1
         dictationTask?.cancel()
         dictationTask = nil
-        if isListening, let dictationPort {
-            isListening = false
+        if let dictationPort {
             Task { await dictationPort.stopListening() }
         }
+        isListening = false
         isPanelPresented = false
         liveTranscript = ""
         statusMessage = nil
@@ -189,9 +211,14 @@ public final class QuickInteractionModel {
     }
 
     public func toggleListening() async {
+        refreshBudgetRecoveryIfNewDay()
+
         if isListening {
+            listenGeneration &+= 1
+            let acceptedVisit = visitGeneration
             await dictationPort?.stopListening()
             isListening = false
+            guard acceptedVisit == visitGeneration else { return }
             let captured = liveTranscript
             if !captured.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 await submitUtterance(captured)
@@ -199,6 +226,7 @@ public final class QuickInteractionModel {
             return
         }
 
+        guard !contextProvider().isEnrollmentVoiceActive else { return }
         guard !isSubmitting else { return }
         guard !isDegradedToLocalOnly else {
             statusMessage = Self.localOnlyNoticeCopy
@@ -213,6 +241,10 @@ public final class QuickInteractionModel {
             return
         }
 
+        listenGeneration &+= 1
+        let acceptedListen = listenGeneration
+        let acceptedVisit = visitGeneration
+
         liveTranscript = ""
         statusMessage = nil
         showsOpenSettingsAction = false
@@ -222,12 +254,31 @@ public final class QuickInteractionModel {
         do {
             stream = try await dictationPort.startListening()
         } catch let failure as SpeechDictationFailure {
+            guard acceptedListen == listenGeneration, acceptedVisit == visitGeneration else {
+                await dictationPort.stopListening()
+                return
+            }
             applyDictationFailure(failure)
             await refreshDictationAvailability()
             return
         } catch {
+            guard acceptedListen == listenGeneration, acceptedVisit == visitGeneration else {
+                await dictationPort.stopListening()
+                return
+            }
             applyDictationFailure(.onDeviceUnavailable)
             await refreshDictationAvailability()
+            return
+        }
+
+        // If the panel was closed or visit changed while startListening() was
+        // suspended, immediately stop the microphone without updating state.
+        guard acceptedListen == listenGeneration,
+              acceptedVisit == visitGeneration,
+              isPanelPresented,
+              !contextProvider().isEnrollmentVoiceActive
+        else {
+            await dictationPort.stopListening()
             return
         }
 
@@ -236,6 +287,11 @@ public final class QuickInteractionModel {
         dictationTask = Task { [weak self] in
             for await event in stream {
                 guard let self else { return }
+                guard acceptedListen == self.listenGeneration,
+                      acceptedVisit == self.visitGeneration
+                else {
+                    return
+                }
                 switch event {
                 case let .partial(text):
                     self.liveTranscript = text
@@ -251,7 +307,10 @@ public final class QuickInteractionModel {
                     return
                 }
             }
-            guard let self else { return }
+            guard let self,
+                  acceptedListen == self.listenGeneration,
+                  acceptedVisit == self.visitGeneration
+            else { return }
             self.isListening = false
         }
     }
@@ -274,6 +333,8 @@ public final class QuickInteractionModel {
     }
 
     public func submitUtterance(_ rawText: String) async {
+        refreshBudgetRecoveryIfNewDay()
+
         guard !isSubmitting else { return }
         guard !isDegradedToLocalOnly else {
             statusMessage = Self.localOnlyNoticeCopy
@@ -291,6 +352,7 @@ public final class QuickInteractionModel {
             return
         }
 
+        let acceptedVisit = visitGeneration
         let context = contextProvider()
         let request = QuickTurnRequest(
             utterance: utterance,
@@ -303,16 +365,23 @@ public final class QuickInteractionModel {
 
         isSubmitting = true
         statusMessage = nil
-        defer { isSubmitting = false }
+        defer {
+            if acceptedVisit == visitGeneration {
+                isSubmitting = false
+            }
+        }
 
         do {
             let response = try await turnPort.submit(request)
+            guard acceptedVisit == visitGeneration else { return }
+
             turnsUsed += 1
 
             let finalReply: String
             switch response.intent {
             case .callCoach:
                 await onNotifyCoach()
+                guard acceptedVisit == visitGeneration else { return }
                 finalReply = QuickInteractionPolicy.callCoachCopy
             case .weeklyCount, .measurementWeek, .privacyPolicy, .goodbye:
                 finalReply = QuickInteractionPolicy.localReply(
@@ -331,33 +400,66 @@ public final class QuickInteractionModel {
             showReplyBanner(finalReply)
 
             await onSpeakShortReply?(finalReply, response.intent, context.isSilentMode)
+            guard acceptedVisit == visitGeneration else { return }
 
             if let remaining = response.remainingDailyTurns, remaining <= 0 {
-                isDegradedToLocalOnly = true
-                statusMessage = Self.localOnlyNoticeCopy
+                markDegradedForToday()
             } else if !canStartAnotherTurn {
                 statusMessage = Self.turnLimitReachedCopy
             }
         } catch QuickTurnError.dailyBudgetReached {
-            isDegradedToLocalOnly = true
-            statusMessage = Self.localOnlyNoticeCopy
+            guard acceptedVisit == visitGeneration else { return }
+            markDegradedForToday()
+        } catch QuickTurnError.authorizationRequired {
+            guard acceptedVisit == visitGeneration else { return }
+            statusMessage = Self.permissionDeniedCopy
+            await onAuthorizationRequired?()
         } catch QuickTurnError.rateLimited {
+            guard acceptedVisit == visitGeneration else { return }
             statusMessage = Self.requestFailedCopy
+        } catch is CancellationError {
+            return
         } catch {
+            guard acceptedVisit == visitGeneration else { return }
             statusMessage = Self.requestFailedCopy
         }
+    }
+
+    private func markDegradedForToday() {
+        isDegradedToLocalOnly = true
+        degradedOnTaipeiDate = Self.taipeiDateKey(for: now())
+        statusMessage = Self.localOnlyNoticeCopy
+    }
+
+    private func refreshBudgetRecoveryIfNewDay() {
+        guard isDegradedToLocalOnly, let degradedDate = degradedOnTaipeiDate else { return }
+        if Self.taipeiDateKey(for: now()) != degradedDate {
+            isDegradedToLocalOnly = false
+            degradedOnTaipeiDate = nil
+            if statusMessage == Self.localOnlyNoticeCopy {
+                statusMessage = nil
+            }
+        }
+    }
+
+    private static func taipeiDateKey(for date: Date) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Taipei") ?? TimeZone(secondsFromGMT: 8 * 3600)!
+        let components = calendar.dateComponents([.year, .month, .day], from: date)
+        return "\(components.year ?? 0)-\(components.month ?? 0)-\(components.day ?? 0)"
     }
 
     private func showReplyBanner(_ text: String) {
         replyBanner = text
         bannerClearTask?.cancel()
+        let acceptedVisit = visitGeneration
         bannerClearTask = Task { [weak self] in
             do {
                 try await Task.sleep(for: .seconds(8))
             } catch {
                 return
             }
-            guard let self else { return }
+            guard let self, acceptedVisit == self.visitGeneration else { return }
             self.replyBanner = nil
         }
     }

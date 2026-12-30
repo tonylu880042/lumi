@@ -107,6 +107,8 @@ public final class CalendarAutomationModel {
         "教練有個小提醒想跟妳說，離開前記得找教練喔～"
     public static let trialCoachNotifiedCopy =
         "體驗貴賓到場 · 已通知場內教練，請稍候！"
+    public static let memberCoachNotifiedCopy =
+        "已通知場內教練，請稍候一下喔！"
 
     public private(set) var authorizationStatus: CalendarAuthorizationPresentationStatus = .notDetermined
     public private(set) var selectedCalendarTitle: String = StoreCalendarPolicy.defaultCalendarTitle
@@ -239,7 +241,15 @@ public final class CalendarAutomationModel {
     }
 
     public func notifyCoachButtonTapped() async {
-        trialDayCoachAlertBanner = Self.trialCoachNotifiedCopy
+        await showCoachAlert(copy: Self.trialCoachNotifiedCopy)
+    }
+
+    public func notifyMemberCoachRequested() async {
+        await showCoachAlert(copy: Self.memberCoachNotifiedCopy)
+    }
+
+    private func showCoachAlert(copy: String) async {
+        trialDayCoachAlertBanner = copy
         await dispatcher.playCoachNotifyChime()
 
         trialAlertDismissTask?.cancel()

@@ -208,6 +208,7 @@ final class SessionSimulationModel: ObservableObject {
     @Published private(set) var recognitionDisplayStatus: RecognitionDisplayStatus = .waiting
     @Published private(set) var activeSpokenLabel: String?
     @Published private(set) var activeWeeklyMeetingDayCount: Int?
+    @Published private(set) var isEnrollmentVoiceActive = false
     @Published private(set) var visitorPresenceGuidance: VisitorPresenceGuidance = .none
     @Published private(set) var enrolledMemberCount: Int?
     @Published private(set) var arrivalVitality: StoreArrivalVitality = .calm
@@ -1806,10 +1807,14 @@ final class SessionSimulationModel: ObservableObject {
             recognitionDisplayStatus = .waiting
             activeSpokenLabel = nil
             activeWeeklyMeetingDayCount = nil
+            isEnrollmentVoiceActive = false
         case .recognizing:
             recognitionDisplayStatus = .recognizing
+            isEnrollmentVoiceActive = false
+        case .greeting, .speaking, .listening, .thinking:
+            isEnrollmentVoiceActive = (recognitionDisplayStatus == .unknown)
         default:
-            break
+            isEnrollmentVoiceActive = false
         }
 
         switch (pendingAction, state) {
