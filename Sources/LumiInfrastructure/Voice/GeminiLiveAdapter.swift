@@ -1012,7 +1012,8 @@ public actor GeminiLiveAdapter: VoiceSessionPort, VoiceToolCallPort {
             interactionPolicy: baseConfiguration.interactionPolicy,
             initialSilenceTimeout: baseConfiguration.initialSilenceTimeout,
             maxLiveConversationDuration: baseConfiguration.maxLiveConversationDuration,
-            postEnrollmentClosingTimeout: baseConfiguration.postEnrollmentClosingTimeout
+            postEnrollmentClosingTimeout: baseConfiguration.postEnrollmentClosingTimeout,
+            maxOutputTokens: baseConfiguration.maxOutputTokens
         )
     }
 

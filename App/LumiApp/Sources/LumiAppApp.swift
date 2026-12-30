@@ -237,7 +237,7 @@ struct AppCompositionFactory {
                 VisitorEnrollmentToolCallSessionConfiguration?
             let voiceToolCapabilities = Self.voiceToolCapabilities(
                 for: .live(
-                    environment: .preview,
+                    environment: environment,
                     brokerEndpoint: brokerEndpoint
                 )
             )

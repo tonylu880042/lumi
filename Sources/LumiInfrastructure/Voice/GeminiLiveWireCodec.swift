@@ -24,6 +24,9 @@ public struct GeminiLiveConfiguration: Equatable, Sendable {
     public let initialSilenceTimeout: Duration
     public let maxLiveConversationDuration: Duration
     public let postEnrollmentClosingTimeout: Duration
+    /// Hard cap on per-turn output tokens (audio + thinking tokens).
+    /// Non-positive values omit the field from `generationConfig`.
+    public let maxOutputTokens: Int
 
     public init(
         model: String = "models/gemini-3.8-live",
@@ -34,7 +37,8 @@ public struct GeminiLiveConfiguration: Equatable, Sendable {
         interactionPolicy: GeminiLiveInteractionPolicy = .enrollmentOnly,
         initialSilenceTimeout: Duration = .seconds(10),
         maxLiveConversationDuration: Duration = .seconds(30),
-        postEnrollmentClosingTimeout: Duration = .seconds(5)
+        postEnrollmentClosingTimeout: Duration = .seconds(5),
+        maxOutputTokens: Int = 512
     ) {
         self.model = model
         self.voice = voice
@@ -45,6 +49,7 @@ public struct GeminiLiveConfiguration: Equatable, Sendable {
         self.initialSilenceTimeout = initialSilenceTimeout
         self.maxLiveConversationDuration = maxLiveConversationDuration
         self.postEnrollmentClosingTimeout = postEnrollmentClosingTimeout
+        self.maxOutputTokens = maxOutputTokens
     }
 }
 
@@ -65,18 +70,22 @@ enum GeminiLiveWireEncoder {
         enablesVisitorEnrollmentTools: Bool,
         enablesMemberMemoryTool: Bool
     ) throws -> Data {
-        var setup: [String: Any] = [
-            "model": configuration.model,
-            "generationConfig": [
-                "responseModalities": ["AUDIO"],
-                "speechConfig": [
-                    "voiceConfig": [
-                        "prebuiltVoiceConfig": [
-                            "voiceName": configuration.voice,
-                        ],
+        var generationConfig: [String: Any] = [
+            "responseModalities": ["AUDIO"],
+            "speechConfig": [
+                "voiceConfig": [
+                    "prebuiltVoiceConfig": [
+                        "voiceName": configuration.voice,
                     ],
                 ],
             ],
+        ]
+        if configuration.maxOutputTokens > 0 {
+            generationConfig["maxOutputTokens"] = configuration.maxOutputTokens
+        }
+        var setup: [String: Any] = [
+            "model": configuration.model,
+            "generationConfig": generationConfig,
             "systemInstruction": [
                 "parts": [
                     ["text": configuration.instructions],

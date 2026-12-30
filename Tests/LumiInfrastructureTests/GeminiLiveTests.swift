@@ -29,6 +29,7 @@ struct GeminiLiveTests {
 
         let genConfig = try #require(setup["generationConfig"] as? [String: Any])
         #expect(genConfig["responseModalities"] as? [String] == ["AUDIO"])
+        #expect(genConfig["maxOutputTokens"] as? Int == 512)
         let speechConfig = try #require(genConfig["speechConfig"] as? [String: Any])
         let voiceConfig = try #require(speechConfig["voiceConfig"] as? [String: Any])
         let prebuilt = try #require(voiceConfig["prebuiltVoiceConfig"] as? [String: Any])
@@ -457,6 +458,66 @@ struct GeminiLiveTests {
         let streamEndRoot = try #require(JSONSerialization.jsonObject(with: streamEndData) as? [String: Any])
         let realtimeInput = try #require(streamEndRoot["realtimeInput"] as? [String: Any])
         #expect(realtimeInput["audioStreamEnd"] as? Bool == true)
+    }
+
+    @Test("audio send gate drops idle silence, flushes pre-roll on speech, and keeps hangover frames")
+    func audioSendGateDropsIdleSilenceAndFlushesPreRoll() {
+        var gate = GeminiLiveAudioSendGate(
+            speechThresholdRMS: 800,
+            preRollFrameCount: 2,
+            hangoverFrameCount: 3
+        )
+        let f1 = Data([1])
+        let f2 = Data([2])
+        let f3 = Data([3])
+        let f4 = Data([4])
+        let f5 = Data([5])
+        let f6 = Data([6])
+        let f7 = Data([7])
+        let f8 = Data([8])
+
+        // Idle silence is gated and retained only up to preRollFrameCount.
+        #expect(gate.process(f1, rms: 100) == [])
+        #expect(gate.process(f2, rms: 150) == [])
+        #expect(gate.process(f3, rms: 120) == [])
+        #expect(gate.gatedSilenceFrameCount == 3)
+
+        // First speech frame flushes the 2 most recent pre-roll frames plus itself.
+        #expect(gate.process(f4, rms: 1200) == [f2, f3, f4])
+
+        // Trailing silence frames stay open through hangover, then gate resumes.
+        #expect(gate.process(f5, rms: 100) == [f5])
+        #expect(gate.process(f6, rms: 100) == [f6])
+        #expect(gate.process(f7, rms: 100) == [f7])
+        #expect(gate.process(f8, rms: 100) == [])
+        #expect(gate.gatedSilenceFrameCount == 4)
+    }
+
+    @Test("setup message honors explicit maxOutputTokens and omits non-positive values")
+    func setupMessageHonorsMaxOutputTokens() throws {
+        let capped = GeminiLiveConfiguration(maxOutputTokens: 320)
+        let cappedData = try GeminiLiveWireEncoder.setupMessage(
+            configuration: capped,
+            enablesWeeklySummaryTool: false,
+            enablesVisitorEnrollmentTools: false,
+            enablesMemberMemoryTool: false
+        )
+        let cappedRoot = try #require(JSONSerialization.jsonObject(with: cappedData) as? [String: Any])
+        let cappedSetup = try #require(cappedRoot["setup"] as? [String: Any])
+        let cappedGen = try #require(cappedSetup["generationConfig"] as? [String: Any])
+        #expect(cappedGen["maxOutputTokens"] as? Int == 320)
+
+        let uncapped = GeminiLiveConfiguration(maxOutputTokens: 0)
+        let uncappedData = try GeminiLiveWireEncoder.setupMessage(
+            configuration: uncapped,
+            enablesWeeklySummaryTool: false,
+            enablesVisitorEnrollmentTools: false,
+            enablesMemberMemoryTool: false
+        )
+        let uncappedRoot = try #require(JSONSerialization.jsonObject(with: uncappedData) as? [String: Any])
+        let uncappedSetup = try #require(uncappedRoot["setup"] as? [String: Any])
+        let uncappedGen = try #require(uncappedSetup["generationConfig"] as? [String: Any])
+        #expect(uncappedGen["maxOutputTokens"] == nil)
     }
 
     @Test("unknown visitor with enrollment enabled plays 0ms visitorEnrollInvite and avoids contradictory greeting instructions")

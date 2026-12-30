@@ -15,7 +15,7 @@ const GEMINI_AUTH_TOKENS_URL =
   "https://generativelanguage.googleapis.com/v1beta/auth_tokens";
 const GEMINI_LIVE_MODEL = "models/gemini-3.8-live";
 const NEW_SESSION_TTL_SECONDS = 120;
-const SESSION_EXPIRE_TTL_SECONDS = 1800;
+const SESSION_EXPIRE_TTL_SECONDS = 120;
 
 export type GeminiEphemeralTokenHandlerDependencies = Readonly<{
   deviceTokenDigests: readonly string[];

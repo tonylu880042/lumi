@@ -73,6 +73,68 @@ private struct AlwaysGrantedMicrophonePermission: OpenAIRealtimeMicrophonePermis
     func authorize() async throws(OpenAIRealtimeMicrophonePermissionError) {}
 }
 
+/// Pure client-side silence gate keeping a small pre-roll buffer before speech
+/// and a trailing hangover window so idle store silence is not streamed to the
+/// billable Gemini Live WebSocket.
+struct GeminiLiveAudioSendGate: Sendable {
+    let speechThresholdRMS: Double
+    let preRollFrameCount: Int
+    let hangoverFrameCount: Int
+
+    private var preRoll: [Data] = []
+    private var isOpen = false
+    private var trailingSilenceFrames = 0
+    private(set) var gatedSilenceFrameCount = 0
+
+    init(
+        speechThresholdRMS: Double = VoiceAcousticTelemetryTracker.defaultSpeechThresholdRMS,
+        preRollFrameCount: Int = 3,
+        hangoverFrameCount: Int = 15
+    ) {
+        self.speechThresholdRMS = speechThresholdRMS
+        self.preRollFrameCount = max(0, preRollFrameCount)
+        self.hangoverFrameCount = max(0, hangoverFrameCount)
+    }
+
+    mutating func process(_ frame: Data, rms: Double) -> [Data] {
+        if rms > speechThresholdRMS {
+            trailingSilenceFrames = 0
+            if !isOpen {
+                isOpen = true
+                var frames = preRoll
+                preRoll.removeAll(keepingCapacity: true)
+                frames.append(frame)
+                return frames
+            }
+            return [frame]
+        }
+
+        if isOpen {
+            trailingSilenceFrames += 1
+            if trailingSilenceFrames <= hangoverFrameCount {
+                return [frame]
+            }
+            isOpen = false
+            trailingSilenceFrames = 0
+        }
+
+        gatedSilenceFrameCount += 1
+        if preRollFrameCount > 0 {
+            if preRoll.count == preRollFrameCount {
+                preRoll.removeFirst()
+            }
+            preRoll.append(frame)
+        }
+        return []
+    }
+
+    mutating func reset() {
+        preRoll.removeAll(keepingCapacity: true)
+        isOpen = false
+        trailingSilenceFrames = 0
+    }
+}
+
 actor URLSessionGeminiLiveTransport: GeminiLiveTransport {
     private static let logger = Logger(
         subsystem: "com.curves.lumi",
@@ -104,6 +166,11 @@ actor URLSessionGeminiLiveTransport: GeminiLiveTransport {
     private var hasEmittedUserSpeechEnded = false
     private var consecutiveSpeechFrames = 0
     private var consecutiveSilenceFrames = 0
+    private var audioSendGate = GeminiLiveAudioSendGate(
+        speechThresholdRMS: VoiceAcousticTelemetryTracker.defaultSpeechThresholdRMS,
+        preRollFrameCount: 3,
+        hangoverFrameCount: URLSessionGeminiLiveTransport.speechOffsetFrameCount
+    )
     private var acousticTelemetry = VoiceAcousticTelemetryTracker()
 
     private static let speechOnsetFrameCount = 3   // ~120 ms of sustained speech
@@ -238,7 +305,8 @@ actor URLSessionGeminiLiveTransport: GeminiLiveTransport {
         isClosed = true
         if acousticTelemetry.hasSamples {
             let line = acousticTelemetry.snapshot().formattedLogLine
-            Self.logger.notice("\(line, privacy: .public)")
+            let gated = audioSendGate.gatedSilenceFrameCount
+            Self.logger.notice("\(line, privacy: .public) gatedSilenceFrames=\(gated, privacy: .public)")
         }
         isMicrophoneEnabled = false
         resetUserSpeechTracking()
@@ -289,11 +357,14 @@ actor URLSessionGeminiLiveTransport: GeminiLiveTransport {
                 }
             }
         }
-        guard let encoded = try? GeminiLiveWireEncoder.realtimeAudioInput(pcm16kChunk) else {
-            return
+        let framesToSend = audioSendGate.process(pcm16kChunk, rms: rms)
+        for frame in framesToSend {
+            guard let encoded = try? GeminiLiveWireEncoder.realtimeAudioInput(frame) else {
+                continue
+            }
+            let text = String(decoding: encoded, as: UTF8.self)
+            try? await task.send(.string(text))
         }
-        let text = String(decoding: encoded, as: UTF8.self)
-        try? await task.send(.string(text))
     }
 
     private func runReceiveLoop(task: URLSessionWebSocketTask) async {
@@ -395,5 +466,6 @@ actor URLSessionGeminiLiveTransport: GeminiLiveTransport {
         hasEmittedUserSpeechEnded = false
         consecutiveSpeechFrames = 0
         consecutiveSilenceFrames = 0
+        audioSendGate.reset()
     }
 }

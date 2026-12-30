@@ -125,7 +125,7 @@ test("mints constrained Gemini 3.8 Live ephemeral token and returns value + expi
   assert.equal(sentBody["uses"], 1);
   assert.equal(
     sentBody["expireTime"],
-    new Date((nowSeconds + 1800) * 1000).toISOString(),
+    new Date((nowSeconds + 120) * 1000).toISOString(),
   );
   assert.equal(
     sentBody["newSessionExpireTime"],

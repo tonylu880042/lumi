@@ -14,15 +14,15 @@ const SERVICE_UNAVAILABLE_STATUS = 503;
 
 const GEMINI_INTERACTIONS_URL =
   "https://generativelanguage.googleapis.com/v1beta/interactions";
-const GEMINI_TTS_MODEL = "gemini-3.8-flash-tts";
+const GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts";
 const GEMINI_TTS_VOICE = "Leda";
 const GEMINI_TTS_STYLE =
   "natural Taiwanese Mandarin (台灣繁體中文), youthful mid-20s Taiwanese woman, " +
   "gentle, warm, sweet, bright smile, lively yet soft, brisk natural pace, " +
   "no Beijing accent, no robotic pauses";
 
-const MAX_SPOKEN_LABEL_LENGTH = 24;
-const MAX_CALENDAR_ANNOUNCEMENT_LENGTH = 80;
+const MAX_SPOKEN_LABEL_LENGTH = 32;
+const MAX_CALENDAR_ANNOUNCEMENT_LENGTH = 60;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
 
 const FIXED_CALENDAR_TEMPLATES: Readonly<Record<string, string>> = {
